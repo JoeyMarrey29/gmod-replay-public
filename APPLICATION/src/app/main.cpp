@@ -2794,16 +2794,23 @@ private:
             : std::clamp(std::chrono::duration<float>(
                 now - last_camera_time_).count(), 0.0f, 0.1f);
         last_camera_time_ = now;
-        const float forward_x = std::sin(camera_yaw_);
-        const float forward_z = std::cos(camera_yaw_);
+
+        // Full 3D forward vector, so W/S fly along the look direction (up when looking up,
+        // down when looking down). Strafing stays horizontal.
+        const float look_cos = std::cos(camera_pitch_);
+        const float forward_x = look_cos * std::sin(camera_yaw_);
+        const float forward_y = std::sin(camera_pitch_);
+        const float forward_z = look_cos * std::cos(camera_yaw_);
         const float right_x = std::cos(camera_yaw_);
         const float right_z = -std::sin(camera_yaw_);
         if (focused && (GetAsyncKeyState('W') & 0x8000)) {
             camera_x_ += forward_x * speed * delta;
+            camera_y_ += forward_y * speed * delta;
             camera_z_ += forward_z * speed * delta;
         }
         if (focused && (GetAsyncKeyState('S') & 0x8000)) {
             camera_x_ -= forward_x * speed * delta;
+            camera_y_ -= forward_y * speed * delta;
             camera_z_ -= forward_z * speed * delta;
         }
         if (focused && (GetAsyncKeyState('A') & 0x8000)) {
@@ -2817,7 +2824,8 @@ private:
         if (focused && (GetAsyncKeyState(VK_SPACE) & 0x8000)) {
             camera_y_ += speed * delta;
         }
-        if (focused && (GetAsyncKeyState('C') & 0x8000)) {
+        // Ctrl lowers the camera (C still works too; remove it if you want Ctrl only).
+        if (focused && ((GetAsyncKeyState(VK_CONTROL) & 0x8000) || (GetAsyncKeyState('C') & 0x8000))) {
             camera_y_ -= speed * delta;
         }
         const bool copy_down = focused && (GetAsyncKeyState('O') & 0x8000);
