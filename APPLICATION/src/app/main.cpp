@@ -2824,7 +2824,7 @@ private:
         if (focused && (GetAsyncKeyState(VK_SPACE) & 0x8000)) {
             camera_y_ += speed * delta;
         }
-        // Ctrl lowers the camera (C still works too; remove it if you want Ctrl only).
+        // Ctrl or C lowers the camera.
         if (focused && ((GetAsyncKeyState(VK_CONTROL) & 0x8000) || (GetAsyncKeyState('C') & 0x8000))) {
             camera_y_ -= speed * delta;
         }
@@ -5564,11 +5564,16 @@ public:
 
     bool paint_frame_overlays(HDC dc,int width,int height,const Dx12Foundation& renderer) {
         camera_position_=renderer.listener_source();
+        if (gmod::ui::settings().aim_lines) {
+            const int lines=paint_aim_lines(dc,width,height,renderer.view_projection());
+            if (g_headless && lines) std::cout << "FRAME_AIM lines=" << lines << '\n';
+        }
         if (gmod::ui::settings().names) {
             const auto tags=build_view_tags(renderer,width,height);
             if (g_headless && !tags.empty()) std::cout << "FRAME_ESP labels=" << tags.size() << '\n';
             gmod::ui::NameTags::paint(dc,width,height,tags,renderer.scope_overlay());
         }
+        paint_crosshair(dc,width,height,renderer.view_projection());
         gmod::ui::Hud::paint(dc, width, height, build_hud_state());
         if (!free_view_ && card_player_ >= 0 && card_player_ == follow_) {
             card_player_ = -1;
@@ -7012,6 +7017,231 @@ private:
         return true;
     }
 
+    // Client pixels of the Source-space segment a-b, clipped to the near plane first so a
+    // line that runs behind the camera still points the right way. False when all of it is behind.
+    bool project_segment(const Matrix4& view_projection, const std::array<float, 3>& a,
+                         const std::array<float, 3>& b, int width, int height, POINT& from, POINT& to) const {
+        const float* m = view_projection.values;
+        const auto clip = [m](const std::array<float, 3>& point) {
+            const float world[3]{-point[0], point[2], -point[1]};
+            std::array<float, 4> result{};
+            for (int axis = 0; axis < 4; ++axis)
+                result[axis] = world[0] * m[axis] + world[1] * m[4 + axis] + world[2] * m[8 + axis] + m[12 + axis];
+            return result;
+        };
+        auto ca = clip(a), cb = clip(b);
+        static constexpr float Near = 1.01f;
+        if (ca[3] < Near && cb[3] < Near) return false;
+        // Clip coordinates are linear in world position, so the cut is a plain lerp.
+        const auto cut = [](std::array<float, 4>& behind, const std::array<float, 4>& front) {
+            const float t = (Near - behind[3]) / (front[3] - behind[3]);
+            for (int axis = 0; axis < 4; ++axis) behind[axis] += (front[axis] - behind[axis]) * t;
+        };
+        if (ca[3] < Near) cut(ca, cb);
+        if (cb[3] < Near) cut(cb, ca);
+        const auto pixel = [&](const std::array<float, 4>& c) {
+            constexpr float Limit = 1.0e6f;  // keeps GDI coordinates in range
+            const float x = std::clamp((c[0] / c[3] * 0.5f + 0.5f) * static_cast<float>(width), -Limit, Limit);
+            const float y = std::clamp((1.0f - (c[1] / c[3] * 0.5f + 0.5f)) * static_cast<float>(height), -Limit, Limit);
+            return POINT{static_cast<LONG>(std::lround(x)), static_cast<LONG>(std::lround(y))};
+        };
+        from = pixel(ca);
+        to = pixel(cb);
+        return true;
+    }
+
+    // Where a player is looking: their eyes and the first world surface along their view
+    // (or a point AimRange away when nothing is hit). Recorded look angles are used where
+    // the demo has them, and the recorder's own recorded camera for the recorder.
+    struct AimRay {
+        std::array<float, 3> eye{};
+        std::array<float, 3> end{};
+        bool hit = false;
+    };
+    static constexpr float AimRange = 4096.0f;
+
+    std::optional<AimRay> aim_ray(int player_index) const {
+        if (player_index < 0 || static_cast<std::size_t>(player_index) >= demo_.players.size()) return std::nullopt;
+        const auto& player = demo_.players[static_cast<std::size_t>(player_index)];
+        if (player.npc || gmod::demo::player_incapacitated(player, time_)) return std::nullopt;
+        gmod::demo::PlayerPose pose;
+        if (!gmod::demo::sample_player(player, time_, pose)) return std::nullopt;
+        const float eye_height = gmod::demo::player_eye_height(pose.flags);
+        AimRay ray;
+        ray.eye = {pose.x, pose.y, pose.z + eye_height};
+        gmod::demo::CameraKey camera;
+        if (player_index == demo_.recorder_player && (pose.flags & gmod::demo::PlayerFlagSeated) == 0
+            && gmod::demo::sample_recorder_camera(demo_, time_, camera) && camera.origin_valid) {
+            ray.eye = {camera.x, camera.y, camera.z + eye_height};
+        }
+        float pitch = pose.pitch, yaw = pose.yaw;
+        gmod::demo::sample_player_look(demo_, player_index, time_, pitch, yaw);
+        constexpr float Radians = 0.01745329251994329577f;
+        const float p = pitch * Radians, y = yaw * Radians;
+        const float direction[3]{std::cos(p) * std::cos(y), std::cos(p) * std::sin(y), -std::sin(p)};
+        float distance = AimRange;
+        if (audio_assets_) {
+            gmod::source::WorldTrace::Hit contact;
+            if (audio_assets_->trace.trace(ray.eye.data(), direction, AimRange, contact)) {
+                distance = contact.distance;
+                ray.hit = true;
+            }
+        }
+        for (int axis = 0; axis < 3; ++axis) ray.end[axis] = ray.eye[axis] + direction[axis] * distance;
+        return ray;
+    }
+
+    // Draws an aim ray as a dark-edged line from the eyes to its end, with a dot where it
+    // meets the world. With `occlude`, the parts the map hides from the camera are left out:
+    // the overlay has no depth buffer, so points along the ray are traced from the camera and
+    // only the visible runs are drawn. False when nothing of the ray could be drawn.
+    bool draw_aim_ray(HDC dc, const AimRay& ray, COLORREF color, int thickness, int width, int height,
+                      const Matrix4& view_projection, bool occlude = false) const {
+        // A point nudged a little towards the camera, so a surface the ray ends on does not
+        // count as hiding its own end point.
+        const auto visible = [&](const std::array<float, 3>& point) {
+            if (!occlude || !audio_assets_) return true;
+            float toward[3]{camera_position_[0] - point[0], camera_position_[1] - point[1],
+                            camera_position_[2] - point[2]};
+            const float length = std::sqrt(toward[0] * toward[0] + toward[1] * toward[1] + toward[2] * toward[2]);
+            if (length < 8.0f) return true;
+            const float nudge = 4.0f / length;
+            const float nudged[3]{point[0] + toward[0] * nudge, point[1] + toward[1] * nudge,
+                                  point[2] + toward[2] * nudge};
+            return !audio_assets_->trace.blocked(camera_position_.data(), nudged);
+        };
+        // Visible runs along the ray, as fractions of its length.
+        std::vector<std::pair<float, float>> runs;
+        if (!occlude) {
+            runs.push_back({0.0f, 1.0f});
+        } else {
+            constexpr int Samples = 64;
+            int run_start = -1;
+            for (int index = 0; index <= Samples; ++index) {
+                const float t = static_cast<float>(index) / Samples;
+                std::array<float, 3> point{};
+                for (int axis = 0; axis < 3; ++axis) point[axis] = ray.eye[axis] + (ray.end[axis] - ray.eye[axis]) * t;
+                if (visible(point)) {
+                    if (run_start < 0) run_start = index;
+                } else if (run_start >= 0) {
+                    runs.push_back({static_cast<float>(run_start) / Samples, static_cast<float>(index - 1) / Samples});
+                    run_start = -1;
+                }
+            }
+            if (run_start >= 0) runs.push_back({static_cast<float>(run_start) / Samples, 1.0f});
+        }
+        const auto along = [&](float t) {
+            std::array<float, 3> point{};
+            for (int axis = 0; axis < 3; ++axis) point[axis] = ray.eye[axis] + (ray.end[axis] - ray.eye[axis]) * t;
+            return point;
+        };
+        HPEN shadow = CreatePen(PS_SOLID, thickness + 2, RGB(0, 0, 0));
+        HPEN pen = CreatePen(PS_SOLID, thickness, color);
+        HGDIOBJ old_pen = SelectObject(dc, shadow);
+        bool drawn = false;
+        for (const auto& [start, finish] : runs) {
+            POINT from{}, to{};
+            if (finish <= start
+                || !project_segment(view_projection, along(start), along(finish), width, height, from, to)) continue;
+            SelectObject(dc, shadow);
+            MoveToEx(dc, from.x, from.y, nullptr);
+            LineTo(dc, to.x, to.y);
+            SelectObject(dc, pen);
+            MoveToEx(dc, from.x, from.y, nullptr);
+            LineTo(dc, to.x, to.y);
+            drawn = true;
+        }
+        float sx, sy, depth;
+        if (ray.hit && visible(ray.end)
+            && project(view_projection, ray.end[0], ray.end[1], ray.end[2], width, height, sx, sy, depth)) {
+            HBRUSH brush = CreateSolidBrush(color);
+            HPEN rim = CreatePen(PS_SOLID, 1, RGB(0, 0, 0));
+            HGDIOBJ old_brush = SelectObject(dc, brush);
+            SelectObject(dc, rim);
+            const int cx = static_cast<int>(std::lround(sx)), cy = static_cast<int>(std::lround(sy));
+            const int radius = thickness + 2;
+            Ellipse(dc, cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
+            SelectObject(dc, old_brush);
+            DeleteObject(brush);
+            SelectObject(dc, old_pen);
+            DeleteObject(rim);
+            drawn = true;
+        }
+        SelectObject(dc, old_pen);
+        DeleteObject(shadow);
+        DeleteObject(pen);
+        return drawn;
+    }
+
+    // Issue #20: a line from each nearby player's eyes to where they are aiming, in their
+    // job colour, with a dot where it meets the world. Returns the number of lines drawn.
+    int paint_aim_lines(HDC dc, int width, int height, const Matrix4& view_projection) const {
+        if (width <= 0 || height <= 0) return 0;
+        const bool hide_followed = first_person_ && follow_ >= 0 && !free_view_;
+        int drawn = 0;
+        for (const auto& candidate : tag_candidates_) {
+            if (hide_followed && candidate.player == follow_) continue;
+            const float dx = candidate.x - camera_position_[0], dy = candidate.y - camera_position_[1],
+                        dz = candidate.z - camera_position_[2];
+            if (dx * dx + dy * dy + dz * dz > TagRange * TagRange) continue;
+            const auto ray = aim_ray(candidate.player);
+            if (!ray) continue;
+            COLORREF color = RGB(255, 60, 60);
+            if (outfit_) {
+                unsigned char rgb[3];
+                gmod::demo::job_color_at(outfit_->registry,
+                    demo_.players[static_cast<std::size_t>(candidate.player)], time_, rgb);
+                color = RGB(rgb[0], rgb[1], rgb[2]);
+            }
+            if (draw_aim_ray(dc, *ray, color, 2, width, height, view_projection)) ++drawn;
+        }
+        return drawn;
+    }
+
+    // The networked IronSights state of the player's held gun (same source as the name-tag status).
+    bool aiming_down_sights(int player_index) const {
+        if (player_index < 0 || static_cast<std::size_t>(player_index) >= demo_.players.size()) return false;
+        const auto held = gmod::demo::held_weapon_at(
+            demo_, demo_.players[static_cast<std::size_t>(player_index)], time_);
+        if (held.handle < 0) return false;
+        const auto* info = swep_info_for(held.class_name);
+        if (!info || !info->gun) return false;
+        const auto flags = gmod::demo::weapon_flags_at(demo_, held.handle, time_);
+        return flags.aiming && !flags.passive;
+    }
+
+    // Crosshair overlay from the playback bar: 1 = crosshair fixed at the centre of the view,
+    // 2 = the followed player's (or else the recorder's) line of sight, drawn from their eyes
+    // to where it meets the world, up to AimRange. Seen through that player's own eyes the
+    // line collapses to its end dot.
+    void paint_crosshair(HDC dc, int width, int height, const Matrix4& view_projection) const {
+        const int mode = gmod::ui::settings().crosshair;
+        if (mode <= 0 || width <= 0 || height <= 0) return;
+        if (mode == 2) {
+            const int subject = follow_ >= 0 ? follow_ : demo_.recorder_player;
+            if (const auto ray = aim_ray(subject)) {
+                // Red while the held gun is aimed down its sights (or scoped), green otherwise.
+                const COLORREF color = aiming_down_sights(subject) ? RGB(255, 70, 50) : RGB(80, 255, 120);
+                draw_aim_ray(dc, *ray, color, 2, width, height, view_projection, true);
+            }
+            return;
+        }
+        const int cx = width / 2, cy = height / 2;
+        constexpr int Gap = 3, Arm = 7, Half = 1;
+        const auto arms = [&](int pad, COLORREF color) {
+            HBRUSH brush = CreateSolidBrush(color);
+            const RECT bars[4]{
+                {cx - Gap - Arm - pad, cy - Half - pad, cx - Gap + pad, cy + Half + 1 + pad},
+                {cx + Gap + 1 - pad, cy - Half - pad, cx + Gap + 1 + Arm + pad, cy + Half + 1 + pad},
+                {cx - Half - pad, cy - Gap - Arm - pad, cx + Half + 1 + pad, cy - Gap + pad},
+                {cx - Half - pad, cy + Gap + 1 - pad, cx + Half + 1 + pad, cy + Gap + 1 + Arm + pad}};
+            for (const auto& bar : bars) FillRect(dc, &bar, brush);
+            DeleteObject(brush);
+        };
+        arms(1, RGB(0, 0, 0));
+        arms(0, RGB(255, 255, 255));
+    }
+
     // The nearest player whose body (or name tag) is under the client point, -1 for none.
     int pick_player(const Matrix4& view_projection, int x, int y, int width = 0, int height = 0) const {
         if (width <= 0 || height <= 0) {
@@ -7602,6 +7832,16 @@ private:
                 options.outline_all_players = previous_outline;
                 options.names_through_walls = previous_through_walls;
                 std::cerr << "Could not save ESP settings; the playback-bar change was reverted.\n";
+            }
+        };
+        actions.get_crosshair = [] { return gmod::ui::settings().crosshair; };
+        actions.set_crosshair = [](int mode) {
+            auto& options = gmod::ui::settings();
+            const int previous = options.crosshair;
+            options.crosshair = std::clamp(mode, 0, 2);
+            if (!options.save()) {
+                options.crosshair = previous;
+                std::cerr << "Could not save crosshair setting; the playback-bar change was reverted.\n";
             }
         };
         actions.skip = [this](float seconds) { seek(time_ + seconds); };
@@ -11815,6 +12055,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                 gmod::ui::settings().names_through_walls = true;
             } else if (argument == L"--outline-all") {
                 gmod::ui::settings().outline_all_players = true;
+            } else if (argument == L"--aim-lines") {
+                gmod::ui::settings().aim_lines = true;
+            } else if (argument == L"--crosshair" && index + 1 < argument_count) {
+                gmod::ui::settings().crosshair = std::clamp(std::stoi(arguments[++index]), 0, 2);
             } else if (argument == L"--follow-car") {
                 follow_car = true;
             } else if (argument == L"--sound-log" && index + 1 < argument_count) {

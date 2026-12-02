@@ -326,12 +326,17 @@ float effective_demo_duration(const SourceDemoScan& scan, float tick_rate) {
     }
 
     constexpr float MaxClockDisagreement = 1.25f;
-    float disagreement = scan.header.playback_time / observed_duration;
+    const float time_disagreement = scan.header.playback_time / observed_duration;
+    const bool time_clock_disagrees = time_disagreement >= MaxClockDisagreement
+        || time_disagreement <= 1.0f / MaxClockDisagreement;
+    bool tick_clock_disagrees = false;
     if (scan.header.playback_ticks > 0) {
-        disagreement = static_cast<float>(scan.header.playback_ticks)
+        const float tick_disagreement = static_cast<float>(scan.header.playback_ticks)
             / static_cast<float>(scan.last_content_tick);
+        tick_clock_disagrees = tick_disagreement >= MaxClockDisagreement
+            || tick_disagreement <= 1.0f / MaxClockDisagreement;
     }
-    if (disagreement >= MaxClockDisagreement || disagreement <= 1.0f / MaxClockDisagreement) {
+    if (time_clock_disagrees || tick_clock_disagrees) {
         return observed_duration;
     }
 

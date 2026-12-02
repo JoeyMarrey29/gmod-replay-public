@@ -22,6 +22,9 @@ constexpr int TrackHit = 10;
 constexpr int ChipBase = 100;
 constexpr int EspHit = 200;
 constexpr int EspButtonWidth = 148;
+constexpr int CrosshairHit = 201;
+constexpr int CrosshairButtonWidth = 176;
+constexpr int ToggleGap = 4;
 
 enum Button { SkipBack = 0, Reverse = 1, PlayPause = 2, SkipForward = 3, ButtonCount = 4 };
 
@@ -115,6 +118,7 @@ struct TimelineBar::Layout {
     RECT buttons[ButtonCount]{};
     RECT clock{};
     RECT esp{};
+    RECT crosshair{};
     std::vector<RECT> chips;
 };
 
@@ -131,7 +135,8 @@ TimelineBar::Layout TimelineBar::layout(int width) const {
     const int count = static_cast<int>(speed_labels_.size());
     if (count > 0) {
         const int available = std::max<int>(
-            width - Margin - static_cast<int>(result.clock.right) - EspButtonWidth - 84, count * 30);
+            width - Margin - static_cast<int>(result.clock.right) - EspButtonWidth
+                - ToggleGap - CrosshairButtonWidth - 84, count * 30);
         const int chip_width = std::clamp((available - (count - 1) * ChipGap) / count, 30, 50);
         const int total = count * chip_width + (count - 1) * ChipGap;
         int chip_x = width - Margin - total;
@@ -149,6 +154,14 @@ TimelineBar::Layout TimelineBar::layout(int width) const {
         result.esp = {esp_left, ButtonTop, std::min(esp_left + EspButtonWidth, width - Margin),
                       ButtonTop + ButtonHeight};
     }
+    // The crosshair toggle sits right of ESP and shares its space limit; it collapses to an
+    // empty rect when the window is too narrow.
+    const int toggles_right = result.chips.empty() ? width - Margin
+                                                   : static_cast<int>(result.chips.front().left) - 12;
+    const int crosshair_left = static_cast<int>(result.esp.right) + ToggleGap;
+    result.crosshair = {crosshair_left, ButtonTop,
+                        std::max(crosshair_left, std::min(crosshair_left + CrosshairButtonWidth, toggles_right)),
+                        ButtonTop + ButtonHeight};
     return result;
 }
 
@@ -203,13 +216,16 @@ void TimelineBar::set_visible(bool visible) {
 
 void TimelineBar::update(const TimelineState& state) {
     const int esp_mode = actions_.get_esp ? std::clamp(actions_.get_esp(), 0, 2) : esp_mode_;
+    const int crosshair_mode =
+        actions_.get_crosshair ? std::clamp(actions_.get_crosshair(), 0, 2) : crosshair_mode_;
     const bool discrete_change = state.playing != state_.playing || state.reverse != state_.reverse
         || state.speed_index != state_.speed_index || state.follow != state_.follow
         || state.duration != state_.duration || state.real_start != state_.real_start
-        || esp_mode != esp_mode_;
+        || esp_mode != esp_mode_ || crosshair_mode != crosshair_mode_;
     if (discrete_change || state.time != state_.time) dirty_ = true;
     state_ = state;
     esp_mode_ = esp_mode;
+    crosshair_mode_ = crosshair_mode;
     if (!visible_) return;
 
     if (IsIconic(owner_) || !IsWindowVisible(owner_)) {
@@ -267,7 +283,7 @@ void TimelineBar::mouse_move(int x, int y) {
 
 namespace {
 
-int hit_test(const RECT& track, const RECT* buttons, const RECT& esp,
+int hit_test(const RECT& track, const RECT* buttons, const RECT& esp, const RECT& crosshair,
              const std::vector<RECT>& chips, int x, int y) {
     if (y >= TrackTop - 2 && y < TrackBottom && x >= track.left - 8 && x < track.right + 8) {
         return TrackHit;
@@ -276,6 +292,7 @@ int hit_test(const RECT& track, const RECT* buttons, const RECT& esp,
         if (inside(buttons[index], x, y)) return index;
     }
     if (inside(esp, x, y)) return EspHit;
+    if (inside(crosshair, x, y)) return CrosshairHit;
     for (std::size_t index = 0; index < chips.size(); ++index) {
         if (inside(chips[index], x, y)) return ChipBase + static_cast<int>(index);
     }
@@ -288,7 +305,7 @@ void TimelineBar::mouse_down(int x, int y) {
     RECT client{};
     GetClientRect(window_, &client);
     const auto lay = layout(client.right - client.left);
-    const int hit = hit_test(lay.track, lay.buttons, lay.esp, lay.chips, x, y);
+    const int hit = hit_test(lay.track, lay.buttons, lay.esp, lay.crosshair, lay.chips, x, y);
     if (hit == TrackHit) {
         scrubbing_ = true;
         if (actions_.scrub) actions_.scrub(true);
@@ -308,7 +325,7 @@ void TimelineBar::mouse_up(int x, int y) {
         scrubbing_ = false;
         if (actions_.scrub) actions_.scrub(false);
     } else if (pressed_button_ != NoHit
-               && pressed_button_ == hit_test(lay.track, lay.buttons, lay.esp, lay.chips, x, y)) {
+               && pressed_button_ == hit_test(lay.track, lay.buttons, lay.esp, lay.crosshair, lay.chips, x, y)) {
         switch (pressed_button_) {
         case SkipBack:
             if (actions_.skip) actions_.skip(-10.0f);
@@ -329,6 +346,9 @@ void TimelineBar::mouse_up(int x, int y) {
             break;
         case EspHit:
             if (actions_.set_esp) actions_.set_esp((esp_mode_ + 1) % 3);
+            break;
+        case CrosshairHit:
+            if (actions_.set_crosshair) actions_.set_crosshair((crosshair_mode_ + 1) % 3);
             break;
         default:
             if (pressed_button_ >= ChipBase && actions_.set_speed) {
@@ -381,7 +401,7 @@ void TimelineBar::draw(HDC dc, int width) {
 
     const auto lay = layout(width);
     const int hit = hover_x_ >= 0
-        ? hit_test(lay.track, lay.buttons, lay.esp, lay.chips, hover_x_, hover_y_) : NoHit;
+        ? hit_test(lay.track, lay.buttons, lay.esp, lay.crosshair, lay.chips, hover_x_, hover_y_) : NoHit;
     const bool track_active = scrubbing_ || hit == TrackHit;
 
     // Seek track.
@@ -469,6 +489,14 @@ void TimelineBar::draw(HDC dc, int width) {
         const int mode = std::clamp(esp_mode_, 0, 2);
         SelectObject(dc, small_font_);
         text_in(dc, modes[mode], lay.esp, DT_CENTER | DT_VCENTER,
+                selected ? Text : MutedText);
+    }
+    if (lay.crosshair.right > lay.crosshair.left) {
+        const bool selected = hit == CrosshairHit || pressed_button_ == CrosshairHit;
+        if (selected) rounded(dc, lay.crosshair, 10, Hover);
+        const wchar_t* modes[]{L"Crosshair: Off", L"Crosshair: On", L"Crosshair: Line of sight"};
+        SelectObject(dc, small_font_);
+        text_in(dc, modes[std::clamp(crosshair_mode_, 0, 2)], lay.crosshair, DT_CENTER | DT_VCENTER,
                 selected ? Text : MutedText);
     }
 

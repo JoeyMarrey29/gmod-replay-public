@@ -43,8 +43,8 @@ constexpr ControlLine Controls[]{
     {L"Camera", nullptr},
     {L"F", L"Switch between following a player and free view"},
     {L"R", L"Switch first / third person (free look in vehicles)"},
-    {L"W A S D", L"Move the free view camera"},
-    {L"Space / C", L"Move the free view camera up / down"},
+    {L"W A S D", L"Move the free view camera (W / S fly where you look)"},
+    {L"Space / Ctrl", L"Move the free view camera up / down (C also lowers)"},
     {L"Hold Shift", L"Fly faster in free view"},
     {L"Mouse", L"In free view, click once to capture the mouse and look around"},
     {L"Click + drag", L"Turn the camera in third person, or in free view while\nthe Tab bar is open (the cursor is free there)"},
@@ -174,6 +174,7 @@ std::vector<EscMenu::Item> EscMenu::layout(int width, int& height) const {
                 items.back().esp_mode = mode;
             }
             note(L"Names show through walls only with\nOutline through walls enabled.");
+            add(ItemKind::Toggle, L"Aim lines (where each player looks)", &options.aim_lines, RowHeight);
             add(ItemKind::Toggle, L"Flashbang white-screen effect", &options.flashbang_screen, RowHeight);
         } else if (page_ == 2) {
             add(ItemKind::Toggle, L"Car speed", &options.car_speed, RowHeight);

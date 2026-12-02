@@ -103,17 +103,35 @@ int main(int argc, char** argv) {
             click(window, 200, 234);
             require(settings.esp_through_walls(), "ESP mode must support direct selection from None.");
             click(window, 200, 184);
-            click(window, 200, 286); // Flashbang white-screen effect.
+            require(!settings.aim_lines, "Aim lines must default to off.");
+            click(window, 200, 286); // Aim lines.
+            require(settings.aim_lines, "Display aim-lines toggle did not enable aim lines.");
+            {
+                gmod::ui::ViewerSettings aim_restored;
+                aim_restored.load();
+                require(aim_restored.aim_lines, "Enabled aim lines did not persist.");
+            }
+            click(window, 200, 286);
+            require(!settings.aim_lines, "Display aim-lines toggle did not disable aim lines.");
+            settings.crosshair = 2;
+            require(settings.save(), "Cannot save crosshair mode.");
+            {
+                gmod::ui::ViewerSettings crosshair_restored;
+                crosshair_restored.load();
+                require(crosshair_restored.crosshair == 2, "Crosshair mode did not persist.");
+            }
+            settings.crosshair = 0;
+            click(window, 200, 311); // Flashbang white-screen effect.
             require(!settings.flashbang_screen, "Display flashbang toggle did not disable the white screen.");
             gmod::ui::ViewerSettings flash_restored;
             flash_restored.load();
             require(!flash_restored.flashbang_screen, "Disabled flashbang screen did not persist.");
             capture("display-flash-disabled.bmp");
-            click(window, 200, 286);
+            click(window, 200, 311);
             require(settings.flashbang_screen, "Display flashbang toggle did not re-enable the white screen.");
             flash_restored.load();
             require(flash_restored.flashbang_screen, "Enabled flashbang screen did not persist.");
-            click(window, 200, 325); // Back.
+            click(window, 200, 350); // Back.
             click(window, 200, 230); // Audio submenu.
             RECT rect{};
             GetClientRect(window, &rect);

@@ -35,6 +35,8 @@ void ViewerSettings::load() {
         if (key == "names") names = flag;
         else if (key == "names_through_walls") names_through_walls = flag;
         else if (key == "outline_all_players") outline_all_players = flag;
+        else if (key == "aim_lines") aim_lines = flag;
+        else if (key == "crosshair") crosshair = std::clamp(value, 0, 2);
         else if (key == "steam_names") steam_names = flag;
         else if (key == "car_speed") car_speed = flag;
         else if (key == "speed_mph") speed_mph = flag;
@@ -86,6 +88,7 @@ bool ViewerSettings::save() const {
     std::ofstream output(path, std::ios::trunc);
     output << "names=" << names << "\nnames_through_walls=" << names_through_walls
            << "\noutline_all_players=" << outline_all_players
+           << "\naim_lines=" << aim_lines << "\ncrosshair=" << crosshair
            << "\nsteam_names=" << steam_names << "\ncar_speed=" << car_speed
            << "\nspeed_mph=" << speed_mph << "\nkill_feed=" << kill_feed
            << "\nradio_hud=" << radio_hud << "\ndialogs=" << dialogs

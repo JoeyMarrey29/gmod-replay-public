@@ -139,6 +139,12 @@ void test_effective_duration_uses_content_when_header_clock_disagrees() {
     require(std::fabs(actual - 2898.45f) < 0.02f,
         "A stale stop tick extended the demo beyond its recorded content.");
 
+    scan.header.playback_time = 4.0f * 60.0f * 60.0f;
+    scan.header.playback_ticks = 71965;
+    scan.last_content_tick = 71965;
+    require(std::fabs(gmod::demo::effective_demo_duration(scan, 20.0f) - 3598.25f) < 0.001f,
+        "A four-hour header duration overrode the matching recorded tick count.");
+
     scan.header.playback_time = 3598.25f;
     scan.header.playback_ticks = 71965;
     scan.last_content_tick = 71965;

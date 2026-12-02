@@ -10,6 +10,8 @@ struct ViewerSettings {
     bool names = true;                // floating name tags
     bool names_through_walls = false; // effective only with player outlines enabled
     bool outline_all_players = false; // outline every player, not just the selected one
+    bool aim_lines = false;           // line from each player's eyes to where their aim meets the world
+    int crosshair = 0;                // 0 off, 1 screen centre, 2 where the followed player's aim lands
     bool steam_names = true;          // Steam profile name above the character name
     bool car_speed = true;            // speedometer and speed on driver tags
     bool speed_mph = false;           // mph instead of km/h

@@ -27,6 +27,8 @@ struct TimelineActions {
     std::function<void(int)> set_speed;
     std::function<int()> get_esp;
     std::function<void(int)> set_esp;
+    std::function<int()> get_crosshair;   // 0 off, 1 on, 2 line of sight
+    std::function<void(int)> set_crosshair;
     std::function<void(float)> skip;   // relative seconds
     std::function<void(float)> seek;   // absolute seconds
     std::function<void(bool)> scrub;   // true when a drag starts, false when it ends
@@ -73,6 +75,7 @@ private:
     TimelineActions actions_;
     TimelineState state_;
     int esp_mode_ = 0;
+    int crosshair_mode_ = 0;
     bool visible_ = false;
     bool dirty_ = true;
     bool tracking_leave_ = false;
