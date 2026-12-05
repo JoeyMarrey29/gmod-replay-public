@@ -139,11 +139,14 @@ public sealed class VoiceTrack
         var clips = new List<VoiceClip>();
         var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        // Utterances are cut per slot in tick order, then decoded on all cores; the Opus
+        // decoding is the bulk of the work and each utterance is independent. Files and clip
+        // rows are then written in the original order.
+        var utterances = new List<(int Slot, List<VoicePacket> Packets, DemoPlayer? Player)>();
         foreach (var group in _packets.GroupBy(p => p.Slot).OrderBy(g => g.Key))
         {
             var slot = group.Key;
             var fallbackPlayer = players.FirstOrDefault(p => p.Slot == slot);
-            var utterances = new List<(List<VoicePacket> Packets, DemoPlayer? Player)>();
             List<VoicePacket>? current = null;
             DemoPlayer? currentPlayer = null;
             foreach (var packet in group.OrderBy(p => p.Tick))
@@ -154,19 +157,29 @@ public sealed class VoiceTrack
                     || packet.Tick - current[^1].Tick > UtteranceGapTicks)
                 {
                     current = [];
-                    utterances.Add((current, packetPlayer));
+                    utterances.Add((slot, current, packetPlayer));
                     currentPlayer = packetPlayer;
                 }
 
                 current.Add(packet);
             }
+        }
 
-            foreach (var (ordered, player) in utterances)
+        var decoded = new (bool Wav, short[] Pcm, int SampleRate)[utterances.Count];
+        Parallel.For(0, utterances.Count, index =>
+        {
+            var wav = VoiceDecoder.TryDecode(utterances[index].Packets, out var pcm, out var sampleRate);
+            decoded[index] = (wav, pcm, sampleRate);
+        });
+
+        for (var index = 0; index < utterances.Count; index++)
+        {
+            var (slot, ordered, player) = utterances[index];
+            var (wav, pcm, sampleRate) = decoded[index];
             {
                 var first = ordered[0].Tick;
                 var last = ordered[^1].Tick;
                 var id = player?.SteamId64 is { Length: > 0 } steam ? steam : $"slot{slot}";
-                var wav = VoiceDecoder.TryDecode(ordered, out var pcm, out var sampleRate);
                 var ext = wav ? ".wav" : ".gmodvoice";
                 var fileName = UniqueName(usedNames, $"{id}_{first}{ext}");
                 var fullPath = Path.Combine(audioDir, fileName);

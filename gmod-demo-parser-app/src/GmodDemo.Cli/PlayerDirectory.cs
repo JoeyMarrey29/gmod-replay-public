@@ -473,10 +473,13 @@ public sealed class PlayerDirectory
         return true;
     }
 
-    private static IEnumerable<int> FindAscii(byte[] payload, byte[] needle)
+    private static List<int> FindAscii(byte[] payload, byte[] needle)
     {
+        var found = new List<int>();
         var totalBits = payload.Length * 8;
         var needleBytes = needle;
+        // The payload re-aligned to each of the eight bit offsets; the search itself is vectorised.
+        var shifted = new byte[payload.Length];
         for (var shift = 0; shift < 8; shift++)
         {
             var availableBytes = (totalBits - shift) / 8;
@@ -485,22 +488,36 @@ public sealed class PlayerDirectory
                 continue;
             }
 
-            var reader = new BitReader(payload);
-            reader.Seek(shift);
-            var shifted = reader.ReadBytes(availableBytes);
-            var from = 0;
-            while (from <= shifted.Length - needleBytes.Length)
+            ReadOnlySpan<byte> window;
+            if (shift == 0)
             {
-                var at = shifted.AsSpan(from).IndexOf(needleBytes);
+                window = payload.AsSpan(0, availableBytes);
+            }
+            else
+            {
+                for (var i = 0; i < availableBytes; i++)
+                {
+                    shifted[i] = (byte)((payload[i] >> shift) | (payload[i + 1] << (8 - shift)));
+                }
+
+                window = shifted.AsSpan(0, availableBytes);
+            }
+
+            var from = 0;
+            while (from <= window.Length - needleBytes.Length)
+            {
+                var at = window[from..].IndexOf(needleBytes);
                 if (at < 0)
                 {
                     break;
                 }
 
-                yield return shift + ((from + at) * 8);
+                found.Add(shift + ((from + at) * 8));
                 from += at + 1;
             }
         }
+
+        return found;
     }
 
     public static DemoPlayer? ParseUserInfo(StringTableEntry entry)

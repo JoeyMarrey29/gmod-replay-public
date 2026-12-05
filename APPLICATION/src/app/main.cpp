@@ -63,6 +63,8 @@
 #include <cctype>
 #include <condition_variable>
 #include <deque>
+#include <future>
+#include <iterator>
 #include <exception>
 #include <mutex>
 #include <optional>
@@ -85,6 +87,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
@@ -317,6 +320,64 @@ void release_mouse() {
 // Thrown when the user cancels a load. Deliberately not a
 // std::exception so per-item `catch (const std::exception&)` blocks don't
 // swallow it.
+// Where a load stage spends its time: named sections accumulated on the loading thread and
+// printed (with the VFS traffic since the last report) when the stage ends.
+struct LoadProfile {
+    std::mutex mutex;  // sections are timed on worker threads too
+    std::map<std::string, std::pair<double, std::size_t>> sections;
+    gmod::source::vfs::Stats last_vfs{};
+    void add(const char* name, double seconds) {
+        std::lock_guard lock(mutex);
+        auto& entry = sections[name];
+        entry.first += seconds;
+        ++entry.second;
+    }
+    void report(const std::wstring& stage) {
+        std::lock_guard lock(mutex);
+        const auto vfs = gmod::source::vfs::stats();
+        if (!sections.empty()) {
+            std::vector<std::pair<std::string, std::pair<double, std::size_t>>> sorted(sections.begin(), sections.end());
+            std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+            std::wcout << L"LOAD_PROFILE " << stage << L":";
+            for (const auto& [name, value] : sorted) {
+                std::wcout << L" " << std::wstring(name.begin(), name.end()) << L"=" << value.first
+                    << L"s(n=" << value.second << L")";
+            }
+            std::wcout << L"\n";
+            sections.clear();
+        }
+        std::wcout << L"LOAD_VFS " << stage << L": exists=" << vfs.exists_calls - last_vfs.exists_calls
+            << L" exists_disk=" << vfs.exists_disk - last_vfs.exists_disk
+            << L" reads=" << vfs.reads - last_vfs.reads
+            << L" disk_reads=" << vfs.disk_reads - last_vfs.disk_reads
+            << L" read_mb=" << static_cast<double>(vfs.read_bytes - last_vfs.read_bytes) / (1024.0 * 1024.0) << L"\n";
+        last_vfs = vfs;
+    }
+};
+LoadProfile g_load_profile;
+
+// Times a run of sequential sections: next() closes one and opens the next.
+class ProfileScope {
+public:
+    explicit ProfileScope(const char* name) : name_(name), start_(std::chrono::steady_clock::now()) {}
+    ProfileScope(const ProfileScope&) = delete;
+    ProfileScope& operator=(const ProfileScope&) = delete;
+    ~ProfileScope() { stop(); }
+    void next(const char* name) {
+        stop();
+        name_ = name;
+        start_ = std::chrono::steady_clock::now();
+    }
+    void stop() {
+        if (!name_) return;
+        g_load_profile.add(name_, std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count());
+        name_ = nullptr;
+    }
+private:
+    const char* name_;
+    std::chrono::steady_clock::time_point start_;
+};
+
 struct LoadCancelled {};
 struct ViewingDenied : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -335,9 +396,11 @@ struct LoadingState {
     void begin_stage(int stage, std::wstring name, std::size_t total) {
         std::lock_guard lock(mutex_);
         const auto now = std::chrono::steady_clock::now();
-        if (!state_.stage_name.empty())
+        if (!state_.stage_name.empty()) {
             std::wcout << L"LOAD_STAGE " << state_.stage_name << L" seconds="
                 << std::chrono::duration<double>(now - stage_started_).count() << L"\n";
+            g_load_profile.report(state_.stage_name);
+        }
         stage_started_ = now;
         state_.stage = stage + stage_offset;
         state_.stage_name = std::move(name);
@@ -695,7 +758,8 @@ std::vector<std::string> resolve_fire_sounds(const gmod::demo::PerpheadsRegistry
 }
 
 struct LoadedScene {
-    std::vector<gmod::source::bsp::Triangle> triangles;
+    // Shared with the retained map's demo scenes rather than copied (hundreds of MB).
+    std::shared_ptr<const std::vector<gmod::source::bsp::Triangle>> triangles;
     std::optional<gmod::source::bsp::PlayerSpawnPoint> player_spawn;
     std::vector<WorldMaterialTexture> material_textures;
     PropRenderData prop_data;
@@ -712,7 +776,17 @@ struct LoadedScene {
     std::vector<std::filesystem::path> content_roots;  // where sounds and models are looked up
     std::unordered_map<std::string, std::string> material_surfaces;
     std::set<int> moving_map_brushes;
+    // The decal trace of `demo_audio`: the collision triangles the camera sweeps as well.
+    std::shared_ptr<const gmod::source::WorldTrace> camera_trace;
 };
+
+// Frees a bound scene's copies of the geometry and tables off the calling thread: nothing
+// waits for them. One release at a time; an earlier one is joined first.
+void release_scene_later(LoadedScene&& scene) {
+    static std::future<void> pending;
+    if (pending.valid()) pending.get();
+    pending = std::async(std::launch::async, [released = std::move(scene)]() mutable { released = LoadedScene{}; });
+}
 
 std::vector<gmod::source::bsp::Triangle> collision_triangles(
     const std::vector<gmod::source::bsp::Triangle>& triangles, const std::set<int>& moving_brushes) {
@@ -1060,6 +1134,116 @@ void check_hresult(HRESULT result, const char* operation) {
     }
 }
 
+// Compiles HLSL, keeping the bytecode under %LOCALAPPDATA%\GModReplay\ShaderCache so later
+// starts skip the compiler. The file name hashes the source, entry point, target and the
+// compiler DLL's size and write time; a blob is renamed into place only once fully written.
+ComPtr<ID3DBlob> compile_shader(const char* source, const char* name, const char* entry,
+                                const char* target, const char* what) {
+    static const std::filesystem::path cache_root = [] {
+        wchar_t buffer[32768];
+        const auto size = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, 32768);
+        if (!size || size >= 32768) return std::filesystem::path();
+        const auto root = std::filesystem::path(buffer) / L"GModReplay" / L"ShaderCache";
+        std::error_code error;
+        std::filesystem::create_directories(root, error);
+        return error ? std::filesystem::path() : root;
+    }();
+    static const std::string compiler_stamp = [] {
+        wchar_t module[MAX_PATH]{};
+        const HMODULE handle = GetModuleHandleW(L"d3dcompiler_47.dll");
+        if (!handle || !GetModuleFileNameW(handle, module, MAX_PATH)) return std::string();
+        std::error_code error;
+        const auto size = std::filesystem::file_size(module, error);
+        if (error) return std::string();
+        const auto time = std::filesystem::last_write_time(module, error).time_since_epoch().count();
+        return error ? std::string() : std::to_string(size) + ":" + std::to_string(time);
+    }();
+    std::filesystem::path file;
+    if (!cache_root.empty() && !compiler_stamp.empty()) {
+        const std::string payload = std::string(source) + "\n//" + name + ":" + entry + ":" + target + ":" + compiler_stamp;
+        const auto key = gmod::dx12::GpuAssetCache::content_key(payload.data(), payload.size(), "shader");
+        std::string hex;
+        for (const unsigned char byte : key.substr(key.size() - 32)) {
+            hex += "0123456789abcdef"[byte >> 4];
+            hex += "0123456789abcdef"[byte & 15];
+        }
+        file = cache_root / (hex + ".cso");
+        if (std::ifstream in(file, std::ios::binary); in) {
+            const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            ComPtr<ID3DBlob> blob;
+            if (!bytes.empty() && SUCCEEDED(D3DCreateBlob(bytes.size(), &blob))) {
+                std::memcpy(blob->GetBufferPointer(), bytes.data(), bytes.size());
+                return blob;
+            }
+        }
+    }
+    ComPtr<ID3DBlob> shader, errors;
+    const auto result = D3DCompile(source, std::strlen(source), name, nullptr, nullptr, entry, target, 0, 0,
+                                   &shader, &errors);
+    if (FAILED(result) && errors) std::cerr << static_cast<const char*>(errors->GetBufferPointer()) << "\n";
+    check_hresult(result, what);
+    if (!file.empty()) {
+        auto temporary = file;
+        temporary += L".tmp" + std::to_wstring(GetCurrentProcessId());
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        out.write(static_cast<const char*>(shader->GetBufferPointer()),
+                  static_cast<std::streamsize>(shader->GetBufferSize()));
+        out.close();
+        std::error_code error;
+        if (out) std::filesystem::rename(temporary, file, error);
+        if (error || !out) std::filesystem::remove(temporary, error);
+    }
+    return shader;
+}
+
+// The Direct3D 12 device on the best hardware adapter.
+struct GpuDevice {
+    ComPtr<ID3D12Device> device;
+    ComPtr<IDXGIAdapter3> adapter;
+};
+
+GpuDevice create_gpu_device() {
+    ComPtr<IDXGIFactory6> factory;
+    check_hresult(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "CreateDXGIFactory2");
+    ComPtr<IDXGIAdapter1> selected;
+    DXGI_ADAPTER_DESC1 selected_desc{};
+    for (UINT index = 0;; ++index) {
+        ComPtr<IDXGIAdapter1> candidate;
+        if (factory->EnumAdapterByGpuPreference(
+                index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                IID_PPV_ARGS(&candidate)) == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        DXGI_ADAPTER_DESC1 description{};
+        candidate->GetDesc1(&description);
+        if (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+            continue;
+        }
+        if (SUCCEEDED(D3D12CreateDevice(
+                candidate.Get(), D3D_FEATURE_LEVEL_11_0,
+                __uuidof(ID3D12Device), nullptr))) {
+            selected = candidate;
+            selected_desc = description;
+            break;
+        }
+    }
+    if (!selected) {
+        throw std::runtime_error("No hardware DirectX 12 adapter found.");
+    }
+    GpuDevice created;
+    check_hresult(D3D12CreateDevice(
+                      selected.Get(), D3D_FEATURE_LEVEL_11_0,
+                      IID_PPV_ARGS(&created.device)),
+                  "D3D12CreateDevice");
+    std::wcout << L"GPU: " << selected_desc.Description << L"\n";
+    selected.As(&created.adapter);
+    return created;
+}
+
+// Creating the device takes a quarter of a second, so it is started when a scene load starts
+// (unless a renderer or cached device exists) and collected when the renderer is built.
+std::future<GpuDevice> g_prepared_device;
+
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_SETCURSOR && LOWORD(lparam) == HTCLIENT) {
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -1289,10 +1473,15 @@ public:
         const std::optional<gmod::source::bsp::SkyPaint>& sky_paint,
         const std::optional<gmod::source::bsp::SunLight>& sun,
         const std::optional<gmod::source::bsp::PlayerSpawnPoint>& spawn,
-        bool vsync, gmod::dx12::GpuAssetCache* asset_cache = nullptr) {
+        bool vsync, gmod::dx12::GpuAssetCache* asset_cache = nullptr,
+        std::shared_ptr<const gmod::source::WorldTrace> camera_trace = nullptr) {
         asset_cache_ = asset_cache;
         window_ = window;
-        camera_world_ = std::make_unique<gmod::source::WorldTrace>(triangles,true);
+        ProfileScope section("gpu:camera_trace");
+        // The scene's collision trace when it has one; otherwise swept over every triangle.
+        camera_world_ = camera_trace ? std::move(camera_trace)
+            : std::make_shared<gmod::source::WorldTrace>(triangles, true);
+        section.next("gpu:setup_fields");
         camera_transforms_ = prop_data.transforms;
         sun_ = sun;
         if (sky_camera) {
@@ -1306,17 +1495,37 @@ public:
         }
         sky_paint_ = sky_paint;
         vsync_ = vsync;
+        section.next("gpu:create_device");
         create_device();
+        section.next("gpu:swap_chain");
         create_swap_chain(g_surface ? g_surface : window);
+        section.next("gpu:render_targets");
         create_render_targets();
+        section.next("gpu:frame_resources");
         create_frame_resources();
-        create_world_textures(materials, prop_data);
-        create_lightmap_texture(lightmap);
-        create_world_pipeline(triangles, materials, prop_data, spawn);
+        // The prop geometry is the largest upload: it is filled and copied while the textures,
+        // lightmap and pipelines are set up, and waited for at the end of the world pipeline.
+        section.next("gpu:prop_geometry");
+        begin_static_uploads();
+        try {
+            upload_prop_geometry(prop_data);
+            section.next("gpu:world_textures");
+            create_world_textures(materials, prop_data);
+            section.next("gpu:lightmap");
+            create_lightmap_texture(lightmap);
+            section.next("gpu:world_pipeline");
+            create_world_pipeline(triangles, materials, prop_data, spawn);
+        } catch (...) {
+            abandon_static_uploads();
+            throw;
+        }
         map_camera_ = {initial_camera_x_, initial_camera_y_, initial_camera_z_,
             initial_camera_yaw_, initial_camera_pitch_};
+        section.next("gpu:texture_decoders");
         // Started last: a throwing constructor must not leave joinable threads.
         start_texture_decoders();
+        section.stop();
+        g_load_profile.report(L"GPU setup");
     }
 
     ~Dx12Foundation() {
@@ -1324,6 +1533,10 @@ public:
         if (fence_event_) {
             wait_for_gpu();
             CloseHandle(fence_event_);
+        }
+        if (copy_fence_event_) {
+            wait_for_copies();
+            CloseHandle(copy_fence_event_);
         }
     }
 
@@ -1385,7 +1598,15 @@ public:
                 throw std::runtime_error("Retained world material is missing from the new scene.");
             batch.texture_index = material_slot(material - scene.material_textures.begin());
         }
-        create_prop_buffers(scene.material_textures, scene.prop_data);
+        begin_static_uploads();
+        try {
+            upload_prop_geometry(scene.prop_data);
+            create_prop_buffers(scene.material_textures, scene.prop_data);
+        } catch (...) {
+            abandon_static_uploads();
+            throw;
+        }
+        end_static_uploads();
         write_outline_view();
         write_scope_view();
         write_water_views();
@@ -1396,10 +1617,13 @@ public:
     void bind_map_brushes(const LoadedScene& scene) {
         for (auto& batch : world_batches_)
             batch.active = !scene.moving_map_brushes.contains(batch.map_brush);
-        if (std::any_of(scene.triangles.begin(), scene.triangles.end(),
-            [](const auto& triangle) { return triangle.map_brush >= 0; }))
-            camera_world_ = std::make_unique<gmod::source::WorldTrace>(
-                collision_triangles(scene.triangles, scene.moving_map_brushes), true);
+        if (scene.camera_trace) {
+            camera_world_ = scene.camera_trace;
+        } else if (std::any_of(scene.triangles->begin(), scene.triangles->end(),
+            [](const auto& triangle) { return triangle.map_brush >= 0; })) {
+            camera_world_ = std::make_shared<gmod::source::WorldTrace>(
+                collision_triangles(*scene.triangles, scene.moving_map_brushes), true);
+        }
         std::cout << "MAP_BRUSH_BIND recorded=" << scene.moving_map_brushes.size() << "\n";
     }
 
@@ -1416,6 +1640,7 @@ public:
     void render() {
         const UINT frame = swap_chain_->GetCurrentBackBufferIndex();
         wait_for_fence(frame_fence_values_[frame]);
+        release_finished_uploads();
         upload_effect_vertices(frame);
         stream_world_materials();
         update_camera(frame);
@@ -2119,26 +2344,39 @@ private:
                 "buffer:" + std::to_string(size) + ":" + std::to_string(final_state));
             if (auto cached = asset_cache_->find(cache_key)) return cached;
         }
+        ProfileScope section("buf:create");
+        const auto fill_upload = [device = device_, data, size] {
+            auto upload = gmod::dx12::create_buffer(
+                device.Get(), size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+            void* mapped = nullptr;
+            D3D12_RANGE range{0, 0};
+            check_hresult(upload->Map(0, &range, &mapped), "Map static buffer upload");
+            std::memcpy(mapped, data, static_cast<std::size_t>(size));
+            upload->Unmap(0, nullptr);
+            return upload;
+        };
+        if (batching_uploads_) {
+            // Each upload heap of a batch is created and filled on its own thread while the
+            // destination is created here; the copies are recorded when the batch is submitted,
+            // so `data` stays valid until then. (Creating every destination first and starting
+            // the fills together afterwards was measured slower: the burst of fills slowed
+            // everything that followed.)
+            auto filling = std::async(std::launch::async, fill_upload);
+            section.next("buf:default");
+            auto buffer = gmod::dx12::create_buffer(
+                device_.Get(), size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, false);
+            pending_uploads_.push_back({buffer, std::move(filling), size});
+            if (!cache_key.empty()) pending_cached_buffers_.emplace_back(std::move(cache_key), buffer);
+            return buffer;
+        }
         auto buffer = gmod::dx12::create_buffer(
-            device_.Get(), size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-        auto upload = gmod::dx12::create_buffer(
-            device_.Get(), size, D3D12_HEAP_TYPE_UPLOAD,
-            D3D12_RESOURCE_STATE_GENERIC_READ);
-        void* mapped = nullptr;
-        D3D12_RANGE range{0, 0};
-        check_hresult(upload->Map(0, &range, &mapped), "Map static buffer upload");
-        std::memcpy(mapped, data, static_cast<std::size_t>(size));
-        upload->Unmap(0, nullptr);
+            device_.Get(), size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, false);
+        section.next("buf:copy");
+        const auto upload = fill_upload();
+        section.next("buf:record");
         upload_allocator_->Reset();
         command_list_->Reset(upload_allocator_.Get(), nullptr);
-        command_list_->CopyBufferRegion(buffer.Get(), 0, upload.Get(), 0, size);
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource = buffer.Get();
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        barrier.Transition.StateAfter = final_state;
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        command_list_->ResourceBarrier(1, &barrier);
+        record_static_upload(command_list_.Get(), buffer.Get(), upload.Get(), size, final_state);
         command_list_->Close();
         ID3D12CommandList* lists[] = {command_list_.Get()};
         command_queue_->ExecuteCommandLists(1, lists);
@@ -2146,6 +2384,105 @@ private:
         if (!cache_key.empty()) asset_cache_->store(cache_key, buffer);
         return buffer;
     }
+
+    void record_static_upload(ID3D12GraphicsCommandList* list, ID3D12Resource* buffer,
+                              ID3D12Resource* upload, UINT64 size, D3D12_RESOURCE_STATES final_state) {
+        list->CopyBufferRegion(buffer, 0, upload, 0, size);
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = buffer;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.StateAfter = final_state;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        list->ResourceBarrier(1, &barrier);
+    }
+
+    // Between begin and end, static buffers are filled on worker threads, recorded into one
+    // command list and copied with a single submit and a single wait, instead of one round
+    // trip to the GPU per buffer. submit_static_uploads() starts the copies early so the wait
+    // overlaps the CPU work that follows.
+    void begin_static_uploads() {
+        batching_uploads_ = true;
+    }
+
+    void submit_static_uploads() {
+        if (pending_uploads_.empty()) return;
+        ProfileScope section("buf:fill_wait");
+        std::vector<ComPtr<ID3D12Resource>> uploads;
+        uploads.reserve(pending_uploads_.size());
+        for (auto& pending : pending_uploads_) uploads.push_back(pending.upload.get());
+        section.next("buf:record");
+        auto& slot = upload_slots_[next_upload_slot_++ % upload_slots_.size()];
+        if (slot.fence && copy_fence_->GetCompletedValue() < slot.fence) {
+            check_hresult(copy_fence_->SetEventOnCompletion(slot.fence, copy_fence_event_),
+                          "Set copy fence event");
+            WaitForSingleObject(copy_fence_event_, INFINITE);
+        }
+        slot.allocator->Reset();
+        slot.list->Reset(slot.allocator.Get(), nullptr);
+        // A copy queue promotes COMMON buffers to COPY_DEST by itself and leaves them in
+        // COMMON, from where the main queue reads them without a barrier.
+        for (std::size_t index = 0; index < pending_uploads_.size(); ++index) {
+            const auto& pending = pending_uploads_[index];
+            slot.list->CopyBufferRegion(pending.buffer.Get(), 0, uploads[index].Get(), 0, pending.size);
+        }
+        slot.list->Close();
+        ID3D12CommandList* lists[] = {slot.list.Get()};
+        copy_queue_->ExecuteCommandLists(1, lists);
+        ++copy_fence_value_;
+        check_hresult(copy_queue_->Signal(copy_fence_.Get(), copy_fence_value_), "Signal copy fence");
+        slot.fence = copy_fence_value_;
+        pending_uploads_.clear();
+        submitted_uploads_.insert(submitted_uploads_.end(), uploads.begin(), uploads.end());
+    }
+
+    void end_static_uploads() {
+        submit_static_uploads();
+        batching_uploads_ = false;
+        if (copy_fence_value_ > awaited_copy_value_) {
+            // Everything the main queue does from here on runs after the copies.
+            check_hresult(command_queue_->Wait(copy_fence_.Get(), copy_fence_value_), "Wait for copies");
+            awaited_copy_value_ = copy_fence_value_;
+        }
+        if (asset_cache_) for (auto& [key, buffer] : pending_cached_buffers_) asset_cache_->store(key, buffer);
+        pending_cached_buffers_.clear();
+    }
+
+    void abandon_static_uploads() {
+        batching_uploads_ = false;
+        for (auto& pending : pending_uploads_) {
+            try { pending.upload.get(); } catch (...) {}  // the fill threads must finish first
+        }
+        pending_uploads_.clear();
+        wait_for_copies();
+        pending_cached_buffers_.clear();
+    }
+
+    // CPU wait for the copy queue; the upload heaps are released with it.
+    void wait_for_copies() {
+        if (copy_fence_ && copy_fence_->GetCompletedValue() < copy_fence_value_) {
+            check_hresult(copy_fence_->SetEventOnCompletion(copy_fence_value_, copy_fence_event_),
+                          "Set copy fence event");
+            WaitForSingleObject(copy_fence_event_, INFINITE);
+        }
+        submitted_uploads_.clear();
+    }
+
+    // Checked each frame: upload heaps go once their copies are through.
+    void release_finished_uploads() {
+        if (!submitted_uploads_.empty() && copy_fence_->GetCompletedValue() >= copy_fence_value_)
+            submitted_uploads_.clear();
+    }
+
+    struct PendingUpload {
+        ComPtr<ID3D12Resource> buffer;
+        std::future<ComPtr<ID3D12Resource>> upload;
+        UINT64 size = 0;
+    };
+    bool batching_uploads_ = false;
+    std::vector<PendingUpload> pending_uploads_;
+    std::vector<ComPtr<ID3D12Resource>> submitted_uploads_;
+    std::vector<std::pair<std::string, ComPtr<ID3D12Resource>>> pending_cached_buffers_;
 
     void cull_props(UINT frame) {
         for (auto& pass : variant_visible_) {
@@ -2323,6 +2660,7 @@ private:
             if (gmod::source::CustomWeaponMaterials::original_name(materials[i].material)
                 == "models/jarheads/weapons/attachments/rifle_sights/lens/rt")
                 scope_lens_materials_.push_back(material_slot(i));
+        ProfileScope section("tex:heap_and_fallbacks");
         world_textures_.resize(MaterialSlotCount * (materials.size() + 1));
         // Reserved slots: 0 neutral grey, 1 missing-texture magenta, 2 water.
         upload_texture(FallbackSlot, {1, 1, {200, 200, 200, 255}});
@@ -2334,12 +2672,16 @@ private:
 
         // One decode request per unique file; every slot that shares the file
         // is bound to the same GPU texture once it arrives.
+        section.next("tex:requests");
         std::map<std::filesystem::path, std::size_t> request_by_path;
         auto request = [&](const std::filesystem::path& path, bool png,
                            std::size_t slot, std::size_t failure_slot) {
             if (asset_cache_) {
                 try {
-                    if (auto cached = asset_cache_->find(gmod::dx12::GpuAssetCache::texture_source_key(path, png))) {
+                    ProfileScope key_section("tex:source_key");
+                    const auto key = gmod::dx12::GpuAssetCache::texture_source_key(path, png);
+                    key_section.stop();
+                    if (auto cached = asset_cache_->find(key)) {
                         world_textures_[slot] = std::move(cached);
                         bind_texture(slot, slot);
                         return;
@@ -2734,7 +3076,7 @@ private:
     gmod::dx12::FrameTextOverlay::Painter frame_text_painter_;
     std::optional<std::array<float, 2>> follow_look_; // Source pitch/yaw for a locked chase camera
     float follow_height_ = 60.0f;
-    std::unique_ptr<gmod::source::WorldTrace> camera_world_;
+    std::shared_ptr<const gmod::source::WorldTrace> camera_world_;
     std::vector<Matrix4> camera_transforms_;
 
     float chase_fraction(const std::array<float,3>& start, const std::array<float,3>& end) const {
@@ -3159,6 +3501,7 @@ private:
         if (triangles.empty()) {
             throw std::runtime_error("BSP contained no world triangles.");
         }
+        ProfileScope section("pipe:bounds");
         gmod::source::bsp::Vec3 min{
             std::numeric_limits<float>::max(),
             std::numeric_limits<float>::max(),
@@ -3175,15 +3518,27 @@ private:
             max.y = std::max(max.y, point.y);
             max.z = std::max(max.z, point.z);
         };
+        // Triangles come in runs that share a material; each name is examined once.
+        std::unordered_map<std::string, bool> sky_names;
+        const std::string* sky_run_name = nullptr;
+        bool sky_run = false;
+        const auto is_sky_material = [&](const std::string& name) {
+            if (sky_run_name && *sky_run_name == name) return sky_run;
+            auto found = sky_names.find(name);
+            if (found == sky_names.end()) {
+                auto lower = name;
+                std::transform(lower.begin(), lower.end(), lower.begin(),
+                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                found = sky_names.emplace(name, lower.find("skybox") != std::string::npos
+                    || lower.find("toolssky") != std::string::npos).first;
+            }
+            sky_run_name = &name;
+            sky_run = found->second;
+            return sky_run;
+        };
         std::size_t camera_bounds_triangles = 0;
         for (const auto& triangle : triangles) {
-            auto material = triangle.material;
-            std::transform(material.begin(), material.end(), material.begin(),
-                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (triangle.sky_3d || material.find("skybox") != std::string::npos
-                || material.find("toolssky") != std::string::npos) {
-                continue;
-            }
+            if (triangle.sky_3d || is_sky_material(triangle.material)) continue;
             include(triangle.a);
             include(triangle.b);
             include(triangle.c);
@@ -3220,18 +3575,26 @@ private:
         }
         initial_camera_far_ = std::max({width, depth, height}) * 3.0f;
         std::map<std::tuple<std::string, bool, int>, std::vector<WorldVertex>> grouped;
-        std::map<std::string, const WorldMaterialTexture*> material_lookup;
+        std::unordered_map<std::string, const WorldMaterialTexture*> material_lookup;
         for (const auto& material : materials) {
-
             material_lookup.emplace(material.material, &material);
         }
+        const std::string* material_run_name = nullptr;
+        const WorldMaterialTexture* material_run = nullptr;
+        const auto find_material = [&](const std::string& name) {
+            if (material_run_name && *material_run_name == name) return material_run;
+            const auto found = material_lookup.find(name);
+            material_run_name = &name;
+            material_run = found == material_lookup.end() ? nullptr : found->second;
+            return material_run;
+        };
         // Group horizontal water surfaces by elevation. Rivers and the ocean can
         // use different planes; select the nearby visible body for the reflection.
+        section.next("pipe:water_planes");
         std::map<int, WaterPlane> planes;
         for (const auto& triangle : triangles) {
-            const auto material = material_lookup.find(triangle.material);
-            if (triangle.sky_3d || material == material_lookup.end()
-                || (material->second->material_flags & (4u | 128u)) != 4u) continue;
+            const auto* material = find_material(triangle.material);
+            if (triangle.sky_3d || !material || (material->material_flags & (4u | 128u)) != 4u) continue;
             if (std::abs(triangle.a.z - triangle.b.z) > 0.5f
                 || std::abs(triangle.a.z - triangle.c.z) > 0.5f) continue;
             const float area = std::abs((triangle.b.x-triangle.a.x)*(triangle.c.y-triangle.a.y)
@@ -3250,18 +3613,21 @@ private:
             if (plane.area >= 4096) water_planes_.push_back(plane);
         }
         std::cout << "WATER_PLANES count=" << water_planes_.size() << "\n";
+        section.next("pipe:grouping");
         std::size_t rescaled_triangles = 0;
+        std::vector<WorldVertex>* group = nullptr;
+        const std::string* group_name = nullptr;
+        bool group_sky = false;
+        int group_brush = 0;
         for (const auto& triangle : triangles) {
             // BSP UVs are normalised by texdata size; the engine divides by the
             // runtime base texture's mapping size instead.
             float scale_u = 1.0f;
             float scale_v = 1.0f;
-            const auto found = material_lookup.find(triangle.material);
-            if (found != material_lookup.end()
-                && found->second->mapping_size[0] > 0.0f
-                && found->second->mapping_size[1] > 0.0f) {
-                scale_u = triangle.texdata_size[0] / found->second->mapping_size[0];
-                scale_v = triangle.texdata_size[1] / found->second->mapping_size[1];
+            const auto* found = find_material(triangle.material);
+            if (found && found->mapping_size[0] > 0.0f && found->mapping_size[1] > 0.0f) {
+                scale_u = triangle.texdata_size[0] / found->mapping_size[0];
+                scale_v = triangle.texdata_size[1] / found->mapping_size[1];
                 if (scale_u != 1.0f || scale_v != 1.0f) {
                     ++rescaled_triangles;
                 }
@@ -3274,20 +3640,27 @@ private:
                     triangle.blend[corner] / 255.0f,
                     {triangle.lightmap_uv[corner][0], triangle.lightmap_uv[corner][1], 0.0f}};
             };
-            auto& vertices = grouped[{triangle.material, triangle.sky_3d, triangle.map_brush}];
+            if (!group || *group_name != triangle.material || group_sky != triangle.sky_3d
+                || group_brush != triangle.map_brush) {
+                group = &grouped[{triangle.material, triangle.sky_3d, triangle.map_brush}];
+                group_name = &triangle.material;
+                group_sky = triangle.sky_3d;
+                group_brush = triangle.map_brush;
+            }
+            auto& vertices = *group;
             vertices.push_back(convert(triangle.a, 0));
             vertices.push_back(convert(triangle.b, 1));
             vertices.push_back(convert(triangle.c, 2));
         }
         std::wcout << L"World triangles rescaled to runtime texture size: "
                    << rescaled_triangles << L"\n";
+        section.next("pipe:batches");
         std::vector<WorldVertex> vertices;
         for (const auto& [group, grouped_vertices] : grouped) {
             const auto& [material_name, sky, brush] = group;
-            const auto found_material = std::find_if(materials.begin(), materials.end(),
-                [&](const auto& material) { return material.material == material_name; });
-            if (found_material == materials.end() || grouped_vertices.empty()) continue;
-            const auto& material = *found_material;
+            const auto found_material = material_lookup.find(material_name);
+            if (found_material == material_lookup.end() || grouped_vertices.empty()) continue;
+            const auto& material = *found_material->second;
             WorldBatch batch;
             batch.material = material.material;
             batch.sky = sky;
@@ -3307,9 +3680,12 @@ private:
             throw std::runtime_error("No world material batches contained vertices.");
         }
 
+        section.next("pipe:vertex_upload");
         world_vertex_buffer_ = create_static_buffer(
             vertices.data(), vertices.size() * sizeof(WorldVertex),
             D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, true);
+        submit_static_uploads();  // copies while the shaders and pipelines are set up
+        section.next("pipe:shader_source");
         world_vertex_view_ = {
             world_vertex_buffer_->GetGPUVirtualAddress(),
             static_cast<UINT>(vertices.size() * sizeof(WorldVertex)),
@@ -3649,20 +4025,12 @@ private:
                 return color;
             }
         )";
-        ComPtr<ID3DBlob> vertex_shader;
-        ComPtr<ID3DBlob> pixel_shader;
+        section.next("pipe:shaders");
+        const auto vertex_shader = compile_shader(vertex_source, "world_vs", "main", "vs_5_0", "Compile world vertex shader");
+        const auto pixel_shader = compile_shader(pixel_source, "world_ps", "main", "ps_5_0", "Compile world pixel shader");
         ComPtr<ID3DBlob> errors;
-        check_hresult(D3DCompile(
-                          vertex_source, std::strlen(vertex_source), "world_vs",
-                          nullptr, nullptr, "main", "vs_5_0", 0, 0,
-                          &vertex_shader, &errors),
-                      "Compile world vertex shader");
-        check_hresult(D3DCompile(
-                          pixel_source, std::strlen(pixel_source), "world_ps",
-                          nullptr, nullptr, "main", "ps_5_0", 0, 0,
-                          &pixel_shader, &errors),
-                      "Compile world pixel shader");
 
+        section.next("pipe:root_signature_and_pso");
         D3D12_ROOT_SIGNATURE_DESC root_description{};
         D3D12_ROOT_PARAMETER camera_parameter{};
         camera_parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -3802,12 +4170,18 @@ private:
         check_hresult(device_->CreateGraphicsPipelineState(
                           &pipeline, IID_PPV_ARGS(&additive_pipeline_state_)),
                       "Create additive pipeline state");
+        section.next("pipe:outline_pipelines");
         create_outline_pipelines(pipeline);
+        section.next("pipe:effect_pipelines");
         create_effect_pipelines(pipeline);
+        section.next("pipe:sky_pipeline");
         if (sky_paint_) {
             create_sky_pipeline();
         }
+        section.next("pipe:prop_buffers");
         create_prop_buffers(materials, prop_data);
+        end_static_uploads();
+        section.next("pipe:views");
         write_outline_view();
         write_scope_view();
         write_water_views();
@@ -3862,12 +4236,7 @@ private:
             float4 white(Pixel p) : SV_TARGET { return float4(1,1,1,screenOpacity); }
         )";
         auto compile = [&](const char* entry, const char* target) {
-            ComPtr<ID3DBlob> shader, errors;
-            const auto result = D3DCompile(source, std::strlen(source), "combat_effects", nullptr,
-                nullptr, entry, target, 0, 0, &shader, &errors);
-            if (FAILED(result) && errors) std::cerr << static_cast<const char*>(errors->GetBufferPointer()) << "\n";
-            check_hresult(result, "Compile combat effect shader");
-            return shader;
+            return compile_shader(source, "combat_effects", entry, target, "Compile combat effect shader");
         };
         const auto vs = compile("vs","vs_5_0");
         const auto ps = compile("decal","ps_5_0");
@@ -4010,18 +4379,9 @@ private:
             }
         )";
         ComPtr<ID3DBlob> mask_shader;
-        ComPtr<ID3DBlob> composite_vs;
-        ComPtr<ID3DBlob> composite_ps;
-        ComPtr<ID3DBlob> errors;
-        check_hresult(D3DCompile(mask_source, std::strlen(mask_source), "outline_mask_ps",
-                                 nullptr, nullptr, "main", "ps_5_0", 0, 0, &mask_shader, &errors),
-                      "Compile outline mask shader");
-        check_hresult(D3DCompile(composite_vertex, std::strlen(composite_vertex), "outline_vs",
-                                 nullptr, nullptr, "main", "vs_5_0", 0, 0, &composite_vs, &errors),
-                      "Compile outline vertex shader");
-        check_hresult(D3DCompile(composite_pixel, std::strlen(composite_pixel), "outline_ps",
-                                 nullptr, nullptr, "main", "ps_5_0", 0, 0, &composite_ps, &errors),
-                      "Compile outline pixel shader");
+        mask_shader = compile_shader(mask_source, "outline_mask_ps", "main", "ps_5_0", "Compile outline mask shader");
+        const auto composite_vs = compile_shader(composite_vertex, "outline_vs", "main", "vs_5_0", "Compile outline vertex shader");
+        const auto composite_ps = compile_shader(composite_pixel, "outline_ps", "main", "ps_5_0", "Compile outline pixel shader");
         pipeline.PS = {mask_shader->GetBufferPointer(), mask_shader->GetBufferSize()};
         pipeline.BlendState.RenderTarget[0].BlendEnable = FALSE;
         pipeline.DepthStencilState.DepthEnable = TRUE;
@@ -4119,19 +4479,8 @@ private:
                 return float4(saturate(sky + sunColor.rgb * (disc + glow)), 1.0);
             }
         )";
-        ComPtr<ID3DBlob> vertex_shader;
-        ComPtr<ID3DBlob> pixel_shader;
-        ComPtr<ID3DBlob> errors;
-        check_hresult(D3DCompile(
-                          vertex_source, std::strlen(vertex_source), "sky_vs",
-                          nullptr, nullptr, "main", "vs_5_0", 0, 0,
-                          &vertex_shader, &errors),
-                      "Compile sky vertex shader");
-        check_hresult(D3DCompile(
-                          pixel_source, std::strlen(pixel_source), "sky_ps",
-                          nullptr, nullptr, "main", "ps_5_0", 0, 0,
-                          &pixel_shader, &errors),
-                      "Compile sky pixel shader");
+        const auto vertex_shader = compile_shader(vertex_source, "sky_vs", "main", "vs_5_0", "Compile sky vertex shader");
+        const auto pixel_shader = compile_shader(pixel_source, "sky_ps", "main", "ps_5_0", "Compile sky pixel shader");
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
         pipeline.pRootSignature = root_signature_.Get();
         pipeline.VS = {vertex_shader->GetBufferPointer(), vertex_shader->GetBufferSize()};
@@ -4153,31 +4502,10 @@ private:
                       "Create sky pipeline state");
     }
 
-    void create_prop_buffers(
-        const std::vector<WorldMaterialTexture>& materials,
-        const PropRenderData& prop_data) {
-        scope_meshes_.clear();
-        for (const auto& batch : prop_data.batches) {
-            const auto& variant = prop_data.variants[batch.variant];
-            if (!variant.first_person) continue;
-            const auto material = std::find_if(materials.begin(), materials.end(),
-                [&](const auto& entry) { return entry.material == batch.material; });
-            if (material == materials.end()
-                || !is_scope_lens(material_slot(static_cast<std::size_t>(material-materials.begin())))) continue;
-            for (UINT i = 0; i < variant.instance_count; ++i) {
-                const auto& instance = prop_data.instances[variant.first_instance+i];
-                if (!instance.dynamic) continue;
-                ScopeMesh mesh;
-                mesh.transform = instance.transform;
-                for (UINT index = 0; index < batch.index_count; ++index) {
-                    const auto vertex = batch.base_vertex + prop_data.indices[batch.index_offset+index];
-                    mesh.vertices.push_back({prop_data.vertices.at(vertex),
-                        prop_data.skin.empty() ? std::array<std::uint32_t, 2>{} : prop_data.skin.at(vertex)});
-                }
-                scope_meshes_.push_back(std::move(mesh));
-            }
-        }
-        if (g_headless) std::cout << "SCOPE_MESHES count=" << scope_meshes_.size() << "\n";
+    // The prop geometry, transform, ambient and skin buffers. Called inside a static upload
+    // batch; the data must stay valid until the batch is submitted.
+    static constexpr std::array<std::uint32_t, 2> kEmptySkin{};
+    void create_prop_static_buffers(const PropRenderData& prop_data) {
         if (prop_data.transforms.empty()) {
             throw std::runtime_error("Static-prop transform table is missing its identity entry.");
         }
@@ -4237,12 +4565,48 @@ private:
         if (!prop_data.skin.empty() && prop_data.skin.size() != prop_data.vertices.size()) {
             throw std::runtime_error("Static-prop skin data does not match its vertices.");
         }
-        const std::array<std::uint32_t, 2> empty_skin{};
         const bool has_skin = !prop_data.skin.empty();
         prop_skin_buffer_ = create_static_buffer(
-            has_skin ? prop_data.skin.data() : &empty_skin,
-            (has_skin ? prop_data.skin.size() : 1) * sizeof(empty_skin),
+            has_skin ? prop_data.skin.data() : &kEmptySkin,
+            (has_skin ? prop_data.skin.size() : 1) * sizeof(kEmptySkin),
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+    }
+
+    void upload_prop_geometry(const PropRenderData& prop_data) {
+        ProfileScope section("pb:static_buffers");
+        create_prop_static_buffers(prop_data);
+        submit_static_uploads();
+    }
+
+    void create_prop_buffers(
+        const std::vector<WorldMaterialTexture>& materials,
+        const PropRenderData& prop_data) {
+        ProfileScope section("pb:scope_meshes");
+        scope_meshes_.clear();
+        for (const auto& batch : prop_data.batches) {
+            const auto& variant = prop_data.variants[batch.variant];
+            if (!variant.first_person) continue;
+            const auto material = std::find_if(materials.begin(), materials.end(),
+                [&](const auto& entry) { return entry.material == batch.material; });
+            if (material == materials.end()
+                || !is_scope_lens(material_slot(static_cast<std::size_t>(material-materials.begin())))) continue;
+            for (UINT i = 0; i < variant.instance_count; ++i) {
+                const auto& instance = prop_data.instances[variant.first_instance+i];
+                if (!instance.dynamic) continue;
+                ScopeMesh mesh;
+                mesh.transform = instance.transform;
+                for (UINT index = 0; index < batch.index_count; ++index) {
+                    const auto vertex = batch.base_vertex + prop_data.indices[batch.index_offset+index];
+                    mesh.vertices.push_back({prop_data.vertices.at(vertex),
+                        prop_data.skin.empty() ? std::array<std::uint32_t, 2>{} : prop_data.skin.at(vertex)});
+                }
+                scope_meshes_.push_back(std::move(mesh));
+            }
+        }
+        if (g_headless) std::cout << "SCOPE_MESHES count=" << scope_meshes_.size() << "\n";
+        section.next("pb:views");
+        const std::array<std::uint32_t, 2> empty_skin{};
+        const bool has_skin = !prop_data.skin.empty();
         D3D12_SHADER_RESOURCE_VIEW_DESC skin_view{};
         skin_view.Format = DXGI_FORMAT_UNKNOWN;
         skin_view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -4286,6 +4650,7 @@ private:
         lightmap_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         lightmap_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         lightmap_view.Texture2D.MipLevels = 1;
+        section.next("pb:frame_buffers");
         for (UINT frame = 0; frame < FrameCount; ++frame) {
             visible_buffers_[frame] = gmod::dx12::create_buffer(
                 device_.Get(), visible_capacity_ * sizeof(std::uint32_t),
@@ -4342,6 +4707,7 @@ private:
                 texture_heap_.cpu(instance_table_slot(frame) + 7));
         }
 
+        section.next("pb:batches");
         std::map<std::string, UINT> material_indices;
         for (std::size_t index = 0; index < materials.size(); ++index) {
             material_indices.emplace(
@@ -4378,39 +4744,9 @@ private:
             create_command_queue();
             return;
         }
-        ComPtr<IDXGIFactory6> factory;
-        check_hresult(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "CreateDXGIFactory2");
-        ComPtr<IDXGIAdapter1> selected;
-        DXGI_ADAPTER_DESC1 selected_desc{};
-        for (UINT index = 0;; ++index) {
-            ComPtr<IDXGIAdapter1> candidate;
-            if (factory->EnumAdapterByGpuPreference(
-                    index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                    IID_PPV_ARGS(&candidate)) == DXGI_ERROR_NOT_FOUND) {
-                break;
-            }
-            DXGI_ADAPTER_DESC1 description{};
-            candidate->GetDesc1(&description);
-            if (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
-                continue;
-            }
-            if (SUCCEEDED(D3D12CreateDevice(
-                    candidate.Get(), D3D_FEATURE_LEVEL_11_0,
-                    __uuidof(ID3D12Device), nullptr))) {
-                selected = candidate;
-                selected_desc = description;
-                break;
-            }
-        }
-        if (!selected) {
-            throw std::runtime_error("No hardware DirectX 12 adapter found.");
-        }
-        check_hresult(D3D12CreateDevice(
-                          selected.Get(), D3D_FEATURE_LEVEL_11_0,
-                          IID_PPV_ARGS(&device_)),
-                      "D3D12CreateDevice");
-        std::wcout << L"GPU: " << selected_desc.Description << L"\n";
-        selected.As(&adapter_);
+        const GpuDevice created = g_prepared_device.valid() ? g_prepared_device.get() : create_gpu_device();
+        device_ = created.device;
+        adapter_ = created.adapter;
         if (asset_cache_) {
             asset_cache_->device = device_;
             asset_cache_->adapter = adapter_;
@@ -4632,6 +4968,30 @@ private:
                           D3D12_COMMAND_LIST_TYPE_DIRECT,
                           IID_PPV_ARGS(&upload_allocator_)),
                       "Create upload command allocator");
+        // Batched static uploads run on a copy queue. The main queue waits for them on the GPU
+        // at the end of the batch, so texture uploads and the first frame never stall the CPU.
+        D3D12_COMMAND_QUEUE_DESC copy_description{};
+        copy_description.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+        check_hresult(device_->CreateCommandQueue(&copy_description, IID_PPV_ARGS(&copy_queue_)),
+                      "Create copy queue");
+        for (auto& slot : upload_slots_) {
+            check_hresult(device_->CreateCommandAllocator(
+                              D3D12_COMMAND_LIST_TYPE_COPY,
+                              IID_PPV_ARGS(&slot.allocator)),
+                          "Create static upload command allocator");
+            check_hresult(device_->CreateCommandList(
+                              0, D3D12_COMMAND_LIST_TYPE_COPY,
+                              slot.allocator.Get(), nullptr,
+                              IID_PPV_ARGS(&slot.list)),
+                          "Create static upload command list");
+            slot.list->Close();
+        }
+        check_hresult(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copy_fence_)),
+                      "Create copy fence");
+        copy_fence_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!copy_fence_event_) {
+            throw std::runtime_error("CreateEventW failed.");
+        }
         check_hresult(device_->CreateFence(
                           0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)),
                       "Create fence");
@@ -4815,6 +5175,18 @@ private:
     Matrix4 view_projection_{};
     ComPtr<IDXGIAdapter3> adapter_;
     ComPtr<ID3D12CommandAllocator> upload_allocator_;
+    ComPtr<ID3D12CommandQueue> copy_queue_;
+    struct UploadSlot {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        UINT64 fence = 0;  // copy fence value of the batch recorded with it
+    };
+    std::array<UploadSlot, 2> upload_slots_;
+    std::size_t next_upload_slot_ = 0;
+    ComPtr<ID3D12Fence> copy_fence_;
+    UINT64 copy_fence_value_ = 0;
+    UINT64 awaited_copy_value_ = 0;  // the main queue waits for copies up to this value
+    HANDLE copy_fence_event_ = nullptr;
     ComPtr<ID3D12PipelineState> blend_pipeline_state_;
     ComPtr<ID3D12PipelineState> additive_pipeline_state_;
     ComPtr<ID3D12PipelineState> outline_mask_pipeline_;
@@ -4921,6 +5293,7 @@ public:
           ragdolled_(demo_.players.size(), 0),
           ragdoll_origin_(demo_.players.size()),
           ragdoll_model_(demo_.players.size()) {
+        ProfileScope driver_section("driver:setup");
         for (const auto& actor : actors_)
             if (actor.kind == 4 && actor.model >= 0) wearer_copies_.insert({actor.index, actor.entry, actor.model});
         for (const auto& clip : demo_.voice) {
@@ -4961,11 +5334,17 @@ public:
         for (std::size_t index = 0; index < demo_.props.size(); ++index) {
             if (demo_.props[index].entity > 0) prop_by_entity_[demo_.props[index].entity].push_back(static_cast<int>(index));
         }
+        driver_section.next("driver:melee");
         reconstruct_melee();
+        driver_section.next("driver:doll_sounds");
         reconstruct_doll_sounds();
+        driver_section.next("driver:world_sounds");
         classify_world_sounds();
+        driver_section.next("driver:feed_events");
         build_feed_events();
+        driver_section.next("driver:console_entries");
         build_console_entries();
+        driver_section.next("driver:huds");
         started_ticks_ = GetTickCount();
         player_card_ = std::make_unique<gmod::ui::PlayerCard>(
             window,
@@ -9949,8 +10328,10 @@ LoadedScene load_scene(
     CpuAssetCache* cache = nullptr, RetainedMap* retained = nullptr, bool preparing_map = false) {
     // Game content is read in place from Garry's Mod (Workshop addons and the base archives).
     loading.begin_stage(1, L"Finding Garry's Mod content", 0);
+    ProfileScope mount_section("content:mount");
     const auto content = gmod::source::content::mount_content(
         application_root, demo ? demo->map_name : std::string(), demo_file);
+    mount_section.stop();
     {
         std::ofstream content_log(application_root / L"build\\content.log", std::ios::trunc);
         for (const auto& line : content.log) content_log << line << "\n";
@@ -9998,60 +10379,111 @@ LoadedScene load_scene(
         prop_summary = map->second.prop_summary;
         ++cache->map_hits;
     } else {
-        summary = bsp.read();
+        {
+            ProfileScope section("bsp:read");
+            summary = bsp.read();
+        }
         loading.check_cancel();
         loading.begin_stage(2, L"Reading static-prop placements", 0);
-        prop_summary = static_props.read();
+        {
+            ProfileScope section("bsp:static_props");
+            prop_summary = static_props.read();
+        }
         if (cache) cache->maps.emplace(map_key, CpuAssetCache::Map{bsp, summary, static_props, prop_summary});
     }
-    const auto player_spawn = map_scene ? map_scene->player_spawn : bsp.first_player_spawn();
+    // Another pass over the entity lump; it is wanted only when the scene is assembled.
+    auto player_spawn = map_scene
+        ? std::async(std::launch::deferred, [&] { return map_scene->player_spawn; })
+        : std::async(std::launch::async, [&] { return bsp.first_player_spawn(); });
     loading.check_cancel();
     gmod::source::AssetResolver assets(content.roots);
+    // The map's sound entities and ambient-light probe only need the BSP file; they are read
+    // alongside the model import and collected at the end.
+    std::future<gmod::source::bsp::AudioScene> audio_scene_future;
+    std::future<gmod::source::bsp::BspProbe> probe_future;
+    if (!map_scene) {
+        audio_scene_future = std::async(std::launch::async, [&] { return bsp.audio_scene(); });
+        probe_future = std::async(std::launch::async, [&] { return bsp.make_probe(true); });
+    }
+    ProfileScope bind_section("bind:vehicle_seats");
     if (demo) {
-        std::map<int,std::optional<std::array<float,12>>> attachments;
+        // The driver's seat of each vehicle model is an attachment in its MDL. The models
+        // are read concurrently; the log keeps the order the vehicles first appear in.
+        struct Seat {
+            int model = -1;
+            gmod::source::ModelDependencyStatus status;
+            std::optional<std::array<float,12>> attachment;
+        };
+        std::vector<Seat> seats;
+        std::map<int, std::size_t> seat_of_model;
+        for (const auto& prop : demo->props) {
+            if (!prop.vehicle || prop.model < 0 || prop.owners.empty()) continue;
+            if (seat_of_model.try_emplace(prop.model, seats.size()).second)
+                seats.push_back({prop.model, assets.resolve_model(demo->models[static_cast<std::size_t>(prop.model)]), {}});
+        }
+        std::vector<std::future<void>> reads;
+        for (auto& seat : seats) {
+            if (!seat.status.has_mdl) continue;
+            reads.push_back(std::async(std::launch::async, [&seat] {
+                const auto bones = gmod::source::model::read_bones(seat.status.mdl);
+                const auto entries = gmod::source::model::read_attachments(seat.status.mdl);
+                const auto entry = std::find_if(entries.begin(),entries.end(),[](const auto& value) {
+                    return value.name == "vehicle_feet_passenger0";
+                });
+                if (entry != entries.end() && entry->bone >= 0
+                    && static_cast<std::size_t>(entry->bone) < bones.size()) {
+                    seat.attachment = rigid_compose(
+                        rigid_inverse(bones[static_cast<std::size_t>(entry->bone)].pose_to_bone),
+                        entry->local);
+                }
+            }));
+        }
+        for (auto& read : reads) read.get();
         std::ofstream log(application_root / L"build\\vehicle_seats.log");
+        for (const auto& seat : seats) {
+            const auto& model = demo->models[static_cast<std::size_t>(seat.model)];
+            if (seat.attachment) {
+                const auto& matrix = *seat.attachment;
+                log << "DRIVER_ATTACHMENT model=" << model << " local="
+                    << matrix[3] << "," << matrix[7] << "," << matrix[11] << "\n";
+            } else {
+                log << "DRIVER_ATTACHMENT_UNAVAILABLE model=" << model << " (retaining legacy offset)\n";
+            }
+        }
         for (auto& prop : demo->props) {
             if (!prop.vehicle || prop.model < 0 || prop.owners.empty()) continue;
-            auto [cached,inserted] = attachments.try_emplace(prop.model);
-            if (inserted) {
-                const auto& model = demo->models[static_cast<std::size_t>(prop.model)];
-                const auto status = assets.resolve_model(model);
-                if (status.has_mdl) {
-                    const auto bones = gmod::source::model::read_bones(status.mdl);
-                    const auto entries = gmod::source::model::read_attachments(status.mdl);
-                    const auto entry = std::find_if(entries.begin(),entries.end(),[](const auto& value) {
-                        return value.name == "vehicle_feet_passenger0";
-                    });
-                    if (entry != entries.end() && entry->bone >= 0
-                        && static_cast<std::size_t>(entry->bone) < bones.size()) {
-                        cached->second = rigid_compose(
-                            rigid_inverse(bones[static_cast<std::size_t>(entry->bone)].pose_to_bone),
-                            entry->local);
-                        const auto& matrix = *cached->second;
-                        log << "DRIVER_ATTACHMENT model=" << model << " local="
-                            << matrix[3] << "," << matrix[7] << "," << matrix[11] << "\n";
-                    }
-                }
-                if (!cached->second)
-                    log << "DRIVER_ATTACHMENT_UNAVAILABLE model=" << model << " (retaining legacy offset)\n";
-            }
-            prop.driver_attachment = cached->second;
+            prop.driver_attachment = seats[seat_of_model.at(prop.model)].attachment;
         }
+        bind_section.next("bind:rebind_seats");
         gmod::demo::rebind_vehicle_seats(*demo);
     }
-    auto world_triangles = map_scene ? map_scene->triangles : bsp.release_world_triangles();
+    bind_section.next("bind:world_triangles");
+    // A map pass owns a new triangle list (the world plus the brush models at their spawn
+    // positions); a demo pass reads the retained map's list without copying it.
+    std::shared_ptr<std::vector<gmod::source::bsp::Triangle>> owned_triangles;
+    if (!map_scene) {
+        owned_triangles = std::make_shared<std::vector<gmod::source::bsp::Triangle>>(bsp.release_world_triangles());
+        std::size_t brush_triangles = 0;
+        for (const auto& brush : bsp.brush_models()) brush_triangles += brush.triangles.size();
+        owned_triangles->reserve(owned_triangles->size() + brush_triangles);
+    }
+    const std::vector<gmod::source::bsp::Triangle>& world_triangles =
+        map_scene ? *map_scene->triangles : *owned_triangles;
+    // The first recorded prop of each brush model ("*N").
+    std::unordered_map<std::string, std::size_t> recorded_brushes;
+    if (brush_demo) {
+        for (std::size_t index = 0; index < brush_demo->props.size(); ++index) {
+            const auto& prop = brush_demo->props[index];
+            if (prop.brush && prop.model >= 0)
+                recorded_brushes.emplace(brush_demo->models[static_cast<std::size_t>(prop.model)], index);
+        }
+    }
     std::vector<std::pair<const gmod::source::bsp::BrushModel*,std::size_t>> moving_brushes;
     for (const auto& brush : bsp.brush_models()) {
         std::size_t recorded = brush_demo ? brush_demo->props.size() : 0;
         if (brush_demo) {
-            for (std::size_t index = 0; index < brush_demo->props.size(); ++index) {
-                const auto& prop = brush_demo->props[index];
-                if (prop.brush && prop.model >= 0
-                    && brush_demo->models[static_cast<std::size_t>(prop.model)] == brush.model) {
-                    recorded = index;
-                    break;
-                }
-            }
+            const auto found = recorded_brushes.find(brush.model);
+            if (found != recorded_brushes.end()) recorded = found->second;
         }
         if (preparing_map || (brush_demo && recorded < brush_demo->props.size())) {
             moving_brushes.emplace_back(&brush,recorded);
@@ -10069,7 +10501,7 @@ LoadedScene load_scene(
                     matrix[4]*p.x+matrix[5]*p.y+matrix[6]*p.z+matrix[7],
                     matrix[8]*p.x+matrix[9]*p.y+matrix[10]*p.z+matrix[11]};
             }
-            world_triangles.push_back(std::move(triangle));
+            owned_triangles->push_back(std::move(triangle));
         }
     }
     std::size_t resolved_mdl = 0;
@@ -10078,10 +10510,23 @@ LoadedScene load_scene(
     std::size_t rendered_prop_instances = 0;
     std::size_t rendered_clothing_instances = 0;
     std::size_t failed_prop_models = 0;
-    PropRenderData prop_data = map_scene ? map_scene->prop_data : PropRenderData{};
+    // A demo pass starts from the retained map's prop data. The geometry, most of it by far, is
+    // copied on another thread once the room the actors need is known, so the copy is made
+    // into its final allocation while the actors are placed, and joined before they append.
+    PropRenderData prop_data;
+    std::vector<std::future<void>> map_geometry_copies;
+    const PropRenderData* map_geometry = map_scene ? &map_scene->prop_data : nullptr;
     if (map_scene) {
-        prop_data.map_vertices = prop_data.vertices.size();
-        prop_data.map_indices = prop_data.indices.size();
+        const PropRenderData& source = map_scene->prop_data;
+        prop_data.transforms = source.transforms;
+        prop_data.instances = source.instances;
+        prop_data.variants = source.variants;
+        prop_data.batches = source.batches;
+        prop_data.ambient = source.ambient;
+        prop_data.actors = source.actors;
+        prop_data.palette_players = source.palette_players;
+        prop_data.map_vertices = source.vertices.size();
+        prop_data.map_indices = source.indices.size();
     }
     std::set<std::string> prop_material_names;
     std::vector<gmod::source::bsp::Vec3> ambient_points{{0.0f, 0.0f, 0.0f}};
@@ -10105,17 +10550,71 @@ LoadedScene load_scene(
     const std::vector<std::filesystem::path>& content_roots = content.roots;
     const gmod::source::CustomWeaponMaterials custom_weapons(content.gmod);
     const bool custom_weapon_variants = demo && demo->recorder_player >= 0 && custom_weapons.enabled();
-    // Looks a Source-relative path ("materials/x.vmt") up in every content root.
+    // Looks a Source-relative path ("materials/x.vmt") up in every content root. Results are
+    // remembered for the load: the same path is asked for by every prop that uses the
+    // material and again, several times, while the material itself is resolved.
+    std::unordered_map<std::string, std::filesystem::path> source_file_memo;
+    std::mutex source_file_memo_mutex;  // models and materials resolve on worker threads
+    const gmod::source::vfs::RootSet root_set(content_roots);
     auto find_source_file = [&](std::string relative) -> std::filesystem::path {
-        std::replace(relative.begin(), relative.end(), '\\', '/');
-        for (const auto& root : content_roots) {
-            const auto candidate = root / std::filesystem::path(relative);
-            if (gmod::source::vfs::exists(candidate)) {
-                return candidate;
-            }
+        {
+            std::lock_guard lock(source_file_memo_mutex);
+            const auto remembered = source_file_memo.find(relative);
+            if (remembered != source_file_memo.end()) return remembered->second;
         }
-        return {};
+        auto found = root_set.find(relative);
+        std::lock_guard lock(source_file_memo_mutex);
+        source_file_memo.emplace(std::move(relative), found);
+        return found;
     };
+    bind_section.next("bind:map_brush_actors");
+    LoadedScene scene;
+    if (map_scene && demo) {
+        for (auto& actor : prop_data.actors) {
+            if (actor.kind != 8) continue;
+            const auto found = std::find_if(demo->props.begin(), demo->props.end(),
+                [&](const auto& prop) {
+                    return prop.brush && prop.model >= 0
+                        && demo->models.at(prop.model) == actor.model_path;
+                });
+            actor.index = found == demo->props.end() ? -1 : static_cast<int>(found - demo->props.begin());
+            if (actor.index >= 0) scene.moving_map_brushes.insert(std::stoi(actor.model_path.substr(1)));
+        }
+    }
+    bind_section.next("bind:audio_futures");
+    // Footsteps and gunfire need the floor under a foot, the collision grids, the step-sound
+    // table and the available sound files. Everything that only depends on the world geometry
+    // is built now, alongside the model import, and collected after the materials resolve.
+    std::shared_future<std::shared_ptr<const std::vector<gmod::source::bsp::Triangle>>> audio_collision;
+    std::future<gmod::source::GroundMap> audio_ground;
+    std::future<gmod::source::WorldTrace> audio_trace, audio_decal_trace;
+    std::future<gmod::source::SurfaceSounds> audio_surfaces;
+    std::future<gmod::audio::SoundCatalog> audio_catalog;
+    if ((demo || preparing_map) && !map_scene) {
+        audio_trace = std::async(std::launch::async, [&] { return gmod::source::WorldTrace(world_triangles); });
+        audio_decal_trace = std::async(std::launch::async, [&] { return gmod::source::WorldTrace(world_triangles, true); });
+        const auto surface_script = find_source_file("scripts/surfaceproperties.txt");
+        audio_surfaces = std::async(std::launch::async, [surface_script] { return gmod::source::SurfaceSounds(surface_script); });
+        audio_catalog = std::async(std::launch::async, [&] { return gmod::audio::SoundCatalog(content_roots); });
+    } else if (map_scene && demo) {
+        // The map pass resolved every world and brush material, so its surface table is
+        // complete for these triangles.
+        // The collision list is built once, on its own thread; the grid and traces wait for it.
+        audio_collision = std::async(std::launch::async, [&] {
+            return std::make_shared<const std::vector<gmod::source::bsp::Triangle>>(
+                collision_triangles(world_triangles, scene.moving_map_brushes));
+        }).share();
+        const auto& map_surfaces = map_scene->material_surfaces;
+        audio_ground = std::async(std::launch::async, [&] {
+            return gmod::source::GroundMap(*audio_collision.get(), [&](const std::string& material) {
+                const auto found = map_surfaces.find(material);
+                return found == map_surfaces.end() ? std::string() : found->second;
+            });
+        });
+        audio_trace = std::async(std::launch::async, [&] { return gmod::source::WorldTrace(*audio_collision.get()); });
+        audio_decal_trace = std::async(std::launch::async, [&] { return gmod::source::WorldTrace(*audio_collision.get(), true); });
+    }
+    bind_section.next("bind:animator");
     // Player animation: sequences come from a model the players' MDL includes.
     std::shared_ptr<gmod::source::model::PlayerAnimator> animator;
     std::string animator_log = "none";
@@ -10152,7 +10651,8 @@ LoadedScene load_scene(
             throw std::runtime_error("The demo has more players than the bone palette supports.");
         }
     }
-    if (map_scene && animator) prop_data.skin.resize(prop_data.vertices.size());
+    // (The map's skin table is sized for its vertices once the geometry copy is joined.)
+    bind_section.next("bind:material_helpers");
     // Reads a VMT and, for patch/include materials, inherits $basetexture
     // from the included parent (searched across all roots, depth bounded).
     const auto find_material_file = [&](const std::string& relative, bool custom) {
@@ -10165,24 +10665,29 @@ LoadedScene load_scene(
     std::function<gmod::source::vmt::Material(const std::string&, int, bool)> load_vmt =
         [&](const std::string& relative_vmt, int depth, bool custom)
         -> gmod::source::vmt::Material {
+        ProfileScope section("vmt:find");
         const auto path = find_material_file(relative_vmt, custom);
         if (path.empty()) {
             return {};
         }
         gmod::source::vmt::Material parsed;
         if (cache) {
+            section.next("vmt:key");
             const auto key = cache->source_key(path);
-            const auto found = cache->materials.find(key);
-            if (found != cache->materials.end()) {
-                parsed = found->second;
-                ++cache->material_hits;
+            section.next("vmt:cache");
+            if (auto found = cache->find_material(key)) {
+                parsed = std::move(*found);
             } else {
+                section.next("vmt:read");
                 parsed = gmod::source::vmt::VmtReader(path).read();
-                cache->materials.emplace(key, parsed);
+                section.next("vmt:store");
+                cache->store_material(key, parsed);
             }
         } else {
+            section.next("vmt:read");
             parsed = gmod::source::vmt::VmtReader(path).read();
         }
+        section.next("vmt:parent");
         // Cache the file itself, not inherited results: parents depend on the current mount order.
         if (!parsed.include_path.empty() && depth < 8) {
             auto parent = load_vmt(parsed.include_path, depth + 1, custom);
@@ -10262,6 +10767,7 @@ LoadedScene load_scene(
         }
         return base;
     };
+    bind_section.next("bind:map_variants");
     // Variant key: model, skin, and packed bodygroup state (body * 16 + hardware).
     std::map<std::tuple<std::string, int, int, std::string, int>,
              std::vector<const gmod::source::bsp::StaticProp*>> prop_variants;
@@ -10270,6 +10776,7 @@ LoadedScene load_scene(
             prop_variants[{prop.model, prop.skin, 0, {}, 0}].push_back(&prop);
         }
     }
+    bind_section.next("bind:entity_props");
     // Doors, prop_dynamic and physics props come from the entity lump and are
     // drawn exactly like static props, at their spawn position.
     std::vector<gmod::source::bsp::StaticProp> entity_props;
@@ -10299,12 +10806,21 @@ LoadedScene load_scene(
                 return demo->models[static_cast<std::size_t>(parent.model)];
         return {};
     };
+    // The retained map instances each BSP entity placed, for the demo pass to switch off the
+    // ones the recording drives (a scan of every instance per entity added up).
+    std::vector<std::vector<std::size_t>> instances_by_entity(map_scene ? bsp.entity_models().size() : 0);
+    if (map_scene) {
+        for (std::size_t slot = 0; slot < prop_data.instances.size(); ++slot) {
+            const int entity = prop_data.instances[slot].map_entity;
+            if (entity >= 0 && static_cast<std::size_t>(entity) < instances_by_entity.size())
+                instances_by_entity[static_cast<std::size_t>(entity)].push_back(slot);
+        }
+    }
     for (std::size_t entity_index = 0; entity_index < bsp.entity_models().size(); ++entity_index) {
         const auto& entity = bsp.entity_models()[entity_index];
         if (unrecorded_scenes.contains(entity.targetname)) {
             if (map_scene) {
-                for (auto& instance : prop_data.instances)
-                    if (instance.map_entity == static_cast<int>(entity_index)) instance.active = false;
+                for (const auto slot : instances_by_entity[entity_index]) prop_data.instances[slot].active = false;
             }
             continue;
         }
@@ -10370,6 +10886,7 @@ LoadedScene load_scene(
         map_entity_ids.emplace(&entity_props.back(), static_cast<int>(entity_index));
     }
 
+    bind_section.next("bind:demo_actors");
     // Demo playback: players and player-placed props become extra instances, and
     // each networked door takes over the map door at the same origin.
     std::vector<gmod::source::bsp::StaticProp> actor_props;
@@ -10946,6 +11463,7 @@ LoadedScene load_scene(
             }
         }
     }
+    bind_section.next("bind:bank_shutters");
     // Only the two bank shutter models use this recorded animation path.
     // Reuse the vehicle asset/palette storage; each instance still owns its palette.
     for (auto& prop : entity_props) {
@@ -10989,8 +11507,8 @@ LoadedScene load_scene(
         }
         if (map_scene) {
             if (prop.actor_kind == 0) continue;
-            for (auto& instance : prop_data.instances)
-                if (instance.map_entity == map_entity_ids.at(&prop)) instance.active = false;
+            for (const auto slot : instances_by_entity.at(static_cast<std::size_t>(map_entity_ids.at(&prop))))
+                prop_data.instances[slot].active = false;
         }
         prop_variants[{prop.model, prop.skin,
                        ((prop.body * 16 + prop.hardware) * 2 + (prop.is_door ? 1 : 0))
@@ -11047,6 +11565,7 @@ LoadedScene load_scene(
     prop_log << weapon_log;
     prop_log << "DEMO_CLOTHING_EVENTS=" << (demo ? demo->clothing.size() : 0) << "\n";
     const gmod::source::model::StaticPropMeshImporter prop_importer;
+    bind_section.next("bind:bone_aliases");
     // The player model has bones the animation skeleton lacks (hat, shades, ...); hats and
     // glasses are bonemerged to them, so they follow the nearest animated ancestor.
     std::vector<std::pair<std::string, std::string>> bone_aliases;
@@ -11106,9 +11625,92 @@ LoadedScene load_scene(
         }
         for (const auto& [from, to] : bone_aliases) prop_log << "BONE_ALIAS " << from << " -> " << to << "\n";
     }
+    bind_section.stop();
     loading.begin_stage(3, L"Importing static-prop models", prop_variants.size());
-    for (const auto& [variant, instances] : prop_variants) {
+    // Importing runs in three phases. First, per variant, the dependencies are resolved and the
+    // pose and skeleton selection prepared (serial: it reads the outfit registry and writes the
+    // prop log). Then the model files are read and parsed, and given collision grids and
+    // bounds, on all cores. Last, the meshes are appended to the render data in variant order.
+    struct ImportJob {
+        const std::pair<const std::tuple<std::string, int, int, std::string, int>,
+                        std::vector<const gmod::source::bsp::StaticProp*>>* entry = nullptr;
+        bool ready = false;
+        gmod::source::ModelDependencyStatus status;
+        gmod::source::model::BodySelection selection;
+        std::vector<gmod::source::model::Matrix3x4> baked_pose;
+        int muzzle_bone = -1;
+        std::array<float, 3> muzzle_point{};
+        bool skinned_variant = false;
+        bool view_model_variant = false;
+        bool weapon_variant = false;
+        std::size_t clothing_instances = 0;
+        std::vector<std::pair<std::string, bool>> batch_materials;  // per mesh batch: name, VMT found
+        std::string mesh_cache_key;
+        const gmod::source::model::StaticPropMeshResult* mesh = nullptr;  // a cache entry or `imported`
+        gmod::source::model::StaticPropMeshResult imported;
+        bool wants_trace = false;
+        bool trace_cached = false;
+        std::shared_ptr<gmod::source::WorldTrace> trace;
+        ImportJob* leader = nullptr;  // the job that imports this mesh key; this one copies it
+        std::array<float, 3> center{};
+        float radius = 0.0f;
+        std::exception_ptr error;
+    };
+    std::deque<ImportJob> jobs;
+    // The bones and attachments of a model are read once per load; the variants of one model
+    // (and parent/child pairs) ask for them several times over.
+    std::unordered_map<std::wstring, std::vector<gmod::source::model::Bone>> bones_memo;
+    std::unordered_map<std::wstring, std::vector<gmod::source::model::Attachment>> attachments_memo;
+    const auto bones_of = [&](const std::filesystem::path& mdl) -> const std::vector<gmod::source::model::Bone>& {
+        auto found = bones_memo.find(mdl.native());
+        if (found == bones_memo.end())
+            found = bones_memo.emplace(mdl.native(), gmod::source::model::read_bones(mdl)).first;
+        return found->second;
+    };
+    const auto attachments_of = [&](const std::filesystem::path& mdl)
+        -> const std::vector<gmod::source::model::Attachment>& {
+        auto found = attachments_memo.find(mdl.native());
+        if (found == attachments_memo.end())
+            found = attachments_memo.emplace(mdl.native(), gmod::source::model::read_attachments(mdl)).first;
+        return found->second;
+    };
+    // Where each variant's model files are: four lookups per variant, done on all cores.
+    std::vector<gmod::source::ModelDependencyStatus> statuses(prop_variants.size());
+    {
+        ProfileScope section("prop:resolve_models");
+        std::vector<const std::string*> model_paths;
+        model_paths.reserve(prop_variants.size());
+        for (const auto& entry : prop_variants) model_paths.push_back(&std::get<0>(entry.first));
+        std::atomic<std::size_t> next_status{0};
+        std::exception_ptr status_error;
+        std::mutex status_error_mutex;
+        std::vector<std::thread> pool;
+        const auto workers = std::min<std::size_t>(std::clamp(std::thread::hardware_concurrency(), 1u, 16u),
+                                                   statuses.size());
+        for (std::size_t worker = 0; worker < workers; ++worker) {
+            pool.emplace_back([&] {
+                for (std::size_t at = next_status++; at < statuses.size(); at = next_status++) {
+                    try {
+                        statuses[at] = assets.resolve_model(*model_paths[at]);
+                    } catch (...) {
+                        std::lock_guard lock(status_error_mutex);
+                        if (!status_error) status_error = std::current_exception();
+                    }
+                }
+            });
+        }
+        for (auto& thread : pool) thread.join();
+        if (status_error) std::rethrow_exception(status_error);
+    }
+    std::size_t next_variant = 0;
+    ProfileScope phase_section("prop:phase_a");
+    for (const auto& entry : prop_variants) {
+        const auto& [variant, instances] = entry;
         const auto& [model_path, variant_skin, variant_code, parent_model_path, attachment_sequence] = variant;
+        const auto& status = statuses[next_variant++];
+        ImportJob& job = jobs.emplace_back();
+        job.entry = &entry;
+        ProfileScope section("prop:variant_setup");
         const int skin = variant_skin & 0xFF;
         const int remap_id = variant_skin >> 8;
         const bool vehicle_pose = (variant_code & VehiclePoseFlag) != 0;
@@ -11167,7 +11769,7 @@ LoadedScene load_scene(
             selection.overrides.emplace_back(1, packed_body % 16);
         }
         loading.step(model_path);
-        const auto status = assets.resolve_model(model_path);
+        section.next("prop:pose_prep");
         if (status.has_mdl) {
             ++resolved_mdl;
         }
@@ -11188,8 +11790,8 @@ LoadedScene load_scene(
             try {
                 const auto parent = assets.resolve_model(parent_model_path);
                 if (!parent.has_mdl) throw std::runtime_error("Attachment parent model is unavailable: "+parent_model_path);
-                const auto parent_bones = gmod::source::model::read_bones(parent.mdl);
-                const auto child_bones = gmod::source::model::read_bones(status.mdl);
+                const auto& parent_bones = bones_of(parent.mdl);
+                const auto& child_bones = bones_of(status.mdl);
                 std::vector<gmod::source::model::Matrix3x4> attachment_pose;
                 if (attachment_sequence != 0) {
                     const gmod::source::model::AnimationModel animation(status.mdl, {});
@@ -11230,7 +11832,7 @@ LoadedScene load_scene(
                 if (const auto correction = phone_variant
                         ? weapon_hand_correction(*animator, status.mdl, std::nullopt, "valvebiped.bip01_l_hand")
                         : weapon_hand_correction(*animator, status.mdl, hand_attachment)) {
-                    const auto bone_total = gmod::source::model::read_bones(status.mdl).size();
+                    const auto bone_total = bones_of(status.mdl).size();
                     baked_pose.assign(bone_total, *correction);
                     selection.bone_matrices = &baked_pose;
                 }
@@ -11243,8 +11845,8 @@ LoadedScene load_scene(
         int muzzle_bone = -1;
         std::array<float,3> muzzle_point{};
         if ((weapon_variant || view_model_variant) && selection.skeleton) {
-            const auto attachments = gmod::source::model::read_attachments(status.mdl);
-            const auto bones = gmod::source::model::read_bones(status.mdl);
+            const auto& attachments = attachments_of(status.mdl);
+            const auto& bones = bones_of(status.mdl);
             auto muzzle = std::find_if(attachments.begin(),attachments.end(),
                 [](const auto& attachment) { return attachment.name.find("muzzle") != std::string::npos; });
             if (muzzle == attachments.end()) {
@@ -11275,7 +11877,7 @@ LoadedScene load_scene(
             // match none is drawn in its reference pose.
             try {
                 const auto& names = animator->skeleton_names();
-                const auto bones = gmod::source::model::read_bones(status.mdl);
+                const auto& bones = bones_of(status.mdl);
                 std::size_t matched = 0;
                 for (const auto& bone : bones) {
                     if (std::find(names.begin(), names.end(), bone.name) != names.end()) ++matched;
@@ -11292,7 +11894,7 @@ LoadedScene load_scene(
         if (clothing_variant) {
             try {
                 const auto& alias_binds = wearer_alias_binds(parent_model_path);
-                const auto bones = gmod::source::model::read_bones(status.mdl);
+                const auto& bones = bones_of(status.mdl);
                 std::vector<gmod::source::model::Matrix3x4> corrections(
                     bones.size(), rigid_compose({1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0},
                                                 {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}));
@@ -11382,7 +11984,7 @@ LoadedScene load_scene(
             instances.begin(), instances.end(), [](const auto* prop) { return prop->actor_kind == 1; });
         if (body_variant) {
             try {
-                const auto bones = gmod::source::model::read_bones(status.mdl);
+                const auto& bones = bones_of(status.mdl);
                 const auto& names = animator->skeleton_names();
                 const auto& skeleton = animator->skeleton();
                 std::vector<gmod::source::model::Matrix3x4> corrections(
@@ -11443,25 +12045,254 @@ LoadedScene load_scene(
                 baked_pose.clear();
             }
         }
-        try {
-            gmod::source::model::StaticPropMeshResult imported;
-            const gmod::source::model::StaticPropMeshResult* mesh_result = nullptr;
-            std::string mesh_cache_key;
-            if (cache) {
-                mesh_cache_key = CpuAssetCache::mesh_key(model_path, status.mdl, status.vvd, status.vtx, skin, selection, cache);
-                const auto found = cache->meshes.find(mesh_cache_key);
-                if (found != cache->meshes.end()) {
-                    mesh_result = &found->second;
-                    ++cache->mesh_hits;
-                } else {
-                    auto result = prop_importer.read(model_path, status.mdl, status.vvd, status.vtx, skin, selection);
-                    mesh_result = &cache->meshes.emplace(mesh_cache_key, std::move(result)).first->second;
+        section.stop();
+        job.ready = true;
+        job.status = status;
+        job.baked_pose = std::move(baked_pose);
+        if (selection.bone_matrices) selection.bone_matrices = &job.baked_pose;
+        job.selection = std::move(selection);
+        job.muzzle_bone = muzzle_bone;
+        job.muzzle_point = muzzle_point;
+        job.skinned_variant = skinned_variant;
+        job.view_model_variant = view_model_variant;
+        job.weapon_variant = weapon_variant;
+        job.clothing_instances = clothing_instances;
+        job.wants_trace = !skinned_variant && !view_model_variant && !vehicle_skinned
+            && std::any_of(instances.begin(), instances.end(), [](const auto* prop) {
+                return prop->actor_kind == 0 || prop->actor_kind == 2
+                    || prop->actor_kind == 3 || prop->actor_kind == 8 || prop->actor_kind == 9;
+            });
+    }
+    phase_section.stop();
+    {
+        ProfileScope parallel_section("prop:parallel_import");
+        const unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned workers = std::clamp(hardware > 1 ? hardware - 1 : 1u, 1u, 16u);
+        loading.progress(prop_variants.size(), "Reading model files on " + std::to_string(workers) + " threads");
+        // Variants that differ only in what the mesh key leaves out (the parent they attach to,
+        // for one) are imported once: the first job to claim a key imports, the others copy its
+        // mesh in a second round.
+        std::mutex leaders_mutex;
+        std::unordered_map<std::string, ImportJob*> leaders;
+        const auto import_job = [&](ImportJob& job) {
+            const auto& [variant, instances] = *job.entry;
+            const auto& [model_path, variant_skin, variant_code, parent_model_path, attachment_sequence] = variant;
+            const int skin = variant_skin & 0xFF;
+            try {
+                ProfileScope section("imp:key_sources");
+                if (cache && !job.leader) {
+                    // The session cache is only read here; the serial phase after inserts.
+                    const auto sources = CpuAssetCache::mesh_sources(job.status.mdl, job.status.vvd, job.status.vtx, cache);
+                    section.next("imp:key_hash");
+                    job.mesh_cache_key = CpuAssetCache::mesh_key(model_path, sources, skin, job.selection);
+                    section.next("imp:key_lookup");
+                    const auto found = cache->meshes.find(job.mesh_cache_key);
+                    if (found != cache->meshes.end()) job.mesh = &found->second;
+                    if (job.wants_trace) {
+                        const auto cached_trace = cache->model_traces.find(job.mesh_cache_key);
+                        if (cached_trace != cache->model_traces.end()) {
+                            job.trace = cached_trace->second;
+                            job.trace_cached = true;
+                        }
+                    }
+                    if (!job.mesh) {
+                        std::lock_guard lock(leaders_mutex);
+                        const auto [claimed, inserted] = leaders.try_emplace(job.mesh_cache_key, &job);
+                        if (!inserted) {
+                            job.leader = claimed->second;
+                            return;
+                        }
+                    }
+                } else if (job.leader) {
+                    if (job.leader->error) std::rethrow_exception(job.leader->error);
+                    job.imported = *job.leader->mesh;
+                    job.mesh = &job.imported;
+                    if (job.wants_trace && job.leader->trace) job.trace = job.leader->trace;
                 }
-            } else {
-                imported = prop_importer.read(model_path, status.mdl, status.vvd, status.vtx, skin, selection);
-                mesh_result = &imported;
+                section.next("imp:read");
+                if (!job.mesh) {
+                    job.imported = prop_importer.read(model_path, job.status.mdl, job.status.vvd, job.status.vtx,
+                                                      skin, job.selection);
+                    job.mesh = &job.imported;
+                }
+                const auto& mesh = *job.mesh;
+                if (mesh.vertices.empty() || mesh.indices.empty()) return;
+                section.next("imp:batch_materials");
+                job.batch_materials.reserve(mesh.batches.size());
+                for (const auto& batch : mesh.batches) {
+                    std::pair<std::string, bool> resolved{batch.material, false};
+                    for (const auto& candidate : batch.material_candidates) {
+                        if (((variant_code & CustomWeaponFlag) != 0 && !custom_weapons.find_override(candidate).empty())
+                            || !find_source_file("materials/" + candidate + ".vmt").empty()) {
+                            resolved = {candidate, true};
+                            break;
+                        }
+                    }
+                    job.batch_materials.push_back(std::move(resolved));
+                }
+                section.next("imp:trace");
+                if (job.wants_trace && !job.trace) {
+                    std::vector<gmod::source::bsp::Triangle> surfaces;
+                    surfaces.reserve(mesh.indices.size() / 3);
+                    for (std::size_t i = 0; i+2 < mesh.indices.size(); i+=3) {
+                        gmod::source::bsp::Triangle triangle;
+                        auto point = [&](std::uint32_t index) {
+                            const auto& p = mesh.vertices.at(index).position;
+                            return gmod::source::bsp::Vec3{p[0],p[1],p[2]};
+                        };
+                        triangle.a = point(mesh.indices[i]);
+                        triangle.b = point(mesh.indices[i+1]);
+                        triangle.c = point(mesh.indices[i+2]);
+                        surfaces.push_back(std::move(triangle));
+                    }
+                    job.trace = std::make_shared<gmod::source::WorldTrace>(surfaces,true);
+                }
+                section.next("imp:bounds");
+                // Model-space bounding sphere used for per-instance frustum culling.
+                float low[3]{FLT_MAX, FLT_MAX, FLT_MAX};
+                float high[3]{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+                for (const auto& vertex : mesh.vertices) {
+                    for (int axis = 0; axis < 3; ++axis) {
+                        low[axis] = std::min(low[axis], vertex.position[axis]);
+                        high[axis] = std::max(high[axis], vertex.position[axis]);
+                    }
+                }
+                for (int axis = 0; axis < 3; ++axis) job.center[axis] = (low[axis] + high[axis]) * 0.5f;
+                float radius_squared = 0.0f;
+                for (const auto& vertex : mesh.vertices) {
+                    const float dx = vertex.position[0] - job.center[0];
+                    const float dy = vertex.position[1] - job.center[1];
+                    const float dz = vertex.position[2] - job.center[2];
+                    radius_squared = std::max(radius_squared, dx * dx + dy * dy + dz * dz);
+                }
+                job.radius = std::sqrt(radius_squared)
+                    + (job.weapon_variant || job.view_model_variant ? 130.0f : job.skinned_variant ? 24.0f : 0.0f);
+            } catch (...) {
+                job.error = std::current_exception();
+            }
+        };
+        // Variants of one model run back to back: its files are still in the file cache and
+        // the pool finishes the heavy player models together instead of straggling on them.
+        std::vector<std::size_t> order;
+        order.reserve(jobs.size());
+        for (std::size_t at = 0; at < jobs.size(); ++at) if (jobs[at].ready) order.push_back(at);
+        // The heaviest models go first, so none of them ends the pass on its own.
+        std::vector<std::uint64_t> weights(jobs.size(), 0);
+        {
+            std::unordered_map<std::wstring, std::uint64_t> sizes;
+            for (const auto at : order) {
+                const auto& vtx = jobs[at].status.vtx.native();
+                auto found = sizes.find(vtx);
+                if (found == sizes.end())
+                    found = sizes.emplace(vtx, gmod::source::vfs::file_size(jobs[at].status.vtx).value_or(0)).first;
+                weights[at] = found->second;
+            }
+        }
+        std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            if (weights[a] != weights[b]) return weights[a] > weights[b];
+            return jobs[a].status.mdl.native() < jobs[b].status.mdl.native();
+        });
+        const auto run_pool = [&](const std::vector<std::size_t>& batch) {
+            std::atomic<std::size_t> next_job{0};
+            std::vector<std::thread> pool;
+            for (unsigned index = 0; index < std::min<std::size_t>(workers, batch.size()); ++index) {
+                pool.emplace_back([&] {
+                    for (std::size_t at = next_job++; at < batch.size() && !loading.cancel; at = next_job++) {
+                        import_job(jobs[batch[at]]);
+                    }
+                });
+            }
+            for (auto& worker : pool) worker.join();
+            loading.check_cancel();
+        };
+        run_pool(order);
+        std::vector<std::size_t> followers;
+        for (const auto at : order) if (jobs[at].leader) followers.push_back(at);
+        run_pool(followers);
+    }
+    {
+        ProfileScope phase_c_section("prop:phase_c");
+        std::size_t vertex_total = 0, index_total = 0;
+        for (const auto& job : jobs) {
+            if (!job.ready || job.error || !job.mesh) continue;
+            vertex_total += job.mesh->vertices.size();
+            index_total += job.mesh->indices.size();
+        }
+        // The moving brushes' geometry follows the props; its room is taken now, so that the
+        // vectors (hundreds of megabytes) are not copied once more for it.
+        std::size_t brush_vertices = 0;
+        if (!map_scene)
+            for (const auto& [brush, index] : moving_brushes) brush_vertices += brush->triangles.size() * 3;
+        const std::size_t vertex_capacity = prop_data.map_vertices + vertex_total + brush_vertices;
+        const std::size_t index_capacity = prop_data.map_indices + index_total + brush_vertices;
+        const bool with_skin = animator != nullptr;
+        if (map_geometry) {
+            // One thread per array: faulting the fresh pages in is most of the copy.
+            map_geometry_copies.push_back(std::async(std::launch::async, [&prop_data, map_geometry, vertex_capacity] {
+                prop_data.vertices.reserve(vertex_capacity);
+                prop_data.vertices.assign(map_geometry->vertices.begin(), map_geometry->vertices.end());
+            }));
+            map_geometry_copies.push_back(std::async(std::launch::async, [&prop_data, map_geometry, index_capacity] {
+                prop_data.indices.reserve(index_capacity);
+                prop_data.indices.assign(map_geometry->indices.begin(), map_geometry->indices.end());
+            }));
+            map_geometry_copies.push_back(std::async(std::launch::async, [&prop_data, map_geometry, vertex_capacity, with_skin] {
+                if (with_skin) prop_data.skin.reserve(vertex_capacity);
+                prop_data.skin.assign(map_geometry->skin.begin(), map_geometry->skin.end());
+            }));
+        } else {
+            prop_data.vertices.reserve(vertex_capacity);
+            prop_data.indices.reserve(index_capacity);
+            if (with_skin) prop_data.skin.reserve(vertex_capacity);
+        }
+    }
+    // The vectors themselves are untouched until the copy above is joined: the loop only
+    // counts where each mesh goes.
+    std::size_t vertex_cursor = prop_data.map_vertices, index_cursor = prop_data.map_indices;
+    // The serial loop below makes room for each mesh and records where it goes; the vertex
+    // conversion itself (the bulk of the bytes) runs on all cores afterwards.
+    struct PendingAppend {
+        const gmod::source::model::StaticPropMeshResult* mesh;
+        std::size_t base_vertex;
+        std::size_t base_index;
+    };
+    std::vector<PendingAppend> pending_appends;
+    pending_appends.reserve(jobs.size());
+    // Variants whose geometry is the same byte for byte (the skins of one model differ in
+    // their materials only) share one place in the buffers; the mesh is appended once.
+    struct Placement {
+        const gmod::source::model::StaticPropMeshResult* mesh;
+        std::size_t base_vertex, base_index;
+    };
+    std::unordered_map<std::string, std::vector<Placement>> placements;
+    const auto same_geometry = [](const gmod::source::model::StaticPropMeshResult& a,
+                                  const gmod::source::model::StaticPropMeshResult& b) {
+        return a.vertices.size() == b.vertices.size() && a.indices == b.indices
+            && std::memcmp(a.vertices.data(), b.vertices.data(), a.vertices.size() * sizeof(a.vertices[0])) == 0;
+    };
+    std::size_t shared_vertices = 0;
+    for (ImportJob& job : jobs) {
+        if (!job.ready) continue;
+        const auto& [variant, instances] = *job.entry;
+        const auto& [model_path, variant_skin, variant_code, parent_model_path, attachment_sequence] = variant;
+        const int skin = variant_skin & 0xFF;
+        const bool skinned_variant = job.skinned_variant;
+        const auto clothing_instances = job.clothing_instances;
+        const int muzzle_bone = job.muzzle_bone;
+        const auto& muzzle_point = job.muzzle_point;
+        const auto& selection = job.selection;
+        const auto& mesh_cache_key = job.mesh_cache_key;
+        ProfileScope section("prop:cache_insert");
+        try {
+            if (job.error) std::rethrow_exception(job.error);
+            const gmod::source::model::StaticPropMeshResult* mesh_result = job.mesh;
+            if (mesh_result == &job.imported && cache) {
+                mesh_result = &cache->meshes.emplace(mesh_cache_key, std::move(job.imported)).first->second;
+            } else if (cache) {
+                ++cache->mesh_hits;
             }
             const auto& mesh = *mesh_result;
+            section.next("prop:post_mesh");
             for (const auto* instance : instances) {
                 if (instance->actor_kind != 4) continue;
                 const auto& part = outfit->parts.at(instance->actor_entry);
@@ -11481,9 +12312,8 @@ LoadedScene load_scene(
                          << " skin=" << skin << "\n";
                 continue;
             }
-            if (mesh.vertices.size() > static_cast<std::size_t>(INT_MAX)
-                    - prop_data.vertices.size()
-                || mesh.indices.size() > UINT_MAX - prop_data.indices.size()
+            if (mesh.vertices.size() > static_cast<std::size_t>(INT_MAX) - vertex_cursor
+                || mesh.indices.size() > UINT_MAX - index_cursor
                 || instances.size() > UINT_MAX - prop_data.transforms.size()) {
                 throw std::runtime_error("Static-prop render data exceeds Direct3D limits.");
             }
@@ -11495,56 +12325,30 @@ LoadedScene load_scene(
                     throw std::runtime_error("Imported prop mesh batch exceeds its buffers.");
                 }
             }
-            if (!skinned_variant && !view_model_variant && !vehicle_skinned
-                && std::any_of(instances.begin(),instances.end(),
-                    [](const auto* prop) {
-                        return prop->actor_kind == 0 || prop->actor_kind == 2
-                            || prop->actor_kind == 3 || prop->actor_kind == 8 || prop->actor_kind == 9;
-                    })) {
-                const auto cached_trace = cache ? cache->model_traces.find(mesh_cache_key)
-                    : std::map<std::string, std::shared_ptr<gmod::source::WorldTrace>>::iterator{};
-                if (cache && cached_trace != cache->model_traces.end()) {
-                    model_traces[model_path] = cached_trace->second;
-                } else {
-                    std::vector<gmod::source::bsp::Triangle> surfaces;
-                    for (std::size_t i = 0; i+2 < mesh.indices.size(); i+=3) {
-                        gmod::source::bsp::Triangle triangle;
-                        auto point = [&](std::uint32_t index) {
-                            const auto& p = mesh.vertices.at(index).position;
-                            return gmod::source::bsp::Vec3{p[0],p[1],p[2]};
-                        };
-                        triangle.a = point(mesh.indices[i]);
-                        triangle.b = point(mesh.indices[i+1]);
-                        triangle.c = point(mesh.indices[i+2]);
-                        surfaces.push_back(std::move(triangle));
-                    }
-                    model_traces[model_path] = std::make_shared<gmod::source::WorldTrace>(surfaces,true);
-                    if (cache) cache->model_traces.emplace(mesh_cache_key, model_traces.at(model_path));
-                }
+            section.next("prop:trace_build");
+            if (job.wants_trace && job.trace) {
+                model_traces[model_path] = job.trace;
+                if (cache && !job.trace_cached) cache->model_traces.emplace(mesh_cache_key, job.trace);
             }
-            // Model-space bounding sphere used for per-instance frustum culling.
-            float low[3]{FLT_MAX, FLT_MAX, FLT_MAX};
-            float high[3]{-FLT_MAX, -FLT_MAX, -FLT_MAX};
-            for (const auto& vertex : mesh.vertices) {
-                for (int axis = 0; axis < 3; ++axis) {
-                    low[axis] = std::min(low[axis], vertex.position[axis]);
-                    high[axis] = std::max(high[axis], vertex.position[axis]);
-                }
+            section.next("prop:bounds_append");
+            const float* center = job.center.data();
+            const float radius = job.radius;
+            auto& candidates = placements[mesh.model_path + ':' + std::to_string(mesh.vertices.size()) + ':'
+                                          + std::to_string(mesh.indices.size())];
+            const auto placed = std::find_if(candidates.begin(), candidates.end(), [&](const Placement& candidate) {
+                return candidate.mesh == &mesh || same_geometry(*candidate.mesh, mesh);
+            });
+            Placement placement{&mesh, vertex_cursor, index_cursor};
+            if (placed != candidates.end()) {
+                placement = *placed;
+                shared_vertices += mesh.vertices.size();
+            } else {
+                candidates.push_back(placement);
+                vertex_cursor += mesh.vertices.size();
+                index_cursor += mesh.indices.size();
+                pending_appends.push_back({&mesh, placement.base_vertex, placement.base_index});
             }
-            const float center[3]{
-                (low[0] + high[0]) * 0.5f,
-                (low[1] + high[1]) * 0.5f,
-                (low[2] + high[2]) * 0.5f};
-            float radius_squared = 0.0f;
-            for (const auto& vertex : mesh.vertices) {
-                const float dx = vertex.position[0] - center[0];
-                const float dy = vertex.position[1] - center[1];
-                const float dz = vertex.position[2] - center[2];
-                radius_squared = std::max(radius_squared, dx * dx + dy * dy + dz * dz);
-            }
-            const auto radius = std::sqrt(radius_squared)
-                + (weapon_variant || view_model_variant ? 130.0f : skinned_variant ? 24.0f : 0.0f);
-            const auto base_vertex = static_cast<INT>(prop_data.vertices.size());
+            const auto base_vertex = static_cast<INT>(placement.base_vertex);
             if (skinned_variant && std::any_of(instances.begin(), instances.end(),
                                                [](const auto* prop) { return prop->actor_kind == 1; })) {
                 const auto unskinned = std::count_if(mesh.vertices.begin(), mesh.vertices.end(),
@@ -11552,19 +12356,8 @@ LoadedScene load_scene(
                 prop_log << "PLAYER_MODEL_MESH model=" << model_path << " vertices=" << mesh.vertices.size()
                          << " unskinned=" << unskinned << " body=" << selection.body << "\n";
             }
-            const auto base_index = static_cast<UINT>(prop_data.indices.size());
+            const auto base_index = static_cast<UINT>(placement.base_index);
             const auto variant_index = static_cast<UINT>(prop_data.variants.size());
-            for (const auto& vertex : mesh.vertices) {
-                prop_data.vertices.push_back({
-                    {vertex.position[0], vertex.position[1], vertex.position[2]},
-                    {vertex.uv[0], vertex.uv[1]}, 0.0f,
-                    {vertex.normal[0], vertex.normal[1], vertex.normal[2]}});
-                if (animator) {
-                    prop_data.skin.push_back({vertex.skin_bones, vertex.skin_weights});
-                }
-            }
-            prop_data.indices.insert(
-                prop_data.indices.end(), mesh.indices.begin(), mesh.indices.end());
             prop_data.variants.push_back({
                 static_cast<UINT>(prop_data.instances.size()),
                 static_cast<UINT>(instances.size()),
@@ -11635,17 +12428,11 @@ LoadedScene load_scene(
                 prop_data.instances.push_back(instance);
                 ambient_points.push_back({prop->origin[0], prop->origin[1], prop->origin[2]});
             }
-            for (const auto& batch : mesh.batches) {
-                auto material_name = batch.material;
-                bool material_vmt_found = false;
-                for (const auto& candidate : batch.material_candidates) {
-                    if (((variant_code & CustomWeaponFlag) != 0 && !custom_weapons.find_override(candidate).empty())
-                        || !find_source_file("materials/" + candidate + ".vmt").empty()) {
-                        material_name = candidate;
-                        material_vmt_found = true;
-                        break;
-                    }
-                }
+            section.next("prop:batch_materials");
+            for (std::size_t batch_index = 0; batch_index < mesh.batches.size(); ++batch_index) {
+                const auto& batch = mesh.batches[batch_index];
+                auto material_name = job.batch_materials[batch_index].first;
+                const bool material_vmt_found = job.batch_materials[batch_index].second;
                 if (!material_vmt_found) {
                     prop_log << "UNRESOLVED_MATERIAL model=" << model_path
                              << " skin=" << skin << " name=" << batch.material
@@ -11689,6 +12476,51 @@ LoadedScene load_scene(
                      << " skin=" << skin << ": " << error.what() << "\n";
         }
     }
+    // Static props are lit from the baked leaf ambient cube at their origin; the cubes are
+    // sampled while the vertices are appended below.
+    std::future<std::vector<gmod::source::bsp::AmbientCube>> ambient_cubes;
+    if (!map_scene)
+        ambient_cubes = std::async(std::launch::async, [&] { return bsp.ambient_cubes(ambient_points); });
+    {
+        ProfileScope copy_section("prop:map_geometry_wait");
+        for (auto& copy : map_geometry_copies) copy.get();
+    }
+    prop_data.vertices.resize(vertex_cursor);
+    prop_data.indices.resize(index_cursor);
+    if (animator) prop_data.skin.resize(vertex_cursor);
+    {
+        ProfileScope section("prop:parallel_append");
+        const bool with_skin = animator != nullptr;
+        auto* const vertices = prop_data.vertices.data();
+        auto* const skin = prop_data.skin.data();
+        auto* const indices = prop_data.indices.data();
+        std::atomic<std::size_t> next_append{0};
+        const unsigned workers = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+        std::vector<std::thread> pool;
+        for (unsigned index = 0; index < workers; ++index) {
+            pool.emplace_back([&] {
+                for (std::size_t at = next_append++; at < pending_appends.size(); at = next_append++) {
+                    const auto& append = pending_appends[at];
+                    const auto& mesh = *append.mesh;
+                    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+                        const auto& vertex = mesh.vertices[i];
+                        vertices[append.base_vertex + i] = {
+                            {vertex.position[0], vertex.position[1], vertex.position[2]},
+                            {vertex.uv[0], vertex.uv[1]}, 0.0f,
+                            {vertex.normal[0], vertex.normal[1], vertex.normal[2]}};
+                        if (with_skin) skin[append.base_vertex + i] = {vertex.skin_bones, vertex.skin_weights};
+                    }
+                    std::copy(mesh.indices.begin(), mesh.indices.end(), indices + append.base_index);
+                }
+            });
+        }
+        for (auto& worker : pool) worker.join();
+    }
+    {
+        ProfileScope section("prop:release_jobs");
+        jobs.clear();
+    }
+    ProfileScope stage_tail("prop:stage_tail");
     prop_log << "SUMMARY instances=" << static_props.props().size()
              << " model_skin_variants=" << prop_variants.size()
              << " mdl=" << resolved_mdl
@@ -11698,6 +12530,7 @@ LoadedScene load_scene(
              << " rendered_instances=" << rendered_prop_instances
              << " failed_variants=" << failed_prop_models
              << " unique_vertices=" << prop_data.vertices.size()
+             << " shared_vertices=" << shared_vertices
              << " indices=" << prop_data.indices.size()
              << " instance_transforms=" << prop_data.transforms.size() - 1
              << " fading_instances=" << std::count_if(
@@ -11705,10 +12538,9 @@ LoadedScene load_scene(
                     [](const PropInstance& instance) { return instance.fade_max > 0.0f; })
              << " draw_batches=" << prop_data.batches.size() << "\n";
     prop_log.close();
-    // Static props are lit from the baked leaf ambient cube at their origin.
     if (!map_scene) {
         prop_data.ambient.resize(ambient_points.size());
-        const auto cubes = bsp.ambient_cubes(ambient_points);
+        const auto cubes = ambient_cubes.get();
         std::size_t missing_ambient = 0;
         for (std::size_t index = 1; index < cubes.size(); ++index) {
             auto& gpu = prop_data.ambient[index];
@@ -11806,17 +12638,41 @@ LoadedScene load_scene(
             if (effect.kind == "decal") world_materials.insert(effect.name);
         }
     }
+    stage_tail.stop();
     loading.begin_stage(4, L"Resolving materials (VMT/VTF)", world_materials.size());
-    for (const auto& material : world_materials) {
-        loading.step(material);
-        if (map_scene && std::any_of(material_textures.begin(), material_textures.end(),
-            [&](const auto& item) { return item.material == material; })) continue;
+    // Each material resolves on its own (VMT, included parents, VTF header) on all cores; the
+    // results, log lines and counters are then applied in name order.
+    struct MaterialJob {
+        const std::string* material = nullptr;
+        bool known = false;  // already resolved by the retained map
+        WorldMaterialTexture resolved;
+        std::string surface_prop;
+        std::string log;
+        bool missing_vmt = false, no_base_texture = false, png_fallback = false;
+        bool resolved_vmt = false, resolved_vtf = false;
+        std::exception_ptr error;
+    };
+    std::vector<MaterialJob> material_jobs;
+    material_jobs.reserve(world_materials.size());
+    {
+        std::unordered_set<std::string> known_materials;
+        if (map_scene) for (const auto& item : material_textures) known_materials.insert(item.material);
+        for (const auto& material : world_materials) {
+            auto& job = material_jobs.emplace_back();
+            job.material = &material;
+            job.known = known_materials.contains(material);
+        }
+    }
+    const auto resolve_material = [&](MaterialJob& job) {
+        const std::string& material = *job.material;
+        std::ostringstream log;
+        ProfileScope section("mat:find_vmt");
         WorldMaterialTexture resolved{material};
         resolved.prop_material = prop_material_names.contains(material);
         gmod::source::vmt::Material parsed;
         const bool custom = gmod::source::CustomWeaponMaterials::is_custom(material);
         std::string vmt_name = gmod::source::CustomWeaponMaterials::original_name(material);
-        if (custom) resolution_log << "RECORDER_WEAPON_OVERRIDE " << vmt_name << "\n";
+        if (custom) log << "RECORDER_WEAPON_OVERRIDE " << vmt_name << "\n";
         const auto find_file = [&](const std::string& relative) {
             return find_material_file(relative, custom);
         };
@@ -11826,6 +12682,7 @@ LoadedScene load_scene(
                 vmt_name = original;
             }
         }
+        section.next("mat:load_vmt");
         try {
             parsed = load_vmt("materials/" + vmt_name + ".vmt", 0, custom);
             if (parsed.shader == "subrect" && !parsed.model_material.empty()) {
@@ -11834,9 +12691,10 @@ LoadedScene load_scene(
                 parsed.decal_scale = scale;
             }
         } catch (const std::exception& error) {
-            resolution_log << "PARSE_ERROR " << material << ": " << error.what() << "\n";
+            log << "PARSE_ERROR " << material << ": " << error.what() << "\n";
         }
-        material_surfaces[material] = parsed.surface_prop;
+        section.next("mat:flags");
+        job.surface_prop = parsed.surface_prop;
         resolved.decal_scale = parsed.decal_scale;
         resolved.alpha_mode = parsed.additive ? 3u
             : parsed.translucent ? 2u
@@ -11875,12 +12733,13 @@ LoadedScene load_scene(
                 resolved.material_flags |= 256u;
             }
         }
+        section.next("mat:vtf_lookup");
         if (find_file("materials/" + vmt_name + ".vmt").empty()) {
-            ++missing_vmt;
+            job.missing_vmt = true;
             resolved.neutral_placeholder = resolved.prop_material;
-            resolution_log << "MISSING_VMT " << material << "\n";
+            log << "MISSING_VMT " << material << "\n";
         } else if (parsed.base_texture.empty()) {
-            ++no_base_texture;
+            job.no_base_texture = true;
             const bool is_water = parsed.shader == "water";
             const bool is_refract = parsed.shader.rfind("refract", 0) == 0;
             resolved.water_placeholder = !resolved.prop_material && is_water;
@@ -11895,30 +12754,31 @@ LoadedScene load_scene(
                 resolved.material_flags |= 8u;
                 resolved.alpha_mode = 2u;
             }
-            resolution_log << "NO_BASETEXTURE shader=" << parsed.shader
-                           << " include=" << parsed.include_path
-                           << " material=" << material << "\n";
+            log << "NO_BASETEXTURE shader=" << parsed.shader
+                << " include=" << parsed.include_path
+                << " material=" << material << "\n";
         } else {
-            ++resolved_vmts;
+            job.resolved_vmt = true;
             const auto vtf = find_file(
                 "materials/" + parsed.base_texture + ".vtf");
             if (!vtf.empty()) {
-                ++resolved_vtfs;
-                resolution_log << "VTF_PATH " << vtf.string() << "\n";
+                job.resolved_vtf = true;
+                log << "VTF_PATH " << vtf.string() << "\n";
                 // Decode is deliberately deferred until the render loop.
                 resolved.vtf = vtf;
                 resolved.decodable = true;
                 try {
                     gmod::source::vtf::Texture header;
                     if (cache) {
+                        ProfileScope header_section("vtf:key");
                         const auto key = cache->source_key(vtf);
-                        const auto found = cache->texture_headers.find(key);
-                        if (found != cache->texture_headers.end()) {
-                            header = found->second;
-                            ++cache->texture_header_hits;
+                        header_section.next("vtf:cache");
+                        if (auto found = cache->find_texture_header(key)) {
+                            header = *found;
                         } else {
+                            header_section.next("vtf:read");
                             header = gmod::source::vtf::VtfReader(vtf).read();
-                            cache->texture_headers.emplace(key, header);
+                            cache->store_texture_header(key, header);
                         }
                     } else {
                         header = gmod::source::vtf::VtfReader(vtf).read();
@@ -11926,8 +12786,8 @@ LoadedScene load_scene(
                     resolved.mapping_size[0] = static_cast<float>(header.width);
                     resolved.mapping_size[1] = static_cast<float>(header.height);
                 } catch (const std::exception& error) {
-                    resolution_log << "VTF_HEADER_ERROR " << vtf.string()
-                                   << ": " << error.what() << "\n";
+                    log << "VTF_HEADER_ERROR " << vtf.string()
+                        << ": " << error.what() << "\n";
                 }
                 if (parsed.shader == "worldvertextransition"
                     && !parsed.base_texture2.empty()) {
@@ -11941,14 +12801,14 @@ LoadedScene load_scene(
                             if (!resolved.modulate.empty()) {
                                 resolved.material_flags |= 2u;
                             } else {
-                                resolution_log << "NO_VTF blendmodulatetexture="
-                                               << parsed.blend_modulate_texture
-                                               << " material=" << material << "\n";
+                                log << "NO_VTF blendmodulatetexture="
+                                    << parsed.blend_modulate_texture
+                                    << " material=" << material << "\n";
                             }
                         }
                     } else {
-                        resolution_log << "NO_VTF basetexture2=" << parsed.base_texture2
-                                       << " material=" << material << "\n";
+                        log << "NO_VTF basetexture2=" << parsed.base_texture2
+                            << " material=" << material << "\n";
                     }
                 }
             } else {
@@ -11959,18 +12819,68 @@ LoadedScene load_scene(
                     / "materials" / std::filesystem::path(png_name + ".png");
                 if (std::filesystem::exists(png)) {
                     resolved.png = png;
-                    ++png_fallbacks;
+                    job.png_fallback = true;
                 } else {
                     resolved.neutral_placeholder = resolved.prop_material;
-                    resolution_log << "NO_VTF basetexture=" << parsed.base_texture
-                                   << " material=" << material << "\n";
+                    log << "NO_VTF basetexture=" << parsed.base_texture
+                        << " material=" << material << "\n";
                 }
             }
         }
-        // Keep one descriptor and one batch slot for every BSP material,
-        // including materials with missing or malformed source assets.
-        material_textures.push_back(std::move(resolved));
+        job.resolved = std::move(resolved);
+        job.log = log.str();
+    };
+    {
+        ProfileScope section("mat:parallel_resolve");
+        const unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned workers = std::clamp(hardware > 1 ? hardware - 1 : 1u, 1u, 16u);
+        loading.progress(0, "Reading materials on " + std::to_string(workers) + " threads");
+        std::atomic<std::size_t> next_job{0};
+        std::vector<std::thread> pool;
+        for (unsigned index = 0; index < workers; ++index) {
+            pool.emplace_back([&] {
+                for (std::size_t at = next_job++; at < material_jobs.size() && !loading.cancel; at = next_job++) {
+                    auto& job = material_jobs[at];
+                    if (job.known) continue;
+                    try {
+                        resolve_material(job);
+                    } catch (...) {
+                        job.error = std::current_exception();
+                    }
+                }
+            });
+        }
+        for (auto& worker : pool) worker.join();
+        loading.check_cancel();
+        section.next("mat:apply");
+        for (auto& job : material_jobs) {
+            loading.step(*job.material);
+            if (job.known) continue;
+            if (job.error) std::rethrow_exception(job.error);
+            resolution_log << job.log;
+            material_surfaces[*job.material] = std::move(job.surface_prop);
+            if (job.missing_vmt) ++missing_vmt;
+            if (job.no_base_texture) ++no_base_texture;
+            if (job.png_fallback) ++png_fallbacks;
+            if (job.resolved_vmt) ++resolved_vmts;
+            if (job.resolved_vtf) ++resolved_vtfs;
+            // Keep one descriptor and one batch slot for every BSP material,
+            // including materials with missing or malformed source assets.
+            material_textures.push_back(std::move(job.resolved));
+        }
+        material_jobs.clear();
     }
+    if ((demo || preparing_map) && !map_scene) {
+        // The ground map needs the surface of every material, so it starts only now, alongside
+        // the brush actors below.
+        audio_ground = std::async(std::launch::async, [&] {
+            return gmod::source::GroundMap(world_triangles, [&](const std::string& material) {
+                const auto found = material_surfaces.find(material);
+                return found == material_surfaces.end() ? std::string() : found->second;
+            });
+        });
+    }
+    ProfileScope tail_section("tail:logs");
     resolution_log << "DISPLACEMENTS faces=" << summary.displacement_count
                    << " triangles=" << summary.displacement_triangle_count
                    << " failures=" << summary.displacement_failures
@@ -12024,7 +12934,40 @@ LoadedScene load_scene(
     std::wcout << L"Static-prop variants failed: " << failed_prop_models
                << L" shared_vertices=" << prop_data.vertices.size()
                << L" instances=" << rendered_prop_instances << L"\n";
-    if (!map_scene) for (const auto& [brush,index] : moving_brushes) {
+    tail_section.next("tail:brush_actors");
+    // The camera trace of each moving brush is built on the pool; the rest appends in order.
+    std::vector<std::shared_ptr<gmod::source::WorldTrace>> brush_traces(map_scene ? 0 : moving_brushes.size());
+    if (!brush_traces.empty()) {
+        std::atomic<std::size_t> next_brush{0};
+        std::exception_ptr trace_error;
+        std::mutex trace_error_mutex;
+        std::vector<std::thread> pool;
+        const auto workers = std::min<std::size_t>(std::clamp(std::thread::hardware_concurrency(), 1u, 16u),
+                                                   moving_brushes.size());
+        for (std::size_t worker = 0; worker < workers; ++worker) {
+            pool.emplace_back([&] {
+                for (std::size_t at = next_brush++; at < moving_brushes.size(); at = next_brush++) {
+                    const auto* brush = moving_brushes[at].first;
+                    if (brush->triangles.empty()) continue;
+                    try {
+                        brush_traces[at] = std::make_shared<gmod::source::WorldTrace>(brush->triangles, true);
+                    } catch (...) {
+                        std::lock_guard lock(trace_error_mutex);
+                        if (!trace_error) trace_error = std::current_exception();
+                    }
+                }
+            });
+        }
+        for (auto& worker : pool) worker.join();
+        if (trace_error) std::rethrow_exception(trace_error);
+    }
+    tail_section.next("tail:brush_geometry");
+    std::unordered_map<std::string, std::size_t> texture_slots;  // first entry per material name
+    if (!map_scene)
+        for (std::size_t slot = 0; slot < material_textures.size(); ++slot)
+            texture_slots.emplace(material_textures[slot].material, slot);
+    if (!map_scene) for (std::size_t slot = 0; slot < moving_brushes.size(); ++slot) {
+        const auto& [brush,index] = moving_brushes[slot];
         if (brush->triangles.empty()) continue;
         if (prop_data.actors.size() > DynamicSlotMask)
             throw std::runtime_error("Too many demo brush actors.");
@@ -12048,11 +12991,12 @@ LoadedScene load_scene(
                 instance.radius = std::max(instance.radius,std::sqrt(point.x*point.x+point.y*point.y+point.z*point.z));
         }
         prop_data.instances.push_back(instance);
-        model_traces[brush->model] = std::make_shared<gmod::source::WorldTrace>(brush->triangles,true);
+        model_traces[brush->model] = brush_traces[slot];
         prop_data.variants[variant].camera_trace = model_traces[brush->model];
         for (const auto& [material,triangles] : materials) {
-            const auto texture = std::find_if(material_textures.begin(),material_textures.end(),
-                [&](const auto& value) { return value.material == material; });
+            const auto texture_slot = texture_slots.find(material);
+            const WorldMaterialTexture* texture =
+                texture_slot == texture_slots.end() ? nullptr : &material_textures[texture_slot->second];
             PropDraw draw{};
             draw.material = material;
             draw.variant = variant;
@@ -12067,7 +13011,7 @@ LoadedScene load_scene(
                 if (length <= 0.00001f) continue;
                 for (float& value : normal) value /= length;
                 float uv_scale[2]{1,1};
-                if (texture != material_textures.end()) {
+                if (texture) {
                     for (int axis = 0; axis < 2; ++axis)
                         if (texture->mapping_size[axis] > 0)
                             uv_scale[axis] = triangle->texdata_size[axis] / texture->mapping_size[axis];
@@ -12089,36 +13033,28 @@ LoadedScene load_scene(
             << " entity=" << (preparing_map ? -1 : brush_demo->props[index].entity)
             << " triangles=" << brush->triangles.size() << "\n";
     }
-    LoadedScene scene;
-    if (map_scene && demo) {
-        for (auto& actor : prop_data.actors) {
-            if (actor.kind != 8) continue;
-            const auto found = std::find_if(demo->props.begin(), demo->props.end(),
-                [&](const auto& prop) {
-                    return prop.brush && prop.model >= 0
-                        && demo->models.at(prop.model) == actor.model_path;
-                });
-            actor.index = found == demo->props.end() ? -1 : static_cast<int>(found - demo->props.begin());
-            if (actor.index >= 0) scene.moving_map_brushes.insert(std::stoi(actor.model_path.substr(1)));
-        }
-    }
     scene.content_roots = content.roots;
     if (demo || preparing_map) {
-        // Footsteps and gunfire: the floor under a foot (built before the triangles move
-        // out), the step sound set of each surface, and the available sound files.
-        const auto audio_triangles = map_scene
-            ? collision_triangles(world_triangles, scene.moving_map_brushes) : std::vector<gmod::source::bsp::Triangle>{};
-        scene.demo_audio = map_scene ? map_scene->demo_audio : std::make_shared<DemoAudioAssets>(DemoAudioAssets{
-            gmod::source::GroundMap(
-                world_triangles,
-                [&](const std::string& material) {
-                    const auto found = material_surfaces.find(material);
-                    return found == material_surfaces.end() ? std::string() : found->second;
-                }),
-            gmod::source::SurfaceSounds(find_source_file("scripts/surfaceproperties.txt")),
-            gmod::audio::SoundCatalog(content_roots),
-            gmod::source::WorldTrace(world_triangles),
-            gmod::source::WorldTrace(world_triangles,true),std::move(model_traces)});
+        tail_section.next("tail:map_audio_assets");
+        if (map_scene) {
+            scene.demo_audio = map_scene->demo_audio;
+        } else {
+            ProfileScope waits("audio:ground");
+            auto ground = audio_ground.get();
+            waits.next("audio:surfaces");
+            auto surfaces = audio_surfaces.get();
+            waits.next("audio:catalog");
+            auto catalog = audio_catalog.get();
+            waits.next("audio:trace");
+            auto trace = audio_trace.get();
+            waits.next("audio:decal_trace");
+            auto decal_trace = audio_decal_trace.get();
+            waits.stop();
+            scene.demo_audio = std::make_shared<DemoAudioAssets>(DemoAudioAssets{
+                std::move(ground), std::move(surfaces), std::move(catalog), std::move(trace),
+                std::move(decal_trace), std::move(model_traces)});
+        }
+        tail_section.next("tail:world_sounds");
         if (demo) {
             // Which of the sounds the server played exist in the installed content.
             std::map<std::string, int> counts;
@@ -12140,17 +13076,24 @@ LoadedScene load_scene(
             }
             world_log << "TOTAL ok=" << found_events << " missing=" << missing_events << "\n";
         }
+        tail_section.next("tail:demo_audio_assets");
         if (map_scene) {
-            scene.demo_audio = std::make_shared<DemoAudioAssets>(*map_scene->demo_audio);
-            scene.demo_audio->ground = gmod::source::GroundMap(audio_triangles,
-                [&](const std::string& material) {
-                    const auto found = material_surfaces.find(material);
-                    return found == material_surfaces.end() ? std::string() : found->second;
-                });
-            scene.demo_audio->trace = gmod::source::WorldTrace(audio_triangles);
-            scene.demo_audio->decal_trace = gmod::source::WorldTrace(audio_triangles, true);
+            ProfileScope waits("audio:ground");
+            auto ground = audio_ground.get();
+            waits.next("audio:trace");
+            auto trace = audio_trace.get();
+            waits.next("audio:decal_trace");
+            auto decal_trace = audio_decal_trace.get();
+            waits.stop();
+            // Only the sound tables and the map's model grids carry over; the ground map and
+            // collision grids are rebuilt around the moving brushes.
+            const auto& map_audio = *map_scene->demo_audio;
+            scene.demo_audio = std::make_shared<DemoAudioAssets>(DemoAudioAssets{
+                std::move(ground), map_audio.surfaces, map_audio.catalog, std::move(trace),
+                std::move(decal_trace), map_audio.model_traces});
             for (auto& [model, trace] : model_traces) scene.demo_audio->model_traces[model] = std::move(trace);
         }
+        tail_section.next("tail:fire_sounds");
         std::ofstream sound_log(application_root / L"build\\sound_resolution.log");
         if (demo) for (const auto& [weapon_class, view_model] : demo->weapon_view_models) {
             const auto key = normalize_clothing_model_path(view_model);
@@ -12167,9 +13110,12 @@ LoadedScene load_scene(
                       << (files.empty() ? std::string() : " file=" + files.front()) << "\n";
         }
     }
-    scene.triangles = std::move(world_triangles);
+    tail_section.next("tail:lightmap_probe");
+    scene.triangles = map_scene ? map_scene->triangles
+        : std::shared_ptr<const std::vector<gmod::source::bsp::Triangle>>(std::move(owned_triangles));
     scene.lightmap = map_scene ? map_scene->lightmap : bsp.release_lightmap_atlas();
-    scene.probe = map_scene ? map_scene->probe : std::optional(bsp.make_probe(true));
+    scene.probe = map_scene ? map_scene->probe : std::optional(probe_future.get());
+    tail_section.next("tail:bsp_audio_scene");
     if (demo || preparing_map) {
         if (demo)
         std::wcout << L"Demo actors: " << prop_data.actors.size() << L" instances, "
@@ -12180,11 +13126,11 @@ LoadedScene load_scene(
     scene.sky_paint = bsp.sky_paint();
     scene.sun = bsp.sun_light();
     try {
-        scene.audio = map_scene ? map_scene->audio : bsp.audio_scene();
+        scene.audio = map_scene ? map_scene->audio : audio_scene_future.get();
     } catch (const std::exception& error) {
         std::wcout << L"Audio entities unavailable: " << error.what() << L"\n";
     }
-    scene.player_spawn = player_spawn;
+    scene.player_spawn = player_spawn.get();
     scene.material_textures = std::move(material_textures);
     scene.prop_data = std::move(prop_data);
     scene.animator = animator;
@@ -12193,6 +13139,11 @@ LoadedScene load_scene(
     {
         std::ofstream animation_log(application_root / L"build\\animation.log");
         animation_log << "animator=" << animator_log << "\n";
+    }
+    tail_section.stop();
+    if (scene.demo_audio) {
+        scene.camera_trace = std::shared_ptr<const gmod::source::WorldTrace>(
+            scene.demo_audio, &scene.demo_audio->decal_trace);
     }
     return scene;
 }
@@ -12582,7 +13533,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                 g_surface = nullptr;
             }
             gpu_asset_cache.clear();
-            cpu_asset_cache = {};
+            cpu_asset_cache.clear();
         };
         for (;;) {
         if (!gmod::ui::settings().cache_gpu_assets && gpu_asset_cache.size() != 0) clear_gpu_cache();
@@ -12710,13 +13661,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             loading.title = L"Loading demo  " + demo_path->filename().wstring();
         }
         g_loading = &loading;
+        gmod::dx12::GpuAssetCache::forget_container_stamps();
+        if (!retained_renderer && !gpu_asset_cache.device && !g_prepared_device.valid())
+            g_prepared_device = std::async(std::launch::async, create_gpu_device);
         std::thread loader([&] {
+            // A freshly parsed recording is saved to the disk cache while the scene loads. The save
+            // reads the session cache's own copy, so the scene is free to adjust the recording.
+            std::future<void> cache_store;
             try {
                 if (demo_path) {
                     const auto parse_started = std::chrono::steady_clock::now();
                     loading.begin_stage(0, L"Parsing the demo (gmoddem)", 100);
                     const bool cache_enabled = gmod::ui::settings().cache_gpu_assets;
-                    const auto* cached = cache_enabled ? parsed_demos.find(*demo_path) : nullptr;
+                    const auto cached = cache_enabled ? parsed_demos.find(*demo_path) : nullptr;
+                    bool kept_in_session = false;
                     if (cached) {
                         loading.begin_stage(0, L"Restoring parsed demo from memory", 0);
                         demo_data = *cached;
@@ -12739,11 +13697,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                         if (disk_enabled) {
                             try {
                                 if (parser.empty()) parser = gmod::demo::find_parser(application_root);
+                                ProfileScope parse_section("parse:trim");
                                 disk_cache.emplace();
                                 disk_cache->trim(disk_limit);
+                                parse_section.next("parse:fingerprint_demo");
                                 const auto hash = gmod::demo::DemoCache::fingerprint(*demo_path, loading.cancel, progress);
+                                parse_section.next("parse:fingerprint_parser");
                                 disk_key = gmod::demo::DemoCache::key(hash,
-                                    gmod::demo::DemoCache::fingerprint(parser, loading.cancel));
+                                    disk_cache->tool_fingerprint(parser, loading.cancel));
+                                parse_section.next("parse:cache_load");
                                 if (cached) disk_present = disk_cache->touch(disk_key);
                                 else {
                                     demo_data = disk_cache->load(disk_key, *demo_path, loading.cancel, progress);
@@ -12768,7 +13730,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                             try {
                                 if (version != gmod::dx12::GpuAssetCache::texture_source_key(*demo_path, false))
                                     throw std::runtime_error("Recording changed during parsing; disk cache not saved.");
-                                if (!disk_cache->store(disk_key, *demo_data, disk_limit, loading.cancel, progress)) {
+                                std::shared_ptr<const gmod::demo::DemoData> session_copy;
+                                if (cache_enabled && !cached) {
+                                    session_copy = parsed_demos.store(*demo_path, version, *demo_data);
+                                    kept_in_session = true;
+                                }
+                                if (session_copy) {
+                                    cache_store = std::async(std::launch::async,
+                                        [cache = std::move(*disk_cache), key = disk_key, data = session_copy,
+                                         limit = disk_limit, &cancel = loading.cancel]() mutable {
+                                            try {
+                                                if (!cache.store(key, *data, limit, cancel, {}))
+                                                    std::cerr << "Parsed recording exceeds the disk cache limit; not cached.\n";
+                                            } catch (const std::runtime_error& error) {
+                                                if (!cancel) std::cerr << "Disk demo cache could not be saved: " << error.what() << "\n";
+                                            }
+                                        });
+                                    disk_cache.reset();
+                                } else if (!disk_cache->store(disk_key, *demo_data, disk_limit, loading.cancel, progress)) {
                                     std::cerr << "Parsed recording exceeds the disk cache limit; not cached.\n";
                                     progress(100, "Recording exceeds disk cache limit; playing without saving");
                                 }
@@ -12782,7 +13761,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                     loading.check_cancel();
                     if (version != gmod::dx12::GpuAssetCache::texture_source_key(*demo_path, false))
                         throw std::runtime_error("Recording changed while loading: " + demo_path->string());
-                    if (cache_enabled && !cached) parsed_demos.store(*demo_path, version, *demo_data);
+                    if (cache_enabled && !cached && !kept_in_session) parsed_demos.store(*demo_path, version, *demo_data);
                     demo_parse_seconds = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - parse_started).count();
                     // Checked again with the real length: a recording only unlocks 15 minutes after it ended.
@@ -12820,6 +13799,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                 if (loading.cancel) cancelled = true;
                 else load_error = std::current_exception();
             }
+            if (cache_store.valid()) cache_store.wait();  // the save is complete when the load is
             loading.finished = true;
             PostMessageW(window, WM_NULL, 0, 0);
         });
@@ -12932,9 +13912,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                                         std::max<LONG>(client.bottom - client.top, 1), window, nullptr, instance,
                                         nullptr);
             retained_renderer = std::make_unique<Dx12Foundation>(
-            window, scene.triangles, scene.material_textures, scene.prop_data,
+            window, *scene.triangles, scene.material_textures, scene.prop_data,
             scene.lightmap, scene.sky_camera, scene.sky_paint, scene.sun,
-            scene.player_spawn, vsync, gmod::ui::settings().cache_gpu_assets ? &gpu_asset_cache : nullptr);
+            scene.player_spawn, vsync, gmod::ui::settings().cache_gpu_assets ? &gpu_asset_cache : nullptr,
+            scene.camera_trace);
             renderer_map_key = retained_map.key;
             renderer_map_revision = retained_map.revision;
         } else {
@@ -12942,7 +13923,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             ShowWindow(g_surface, SW_SHOW);
         }
         auto& renderer = *retained_renderer;
+        ProfileScope post("post:water_probe");
         renderer.set_water_probe(scene.probe);
+        post.next("post:bind_map_brushes");
         renderer.bind_map_brushes(scene);
         if (gpu_cache_test && !renderer.demo_state_clean())
             throw std::runtime_error("Previous demo camera, effects, audio, poses or palettes leaked into the new scene.");
@@ -12950,11 +13933,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         auto scene_content_roots = std::move(scene.content_roots);
         std::unique_ptr<ReplayDriver> replay;
         if (scene.demo && scene.probe) {
+            post.next("post:replay_driver");
             replay = std::make_unique<ReplayDriver>(
                 std::move(*scene.demo), scene.prop_data.actors, *scene.probe,
                 scene.animator, scene.outfit, scene.demo_audio, window, show_timeline,
                 (!camera_override && screenshot_path.empty()) || recorder_pov);
+            post.next("post:fist_impacts");
             replay->reconstruct_fist_impacts(renderer);
+            post.next("post:replay_options");
             replay->set_viewable(clearance.playable);
             replay->seek(start_time);
             if (follow_index >= 0) replay->follow(follow_index);
@@ -12971,7 +13957,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                 return driver->paint_frame_overlays(dc,width,height,renderer);
             });
         }
+        post.next("post:release_scene");
+        release_scene_later(std::move(scene));
         scene = LoadedScene{};
+        post.stop();
+        g_load_profile.report(L"Scene bind");
         const auto scene_load_seconds = std::chrono::duration<double>(gpu_setup_start - loading.started).count();
         std::cout << "SCENE_LOAD seconds=" << scene_load_seconds << "\n";
         std::cout << "LOAD_BREAKDOWN demo_parse_seconds=" << demo_parse_seconds

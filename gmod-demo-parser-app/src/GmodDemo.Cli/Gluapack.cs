@@ -104,9 +104,13 @@ public sealed class Gluapack
 
     public bool CollectFromDemo(PrecacheTables precache)
     {
-        foreach (var record in precache.LuaFileRecords)
+        var records = precache.LuaFileRecords;
+        var bodies = new string?[records.Count];
+        Parallel.For(0, records.Count, index => bodies[index] = LuaExporter.FromUserData(records[index].UserData));
+        for (var index = 0; index < records.Count; index++)
         {
-            NoteLuaBody(LuaExporter.FromUserData(record.UserData));
+            var record = records[index];
+            NoteLuaBody(bodies[index]);
             if (record.UserData is { Length: >= 100_000 } && TryLoadBytes(record.UserData, "demo-userdata"))
             {
                 BindPaths(precache.LuaFiles);
@@ -254,6 +258,11 @@ public sealed class Gluapack
             {
                 _byPath[path] = cached;
                 return cached;
+            }
+
+            if (_byHash.Count == 0)
+            {
+                continue;  // nothing to look a hash up in
             }
 
             var hash = HashPath(candidate);
@@ -558,9 +567,7 @@ public sealed class Gluapack
         var i = start;
         while (i + 52 <= data.Length)
         {
-            var vfs = Convert.ToHexString(data.Slice(i, 16)).ToLowerInvariant();
-            var lcl1 = Convert.ToHexString(data.Slice(i + 16, 16)).ToLowerInvariant();
-            var lcl2 = Convert.ToHexString(data.Slice(i + 32, 16)).ToLowerInvariant();
+            var hashes = data.Slice(i, 48);
             i += 48;
             var len = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(i, 4));
             i += 4;
@@ -569,7 +576,7 @@ public sealed class Gluapack
                 break;
             }
 
-            var body = data.Slice(i, (int)len).ToArray();
+            var body = data.Slice(i, (int)len);
             i += (int)len;
 
             // Entries are length-prefixed, so only the first body needs the text check to confirm
@@ -579,9 +586,10 @@ public sealed class Gluapack
                 break;
             }
 
-            found[vfs] = body;
-            found[lcl1] = body;
-            found[lcl2] = body;
+            var copy = body.ToArray();
+            found[Convert.ToHexStringLower(hashes[..16])] = copy;
+            found[Convert.ToHexStringLower(hashes[16..32])] = copy;
+            found[Convert.ToHexStringLower(hashes[32..])] = copy;
         }
 
         return found;
@@ -607,7 +615,7 @@ public sealed class Gluapack
         var bytes = new byte[_salt.Length + Encoding.UTF8.GetByteCount(path)];
         _salt.CopyTo(bytes, 0);
         Encoding.UTF8.GetBytes(path, 0, path.Length, bytes, _salt.Length);
-        return Convert.ToHexString(MD5.HashData(bytes)).ToLowerInvariant();
+        return Convert.ToHexStringLower(MD5.HashData(bytes));
     }
 
     private static IEnumerable<string> PathKeys(string path)
@@ -678,7 +686,7 @@ public sealed class Gluapack
         return slash < 0 ? path : path[(slash + 1)..];
     }
 
-    private static bool LooksLikeLua(byte[] body)
+    private static bool LooksLikeLua(ReadOnlySpan<byte> body)
     {
         if (body.Length == 0 || body.Length > 2_000_000)
         {

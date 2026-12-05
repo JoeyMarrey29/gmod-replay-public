@@ -203,15 +203,21 @@ public sealed class EventCollector
 
     public void AddPacket(PacketCommand packet)
     {
+        var mark = Profiler.Now();
         if (packet.Type == DemoCommandType.Packet)
         {
             MaybeAddCamera(packet);
         }
+        Profiler.Add("ev:camera", mark);
 
         if (packet.Type is DemoCommandType.Packet or DemoCommandType.Signon)
         {
+            mark = Profiler.Now();
             AddNetMessages(packet);
+            Profiler.Add("ev:net_messages", mark);
+            mark = Profiler.Now();
             _precache.AddPayload(packet.Payload);
+            Profiler.Add("ev:precache", mark);
             if (packet.Type == DemoCommandType.Signon)
             {
                 _gameEvents ??= GameEventList.TryFind(packet.Payload);
@@ -220,7 +226,9 @@ public sealed class EventCollector
 
             if (_tablesLoaded)
             {
+                mark = Profiler.Now();
                 AddEntityPacket(packet);
+                Profiler.Add("ev:entities", mark);
             }
             else
             {
@@ -240,12 +248,14 @@ public sealed class EventCollector
     public IReadOnlyList<DemoPlayer> BindPlayers(IReadOnlyList<DemoPlayer> players)
     {
         _slotHistory.Clear();
+        var sortMark = Profiler.Now();
         var ordered = _events.OrderBy(e => e.T)
             .ThenBy(e => e is SourceGameEvent game && IsPlayerConnect(game.Name) ? -1
                 : e is SourceGameEvent { Name: GmodGameEvents.PlayerDisconnect } ? 1 : 0)
             .ToList();
         _events.Clear();
         _events.AddRange(ordered);
+        Profiler.Add("bind:sort_events", sortMark);
         int? recorderId = null;
         DemoPlayer? recorder = null;
         if (_recorderName is { Length: > 0 } name)
@@ -738,7 +748,10 @@ public sealed class EventCollector
         Vec3? camera = packet.Type == DemoCommandType.Packet
             ? packet.Info.EffectiveViewOrigin
             : null;
+        var mark = Profiler.Now();
         var changes = _entities.ApplyPacket(packet.Tick, packet.Payload, camera);
+        Profiler.Add("ent:apply_packet", mark);
+        mark = Profiler.Now();
         foreach (var change in changes)
         {
             switch (change)
@@ -834,6 +847,7 @@ public sealed class EventCollector
                     break;
             }
         }
+        Profiler.Add("ent:changes", mark);
     }
 
     private void MaybeAddCamera(PacketCommand packet)

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Text;
 
@@ -111,12 +112,21 @@ public ref struct BitReader
         var byteIndex = _bitsRead >> 3;
         var bitOffset = _bitsRead & 7;
 
-        // At most 5 bytes can span a 32-bit field starting at an arbitrary bit offset.
-        ulong window = 0;
-        var bytesNeeded = (bitOffset + numBits + 7) >> 3;
-        for (var i = 0; i < bytesNeeded; i++)
+        // At most 5 bytes can span a 32-bit field starting at an arbitrary bit offset, so one
+        // 64-bit load covers it whenever eight bytes remain; only a buffer's tail goes bytewise.
+        ulong window;
+        if (byteIndex + 8 <= _data.Length)
         {
-            window |= (ulong)_data[byteIndex + i] << (i * 8);
+            window = BinaryPrimitives.ReadUInt64LittleEndian(_data.Slice(byteIndex, 8));
+        }
+        else
+        {
+            window = 0;
+            var bytesNeeded = (bitOffset + numBits + 7) >> 3;
+            for (var i = 0; i < bytesNeeded; i++)
+            {
+                window |= (ulong)_data[byteIndex + i] << (i * 8);
+            }
         }
 
         window >>= bitOffset;

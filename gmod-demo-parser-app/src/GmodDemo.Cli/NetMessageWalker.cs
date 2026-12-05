@@ -50,6 +50,34 @@ public sealed class NetMessageWalker
     /// </summary>
     internal int? CreateStringTableLengthBits { get; init; }
 
+    private bool IsDefault =>
+        MaxEdictBits == NetMessageLayout.MaxEdictBits
+        && DeltaSizeBits == NetMessageLayout.DeltaSizeBits
+        && GModMessageLengthBits == NetMessageLayout.GModMessageLengthBits
+        && UserMessageLengthBits == NetMessageLayout.NetMessageLengthBits
+        && CreateStringTableLengthBits is null;
+
+    // Three readers walk each packet (players, events, entities); the last walk is kept.
+    [ThreadStatic] private static byte[]? s_lastPayload;
+    [ThreadStatic] private static PacketWalkResult? s_lastResult;
+
+    public PacketWalkResult Walk(byte[] payload)
+    {
+        if (IsDefault && ReferenceEquals(payload, s_lastPayload) && s_lastResult is not null)
+        {
+            return s_lastResult;
+        }
+
+        var result = Walk(payload.AsSpan());
+        if (IsDefault)
+        {
+            s_lastPayload = payload;
+            s_lastResult = result;
+        }
+
+        return result;
+    }
+
     public PacketWalkResult Walk(ReadOnlySpan<byte> payload)
     {
         var reader = new BitReader(payload);

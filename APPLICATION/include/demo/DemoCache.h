@@ -19,6 +19,9 @@ public:
     static std::filesystem::path default_root();
     static std::string fingerprint(const std::filesystem::path& file,
                                    const std::atomic<bool>& cancel, const ProgressFn& progress = {});
+    // The fingerprint of a tool (the parser), remembered in the cache root by path, size and
+    // write time: the parser is large and changes only with an update.
+    std::string tool_fingerprint(const std::filesystem::path& file, const std::atomic<bool>& cancel);
     static std::string key(const std::string& demo_hash, const std::string& parser_hash);
 
     std::optional<DemoData> load(const std::string& key, const std::filesystem::path& demo,

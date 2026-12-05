@@ -424,6 +424,12 @@ StaticPropMeshResult StaticPropMeshImporter::read(
     }
     const bool use_pose = !bone_matrices && (selection.apply_idle_pose || plain) && !is_identity_transform(pose);
     result.model_path = model_path;
+    // Room for what a mesh or strip group adds, growing geometrically: a model has up to a
+    // hundred meshes, and a reserve per mesh would copy the vertices a hundred times over.
+    const auto grow = [](auto& values, std::size_t extra) {
+        if (values.capacity() < values.size() + extra)
+            values.reserve(std::max(values.capacity() * 2, values.size() + extra));
+    };
     const auto bodies_to_read = std::min(body_count, vtx_body_count);
     for (std::size_t body_index = 0; body_index < bodies_to_read; ++body_index) {
         const auto body = body_array + body_index * 16;
@@ -518,8 +524,12 @@ StaticPropMeshResult StaticPropMeshImporter::read(
             const auto material_name = material_candidates.empty()
                 ? std::string{}
                 : material_candidates.front();
-            // Shares one output vertex per referenced VVD vertex within this mesh.
+            // Shares one output vertex per referenced VVD vertex within this mesh: a table for
+            // the mesh's own vertex range, a map for references outside it.
+            std::vector<std::uint32_t> mesh_remap(
+                static_cast<std::size_t>(std::max<std::int32_t>(source.vertex_count, 0)), UINT32_MAX);
             std::unordered_map<std::size_t, std::uint32_t> vertex_remap;
+            grow(result.vertices, mesh_remap.size());
             const auto groups = count(
                 value<std::int32_t>(vtx, vm), "VTX stripgroup");
             const auto group_array = relative(
@@ -546,6 +556,7 @@ StaticPropMeshResult StaticPropMeshImporter::read(
                 for (std::size_t index = 0; index < index_count; ++index) {
                     indices.push_back(value<std::uint16_t>(vtx, index_array + index * 2));
                 }
+                grow(result.indices, index_count);
                 for (std::size_t strip_index = 0; strip_index < strip_count; ++strip_index) {
                     const auto strip = strip_array + strip_index * 27;
                     if (strip > vtx.size() || 27 > vtx.size() - strip) {
@@ -576,16 +587,21 @@ StaticPropMeshResult StaticPropMeshImporter::read(
                             const auto absolute =
                                 static_cast<std::int64_t>(vertex_base_bytes / 48) + local;
                             if (local < 0 || absolute < 0
-                                || static_cast<std::size_t>(absolute) >= vvd.vertices.size()) {
+                                || static_cast<std::size_t>(absolute) >= vvd.vertex_count()) {
                                 throw std::runtime_error(
                                     "VTX references a vertex outside VVD.");
                             }
                             const auto key = static_cast<std::size_t>(absolute);
-                            const auto existing = vertex_remap.find(key);
-                            if (existing != vertex_remap.end()) {
-                                return existing->second;
+                            const bool tabled = id < mesh_remap.size();
+                            if (tabled) {
+                                if (mesh_remap[id] != UINT32_MAX) return mesh_remap[id];
+                            } else {
+                                const auto existing = vertex_remap.find(key);
+                                if (existing != vertex_remap.end()) {
+                                    return existing->second;
+                                }
                             }
-                            const auto& input = vvd.vertices[key];
+                            const auto input = vvd.vertex(key);
                             StaticPropMeshVertex vertex{
                                 {input.position[0], input.position[1], input.position[2]},
                                 {input.normal[0], input.normal[1], input.normal[2]},
@@ -647,7 +663,8 @@ StaticPropMeshResult StaticPropMeshImporter::read(
                             result.vertices.push_back(vertex);
                             const auto output =
                                 static_cast<std::uint32_t>(result.vertices.size() - 1);
-                            vertex_remap.emplace(key, output);
+                            if (tabled) mesh_remap[id] = output;
+                            else vertex_remap.emplace(key, output);
                             return output;
                         };
                         result.indices.push_back(source_index(a));

@@ -131,6 +131,7 @@ internal static partial class Program
         Console.WriteLine("    --max-commands <n> " + Term.Muted("cap raw commands (with --commands)"));
         Console.WriteLine("    --gluapack <bsp>   " + Term.Muted("unpack client Lua from this .bsp"));
         Console.WriteLine("    --no-gluapack      " + Term.Muted("leave packed Lua as placeholders"));
+        Console.WriteLine("    --no-sidecars      " + Term.Muted("no .net.jsonl log or .lua tree next to the JSON"));
         Console.WriteLine("    --perp-data <dir>  " + Term.Muted("use/build the PERP data for the demo's server Lua under <dir>"));
         Console.WriteLine();
         Console.WriteLine("  " + Term.Muted("Drag a .dem onto gmoddem.exe, or pass the path with no command."));
@@ -1816,6 +1817,7 @@ internal static partial class Program
         string? gluapackPath = null;
         var skipGluapack = false;
         string? perpDataRoot = null;
+        var sidecars = true;
 
         for (var i = 1; i < args.Length; i++)
         {
@@ -1871,6 +1873,10 @@ internal static partial class Program
                     skipGluapack = true;
                     break;
 
+                case "--no-sidecars":
+                    sidecars = false;
+                    break;
+
                 case "--perp-data":
                     if (++i >= args.Length)
                     {
@@ -1901,7 +1907,8 @@ internal static partial class Program
             CliReport.ReportProgress,
             outputPath,
             choosePackFile: (pack, demoDir) => ChooseGluapack(pack, demoDir, gluapackPath, skipGluapack),
-            afterWalk: perpDataRoot is null ? null : events => WritePerpDataPointer(events, path, outputPath, perpDataRoot));
+            afterWalk: perpDataRoot is null ? null : events => WritePerpDataPointer(events, path, outputPath, perpDataRoot),
+            sidecars: sidecars);
         if (summary.TailRecovery is { } recovery)
         {
             Console.Error.WriteLine("DEMO_TAIL_RECOVERED: " + recovery.Message);

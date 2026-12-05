@@ -61,7 +61,82 @@ public sealed class SendTableDef
 
 public sealed record ServerClassDef(int ClassId, string Name, string DataTableName);
 
-public sealed record FlattenedProp(int Index, string Table, string Name, SendPropDef Prop, SendPropDef? ArrayElement);
+public sealed record FlattenedProp(int Index, string Table, string Name, SendPropDef Prop, SendPropDef? ArrayElement)
+{
+    /// <summary>Which of the properties the entity world follows this is, if any.</summary>
+    public PropKind Kind { get; } = PropKinds.Of(Name);
+}
+
+/// <summary>
+/// The properties the entity world reads by name. Resolved once per flattened prop, so that
+/// every entity update switches on a byte instead of hashing the name.
+/// </summary>
+public enum PropKind : byte
+{
+    Other,
+    Origin, OriginX, OriginY, OriginZ,
+    Rotation, RotationX, RotationY, RotationZ,
+    EyeAngles, EyeAnglesX, EyeAnglesY, EyeAnglesZ,
+    ViewOffset, ViewOffsetX, ViewOffsetY, ViewOffsetZ,
+    Sequence, Cycle, PlaybackRate, Health, LifeState, Flags, TeamNum, ModelIndex, Skin, Body, UserId,
+    ScriptName, OwnerEntity, Owner, ActiveWeapon, Vehicle, Player, DoorState, Effects, MoveParent,
+    CreationId, MapCreatedId, CreationTime, ModelScale, RealClassName,
+    GmodString0, GmodString1, GmodString2, GmodString3, TickBase,
+}
+
+public static class PropKinds
+{
+    public static PropKind Of(string name) => name switch
+    {
+        "m_vecOrigin" => PropKind.Origin,
+        "m_vecOrigin[0]" => PropKind.OriginX,
+        "m_vecOrigin[1]" => PropKind.OriginY,
+        "m_vecOrigin[2]" => PropKind.OriginZ,
+        "m_angRotation" => PropKind.Rotation,
+        "m_angRotation[0]" => PropKind.RotationX,
+        "m_angRotation[1]" => PropKind.RotationY,
+        "m_angRotation[2]" => PropKind.RotationZ,
+        "m_angEyeAngles" => PropKind.EyeAngles,
+        "m_angEyeAngles[0]" => PropKind.EyeAnglesX,
+        "m_angEyeAngles[1]" => PropKind.EyeAnglesY,
+        "m_angEyeAngles[2]" => PropKind.EyeAnglesZ,
+        "m_vecViewOffset" => PropKind.ViewOffset,
+        "m_vecViewOffset[0]" => PropKind.ViewOffsetX,
+        "m_vecViewOffset[1]" => PropKind.ViewOffsetY,
+        "m_vecViewOffset[2]" => PropKind.ViewOffsetZ,
+        "m_nSequence" => PropKind.Sequence,
+        "m_flCycle" => PropKind.Cycle,
+        "m_flPlaybackRate" => PropKind.PlaybackRate,
+        "m_iHealth" => PropKind.Health,
+        "m_lifeState" => PropKind.LifeState,
+        "m_fFlags" => PropKind.Flags,
+        "m_iTeamNum" => PropKind.TeamNum,
+        "m_nModelIndex" => PropKind.ModelIndex,
+        "m_nSkin" => PropKind.Skin,
+        "m_nBody" => PropKind.Body,
+        "m_iUserID" or "m_iUserId" => PropKind.UserId,
+        "m_strScriptName" => PropKind.ScriptName,
+        "m_hOwnerEntity" => PropKind.OwnerEntity,
+        "m_hOwner" => PropKind.Owner,
+        "m_hActiveWeapon" => PropKind.ActiveWeapon,
+        "m_hVehicle" => PropKind.Vehicle,
+        "m_hPlayer" => PropKind.Player,
+        "m_eDoorState" => PropKind.DoorState,
+        "m_fEffects" => PropKind.Effects,
+        "moveparent" => PropKind.MoveParent,
+        "m_iCreationID" => PropKind.CreationId,
+        "m_iMapCreatedID" => PropKind.MapCreatedId,
+        "m_CreationTime" => PropKind.CreationTime,
+        "m_flModelScale" => PropKind.ModelScale,
+        "m_RealClassName" => PropKind.RealClassName,
+        "m_GMOD_String0" => PropKind.GmodString0,
+        "m_GMOD_String1" => PropKind.GmodString1,
+        "m_GMOD_String2" => PropKind.GmodString2,
+        "m_GMOD_String3" => PropKind.GmodString3,
+        "m_nTickBase" => PropKind.TickBase,
+        _ => PropKind.Other,
+    };
+}
 
 public sealed class ServerClass
 {
@@ -74,6 +149,46 @@ public sealed class ServerClass
     public List<FlattenedProp> Flattened { get; } = [];
 
     public bool IsPlayer { get; init; }
+
+    // The class-name tests the entity world makes on every update, answered once per class.
+    public bool IsWeapon => _isWeapon ??= EntityIdentity.IsWeaponClass(Name);
+
+    public bool IsDoor => _isDoor ??= EntityIdentity.IsDoorClass(Name);
+
+    public bool IsVehicle => _isVehicle ??= EntityIdentity.IsVehicleClass(Name);
+
+    public bool TracksOwner => _tracksOwner ??= EntityIdentity.TracksOwner(Name);
+
+    public bool IsCWeapon => _isCWeapon ??= Name.StartsWith("CWeapon", StringComparison.Ordinal);
+
+    public bool IsViewModel => _isViewModel ??= Name == "CPredictedViewModel";
+
+    public bool IsRagdoll => _isRagdoll ??= Name == "CRagdollProp";
+
+    public bool IsPlayerResource => _isPlayerResource ??= Name == "CPlayerResource";
+
+    public bool IsDynamicProp => _isDynamicProp ??= Name == "CDynamicProp";
+
+    private bool? _isWeapon, _isDoor, _isVehicle, _tracksOwner, _isCWeapon, _isViewModel, _isRagdoll,
+        _isPlayerResource, _isDynamicProp;
+
+    /// <summary>The engine entity name of a stock class, if it is one.</summary>
+    public string? StockName
+    {
+        get
+        {
+            if (!_stockNameResolved)
+            {
+                _stockName = EntityIdentity.StockEntityName(Name);
+                _stockNameResolved = true;
+            }
+
+            return _stockName;
+        }
+    }
+
+    private string? _stockName;
+    private bool _stockNameResolved;
 }
 
 /// <summary>

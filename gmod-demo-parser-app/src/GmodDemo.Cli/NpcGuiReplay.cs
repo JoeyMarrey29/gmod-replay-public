@@ -22,7 +22,9 @@ internal sealed class NpcGuiReplay
             if (id.Success && name.Success && int.TryParse(id.Groups[1].Value,out int number))
                 definitions[number]=(name.Groups[1].Value,source);
         }
-        var translations=files.Where(f=>f.Path.Contains("/translation/en/",StringComparison.OrdinalIgnoreCase)).ToArray();
+        // Rewritten to plain Lua here, once; every menu's sandbox loads the same files.
+        var translations=files.Where(f=>f.Path.Contains("/translation/en/",StringComparison.OrdinalIgnoreCase))
+            .Select(f=>(f.Path,Glua(f.Text))).ToArray();
         var events=new List<(int Tick,int Order,object Value)>();
         events.AddRange(messages.Where(m=>m.Type=="lua" && m.Name is "perpheads_npc_used" or "perpheads_npc_notify" or "perpheads_bank_account_sync_balance")
             .Select(m=>(m.T,0,(object)m)));
@@ -41,14 +43,27 @@ internal sealed class NpcGuiReplay
             }
             result.Add(page);
         }
-        foreach (var (tick,_,value) in events.OrderBy(e=>e.Tick).ThenBy(e=>e.Order)) {
+        var ordered=events.OrderBy(e=>e.Tick).ThenBy(e=>e.Order).ToList();
+        // Opening a menu builds a Lua sandbox and loads every translation file into it, the
+        // bulk of this method's time. The openings are known up front, so their sandboxes are
+        // built on all cores and handed out in order; the replay itself stays sequential.
+        var openings=new List<(string Name,string Source,PlayerContext? Context)>();
+        foreach (var (tick,_,value) in ordered) {
+            if (value is NetLogRow used && used.Name=="perpheads_npc_used" && Body(used) is {Length:>=4} usedBody) {
+                int id=BitConverter.ToUInt16(usedBody);
+                var def=definitions.GetValueOrDefault(id,($"NPC {id}",""));
+                openings.Add((def.Item1,def.Item2,contextAt?.Invoke(tick)));
+            }
+        }
+        var sandboxes=new Session[openings.Count];
+        Parallel.For(0,openings.Count,i=>sandboxes[i]=new Session(openings[i].Name,openings[i].Source,translations,openings[i].Context));
+        int nextOpening=0;
+        foreach (var (tick,_,value) in ordered) {
             if (session is not null && tick>deadline) { session.Close(); Emit(deadline); session=null; }
             if (value is NetLogRow message) {
                 var body=Body(message);
                 if (message.Name=="perpheads_npc_used" && body.Length>=4) {
-                    int id=BitConverter.ToUInt16(body);
-                    var def=definitions.GetValueOrDefault(id,($"NPC {id}",""));
-                    session=new Session(def.Item1,def.Item2,translations,contextAt?.Invoke(tick));
+                    session=sandboxes[nextOpening++];
                     opened=tick;
                     deadline=tick+(int)(Math.Max(1,tickRate)*60);
                     Emit(tick);
@@ -136,8 +151,8 @@ internal sealed class NpcGuiReplay
                 if (value is string or bool or int or float or double)
                     variables[key.ToLowerInvariant()]=value;
             script.Globals["recorded_variables"]=variables;
-            foreach (var (path,text) in translations) {
-                try { Run(script.LoadString(Glua(text),codeFriendlyName:path)); }
+            foreach (var (path,lua) in translations) {
+                try { Run(script.LoadString(lua,codeFriendlyName:path)); }
                 catch (InterpreterException) { /* Other translation groups remain usable. */ }
             }
             try {
@@ -195,9 +210,11 @@ internal sealed class NpcGuiReplay
         }
     }
 
+    private static readonly Regex GluaOperators=new("\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|//[^\\r\\n]*|--[^\\r\\n]*|!=|&&|\\|\\||!",RegexOptions.Compiled);
+
     private static string Glua(string text) {
         // Rewrite operators outside strings and comments, preserving translated text.
-        return Regex.Replace(text,"\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|//[^\\r\\n]*|--[^\\r\\n]*|!=|&&|\\|\\||!",m=>
+        return GluaOperators.Replace(text,m=>
             m.Value.StartsWith("//")?"--"+m.Value[2..]:m.Value switch {"!="=>"~=","&&"=>" and ","||"=>" or ","!"=>" not ",_=>m.Value});
     }
 

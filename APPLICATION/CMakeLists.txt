@@ -106,6 +106,10 @@ add_executable(gmod-replay-application WIN32
     src/source/png/PngReader.cpp
     third_party/lzma/LzmaDec.c
 )
+if (MSVC)
+    # main.cpp holds more templates and lambdas than the default object format can index.
+    set_source_files_properties(src/app/main.cpp PROPERTIES COMPILE_OPTIONS "/bigobj")
+endif()
 
 add_custom_target(gmod-replay-menu-assets
     COMMAND "${CMAKE_COMMAND}" -E make_directory
@@ -221,10 +225,12 @@ add_executable(gmod-replay-gpu-cache-tests EXCLUDE_FROM_ALL
     tests/GpuAssetCacheTests.cpp
     src/ui/Settings.cpp
     src/demo/DemoCache.cpp
+    src/source/Vfs.cpp
+    third_party/lzma/LzmaDec.c
 )
 target_compile_features(gmod-replay-gpu-cache-tests PRIVATE cxx_std_20)
 target_compile_definitions(gmod-replay-gpu-cache-tests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(gmod-replay-gpu-cache-tests PRIVATE include "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_include_directories(gmod-replay-gpu-cache-tests PRIVATE include third_party/lzma "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(gmod-replay-gpu-cache-tests PRIVATE d3d12 dxgi bcrypt)
 
 add_executable(gmod-replay-animation-tests EXCLUDE_FROM_ALL

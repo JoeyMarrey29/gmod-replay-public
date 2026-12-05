@@ -1,5 +1,7 @@
 #include "source/Vfs.h"
 
+#include <atomic>
+
 #include <windows.h>
 
 #include <algorithm>
@@ -9,6 +11,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
+#include <cwctype>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -43,6 +46,8 @@ std::string key_of(const std::filesystem::path& path) {
     return normalize_inner(utf8(path.wstring()));
 }
 
+std::atomic<std::uint64_t> g_exists_calls{0}, g_exists_disk{0}, g_reads{0}, g_read_bytes{0}, g_disk_reads{0};
+
 // ---- Shared read-only handles with positional (thread-safe) reads --------------------------
 
 std::mutex g_handle_mutex;
@@ -52,10 +57,12 @@ HANDLE open_shared(const std::wstring& path) {
     std::lock_guard lock(g_handle_mutex);
     const auto found = g_handles.find(path);
     if (found != g_handles.end()) return found->second;
-    // Steam may replace the file while we have it open (Workshop updates).
+    // Overlapped, so threads reading the same archive do not queue behind one another (the
+    // kernel serialises I/O on a synchronous handle). Steam may replace the file while we have
+    // it open (Workshop updates).
     const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return handle;
     g_handles.emplace(path, handle);
     return handle;
@@ -69,6 +76,16 @@ void close_shared(const std::wstring& path) {
     g_handles.erase(found);
 }
 
+// Each thread waits for its own reads on its own event.
+HANDLE read_event() {
+    struct Event {
+        HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        ~Event() { if (handle) CloseHandle(handle); }
+    };
+    thread_local Event event;
+    return event.handle;
+}
+
 void pread(const std::wstring& path, std::uint64_t offset, void* out, std::size_t size) {
     const HANDLE handle = open_shared(path);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -80,8 +97,12 @@ void pread(const std::wstring& path, std::uint64_t offset, void* out, std::size_
         OVERLAPPED overlapped{};
         overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFu);
         overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        overlapped.hEvent = read_event();
         DWORD got = 0;
-        if (!ReadFile(handle, cursor, chunk, &got, &overlapped) || got == 0) {
+        if (!ReadFile(handle, cursor, chunk, nullptr, &overlapped) && GetLastError() != ERROR_IO_PENDING) {
+            throw std::runtime_error("Could not read " + utf8(path));
+        }
+        if (!GetOverlappedResult(handle, &overlapped, &got, TRUE) || got == 0) {
             throw std::runtime_error("Could not read " + utf8(path));
         }
         cursor += got;
@@ -541,11 +562,83 @@ bool is_archived(const std::filesystem::path& path) {
     return locate(key_of(path)).archive != nullptr;
 }
 
+Stats stats() {
+    return {g_exists_calls.load(), g_exists_disk.load(), g_reads.load(), g_read_bytes.load(), g_disk_reads.load()};
+}
+
 bool exists(const std::filesystem::path& path) {
+    ++g_exists_calls;
     const auto located = locate(key_of(path));
     if (located.archive) return find_entry(located) || located.archive->has_folder(located.inner);
+    ++g_exists_disk;
     std::error_code error;
     return std::filesystem::exists(path, error);
+}
+
+std::optional<std::filesystem::path> archive_file(const std::filesystem::path& path) {
+    const auto located = locate(key_of(path));
+    if (!located.archive || located.archive->sources.empty()) return std::nullopt;
+    return std::filesystem::path(located.archive->sources.front());
+}
+
+struct RootSet::Impl {
+    struct Root {
+        std::filesystem::path path;
+        std::shared_ptr<Archive> archive;  // null: a folder on disk
+        std::string inner;                 // the root's own path below the archive's mount point
+    };
+    std::vector<Root> roots;
+    // Folder roots: the names in each directory asked about, listed once. Thousands of
+    // materials live in a few directories, so one listing replaces thousands of stats.
+    mutable std::mutex mutex;
+    mutable std::unordered_map<std::wstring, std::unordered_set<std::wstring>> listings;
+
+    bool on_disk(const std::filesystem::path& candidate) const {
+        auto name = candidate.filename().wstring();
+        for (auto& c : name) c = static_cast<wchar_t>(std::towlower(c));
+        const auto directory = candidate.parent_path().wstring();
+        std::lock_guard lock(mutex);
+        auto listing = listings.find(directory);
+        if (listing == listings.end()) {
+            std::unordered_set<std::wstring> names;
+            std::error_code error;
+            for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end;
+                 it.increment(error)) {
+                auto entry = it->path().filename().wstring();
+                for (auto& c : entry) c = static_cast<wchar_t>(std::towlower(c));
+                names.insert(std::move(entry));
+            }
+            listing = listings.emplace(directory, std::move(names)).first;
+        }
+        return listing->second.contains(name);
+    }
+};
+
+RootSet::RootSet(const std::vector<std::filesystem::path>& roots) {
+    auto impl = std::make_shared<Impl>();
+    for (const auto& root : roots) {
+        auto located = locate(key_of(root));
+        impl->roots.push_back({root, std::move(located.archive), std::move(located.inner)});
+    }
+    impl_ = std::move(impl);
+}
+
+RootSet::~RootSet() = default;
+
+std::filesystem::path RootSet::find(std::string relative) const {
+    std::replace(relative.begin(), relative.end(), '\\', '/');
+    const auto inner = normalize_inner(relative);
+    for (const auto& root : impl_->roots) {
+        if (root.archive) {
+            const auto key = root.inner.empty() ? inner : root.inner + "/" + inner;
+            if (root.archive->files.contains(key) || root.archive->has_folder(key))
+                return root.path / std::filesystem::path(relative);
+            continue;
+        }
+        auto candidate = root.path / std::filesystem::path(relative);
+        if (impl_->on_disk(candidate)) return candidate;
+    }
+    return {};
 }
 
 bool is_directory(const std::filesystem::path& path) {
@@ -569,17 +662,25 @@ std::optional<std::uint64_t> file_size(const std::filesystem::path& path) {
 }
 
 std::vector<std::uint8_t> read(const std::filesystem::path& path) {
+    ++g_reads;
     const auto located = locate(key_of(path));
     if (located.archive) {
         const auto* entry = find_entry(located);
         if (!entry) throw std::runtime_error("Could not open " + path.string());
-        return read_entry(*located.archive, *entry);
+        auto bytes = read_entry(*located.archive, *entry);
+        g_read_bytes += bytes.size();
+        return bytes;
     }
-    return read_disk(path);
+    ++g_disk_reads;
+    auto bytes = read_disk(path);
+    g_read_bytes += bytes.size();
+    return bytes;
 }
 
 std::vector<std::uint8_t> read_range(const std::filesystem::path& path, std::uint64_t offset,
                                      std::size_t length) {
+    ++g_reads;
+    g_read_bytes += length;
     const auto located = locate(key_of(path));
     std::vector<std::uint8_t> bytes(length);
     if (located.archive) {

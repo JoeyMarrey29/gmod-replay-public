@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Threading.Channels;
 
 namespace GmodDemo.Parser;
 
@@ -22,7 +23,8 @@ public sealed class JsonExporter(
         Action<long>? progress = null,
         string? outputPath = null,
         Func<Gluapack, string?, string?>? choosePackFile = null,
-        Action<EventCollector>? afterWalk = null)
+        Action<EventCollector>? afterWalk = null,
+        bool sidecars = true)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(reader);
@@ -41,33 +43,81 @@ public sealed class JsonExporter(
         }
 
         var written = 0;
+
+        // Reading the stream is the first part of the progress bar; the sections written after
+        // it take the rest, in roughly their measured shares, so the bar keeps moving.
+        const double ReadShare = 0.6;
+        void Phase(double fraction)
+        {
+            if (fileLength is { } total)
+            {
+                progress?.Invoke((long)(total * fraction));
+            }
+        }
+
         var players = new PlayerDirectory();
+        // The player directory scans every packet for player records. It shares nothing with
+        // the event collector and is only read once the stream ends, so it works on its own
+        // thread, fed in stream order.
+        var playerFeed = Channel.CreateUnbounded<(byte[] Payload, bool StringTablesDump)>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        var playerScan = Task.Run(async () =>
+        {
+            await foreach (var (payload, dump) in playerFeed.Reader.ReadAllAsync().ConfigureAwait(false))
+            {
+                if (dump)
+                {
+                    players.AddStringTablesDump(payload);
+                }
+                else
+                {
+                    players.AddPacket(payload);
+                }
+            }
+        });
         var events = new EventCollector();
         var npcGui = new NpcGuiReplay();
         events.SetRecorderName(reader.Header.ClientName);
-        foreach (var command in reader.ReadCommands())
+        using var commands = reader.ReadCommands().GetEnumerator();
+        while (true)
         {
-            progress?.Invoke(reader.Position);
-            builder.Add(command, reader.Position);
+            var mark = Profiler.Now();
+            if (!commands.MoveNext())
+            {
+                break;
+            }
 
+            Profiler.Add("read", mark);
+            var command = commands.Current;
+            mark = Profiler.Now();
+            progress?.Invoke((long)(reader.Position * ReadShare));
+            builder.Add(command, reader.Position);
+            Profiler.Add("summary", mark);
+
+            mark = Profiler.Now();
             switch (command)
             {
                 case PacketCommand packet:
-                    players.AddPacket(packet.Payload);
+                    playerFeed.Writer.TryWrite((packet.Payload, false));
                     events.AddPacket(packet);
+                    Profiler.Add("events", mark);
                     break;
                 case ConsoleCommand console:
                     events.AddConsole(console);
+                    Profiler.Add("console", mark);
                     break;
                 case UserCommand input:
                     npcGui.Add(input);
+                    Profiler.Add("npcgui", mark);
                     break;
                 case DataTablesCommand dataTables:
                     events.AddDataTables(dataTables);
+                    Profiler.Add("datatables", mark);
                     break;
                 case StringTablesCommand stringTables:
-                    players.AddStringTablesDump(stringTables.Payload);
+                    playerFeed.Writer.TryWrite((stringTables.Payload, true));
                     events.Precache.AddPayload(stringTables.Payload, stringTables.Tick);
+                    Profiler.Add("stringtables", mark);
                     break;
             }
 
@@ -83,19 +133,35 @@ public sealed class JsonExporter(
             writer.WriteEndArray();
         }
 
+        var post = Profiler.Now();
+        playerFeed.Writer.Complete();
+        playerScan.GetAwaiter().GetResult();
+        Profiler.Add("player_scan_wait", post);
+        post = Profiler.Now();
         var snapshot = players.Snapshot();
         snapshot = events.BindPlayers(snapshot);
+        Profiler.Add("bind_players", post);
+        Phase(0.64);
         var tickRate = reader.Header.TickRate ?? 66.6666666667;
 
         IReadOnlyList<VoiceClip> clips = [];
         if (outputPath is { Length: > 0 })
         {
+            post = Profiler.Now();
             clips = events.Voice.WriteSidecars(outputPath, snapshot, tickRate, events.PlayerAtSlot);
+            Profiler.Add("voice", post);
+            Phase(0.72);
             var dir = Path.GetDirectoryName(outputPath);
             var stem = Path.GetFileNameWithoutExtension(outputPath);
             if (dir is { Length: > 0 } && stem is { Length: > 0 })
             {
-                events.NetLog.WriteJsonl(Path.Combine(dir, stem + ".net.jsonl"));
+                post = Profiler.Now();
+                if (sidecars)
+                {
+                    events.NetLog.WriteJsonl(Path.Combine(dir, stem + ".net.jsonl"));
+                }
+                Profiler.Add("netlog", post);
+                post = Profiler.Now();
                 events.Gluapack.CollectFromDemo(events.Precache);
                 if (events.Gluapack.Detected && !events.Gluapack.HasPack)
                 {
@@ -117,21 +183,33 @@ public sealed class JsonExporter(
                     }
                 }
 
-                LuaExporter.Write(Path.Combine(dir, stem + ".lua"), events.Precache, events.Gluapack);
+                if (sidecars)
+                {
+                    LuaExporter.Write(Path.Combine(dir, stem + ".lua"), events.Precache, events.Gluapack);
+                }
+                Profiler.Add("lua", post);
+                Phase(0.74);
             }
         }
+        post = Profiler.Now();
 
         // The clothing wire format changed between server versions, independently of the
         // recording client's architecture. Resolve it before writing any clothing records.
+        // Reading the pack next to the demo (or in the Steam folders) is file and LZMA work, done
+        // on another thread while the playback document is built and written; neither side
+        // touches the other's state.
         var pack = events.Gluapack;
-        if (pack.Detected && !pack.HasPack
-            && pack.SuggestPackPath(Path.GetDirectoryName(reader.SourcePath)) is { } localPack)
+        var demoDirectory = Path.GetDirectoryName(reader.SourcePath);
+        var clothingLua = Task.Run(() =>
         {
-            if (!pack.TryLoadFile(localPack))
+            if (pack.Detected && !pack.HasPack && pack.SuggestPackPath(demoDirectory) is { } localPack
+                && !pack.TryLoadFile(localPack))
             {
                 Console.Error.WriteLine("CLOTHING_GLUAPACK_LOAD_FAILED: " + localPack);
             }
-        }
+
+            return (Clothes: ClothingLua("sh_clothes.lua"), ClothingEnt: ClothingLua("sh_clothing_ent.lua"));
+        });
         string? ClothingLua(string fileName)
         {
             var clothingPath = "gamemodes/darkrp/gamemode/modules/clothing/" + fileName;
@@ -141,7 +219,6 @@ public sealed class JsonExporter(
                 r.Path.Replace('\\', '/').EndsWith(clothingPath, StringComparison.OrdinalIgnoreCase));
             return record is null ? null : LuaExporter.FromUserData(record.UserData);
         }
-        events.Perpheads.ResolveClothingLayout(ClothingLua("sh_clothes.lua"), ClothingLua("sh_clothing_ent.lua"));
 
         var playback = PlaybackDocument.Build(
             snapshot,
@@ -149,7 +226,17 @@ public sealed class JsonExporter(
             events.Precache,
             tickRate,
             clips);
+        Profiler.Add("playback_build", post);
+        Phase(0.80);
+        post = Profiler.Now();
         playback.Write(writer);
+        Profiler.Add("playback_write", post);
+        Phase(0.88);
+        post = Profiler.Now();
+        var (clothesLua, clothingEntLua) = clothingLua.GetAwaiter().GetResult();
+        events.Perpheads.ResolveClothingLayout(clothesLua, clothingEntLua);
+        Profiler.Add("clothing_layout", post);
+        post = Profiler.Now();
         WriteModels(writer, events.Precache);
         writer.WriteStartArray("lightStyles");
         foreach (var style in events.Precache.LightStyles)
@@ -161,8 +248,12 @@ public sealed class JsonExporter(
             writer.WriteEndObject();
         }
         writer.WriteEndArray();
+        Profiler.Add("models_lights", post);
+        post = Profiler.Now();
         events.TempEntities.Write(writer, events.Precache, tickRate, events.Perpheads.BloodImpacts,
             events.Perpheads.SurfaceImpacts);
+        Profiler.Add("temp_entities", post);
+        post = Profiler.Now();
         events.TempEntities.WritePlayerAnimations(writer, tickRate);
         events.Entities.Fires.Write(writer, events.Precache.NetworkName, tickRate);
         events.NetLog.WriteClothing(writer);
@@ -172,11 +263,17 @@ public sealed class JsonExporter(
         var npcLua = events.NetLog.Rows.Any(r => r.Name == "perpheads_npc_used")
             ? GmodDemo.Cli.PerpData.BuildTree(events, reader.SourcePath, null).Files
             : Array.Empty<(string Path, string Text)>();
+        Profiler.Add("anims_fires_nwvars_ui", post);
+        Phase(0.92);
+        post = Profiler.Now();
         npcGui.Write(writer, npcLua, events.NetLog.Rows, tickRate, tick => {
             int entity=events.Entities.LocalPlayerEntity ?? events.Entities.RecorderEntity ?? -1;
             var team=events.Entities.TeamHistory.LastOrDefault(t=>t.Entity==entity && t.Tick<=tick);
             return new NpcGuiReplay.PlayerContext(team?.Team ?? 1,events.Perpheads.NpcPlayerStateAt(entity,tick));
         });
+        Profiler.Add("npcgui_write", post);
+        Phase(0.96);
+        post = Profiler.Now();
         writer.WriteStartArray("teams");
         foreach (var entry in events.Entities.TeamHistory)
         {
@@ -364,7 +461,11 @@ public sealed class JsonExporter(
 
         writer.WriteEndObject();
         writer.Flush();
+        Profiler.Add("tail_sections", post);
+        post = Profiler.Now();
         afterWalk?.Invoke(events);
+        Profiler.Add("perp_data", post);
+        Profiler.Report();
 
         return summary;
     }

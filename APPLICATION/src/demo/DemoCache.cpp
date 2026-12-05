@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -109,55 +111,59 @@ private:
     Hash hash_;
 };
 
+// The file is read once into memory. Its checksum is computed on another thread while the
+// fields are decoded, and finish() refuses the result unless it matches; the length checks
+// keep a corrupt file from asking for absurd allocations in the meantime.
 class Reader {
 public:
     static constexpr bool reading = true;
-    Reader(const std::filesystem::path& path, const std::atomic<bool>& cancel)
-        : file_(path, std::ios::binary), remaining_(std::filesystem::file_size(path)), cancel_(cancel) {
-        if (!file_ || remaining_ < 64) throw std::runtime_error("Incomplete parsed demo cache.");
-        remaining_ -= 64;
-        Hash hash;
-        std::vector<char> buffer(1024 * 1024);
-        auto size = remaining_;
-        while (size) {
+    Reader(const std::filesystem::path& path, const std::atomic<bool>& cancel) : cancel_(cancel) {
+        std::ifstream file(path, std::ios::binary);
+        const auto total = std::filesystem::file_size(path);
+        if (!file || total < 64) throw std::runtime_error("Incomplete parsed demo cache.");
+        data_.resize(static_cast<std::size_t>(total));
+        std::size_t done = 0;
+        while (done < data_.size()) {
             check_cancel(cancel_);
-            const auto count = std::min<std::uintmax_t>(size, buffer.size());
-            file_.read(buffer.data(), static_cast<std::streamsize>(count));
-            if (!file_) throw std::runtime_error("Could not read parsed demo cache.");
-            hash.add(buffer.data(), static_cast<std::size_t>(count));
-            size -= count;
+            const auto count = std::min<std::size_t>(data_.size() - done, 16u << 20);
+            file.read(data_.data() + done, static_cast<std::streamsize>(count));
+            if (!file) throw std::runtime_error("Could not read parsed demo cache.");
+            done += count;
         }
-        std::array<char, 64> digest{};
-        file_.read(digest.data(), digest.size());
-        if (!file_ || hash.finish() != std::string(digest.data(), digest.size()))
-            throw std::runtime_error("Parsed demo cache checksum mismatch.");
-        file_.seekg(0);
+        remaining_ = data_.size() - 64;
+        checksum_ = std::async(std::launch::async, [this] {
+            Hash hash;
+            const std::size_t payload = data_.size() - 64;
+            for (std::size_t at = 0; at < payload; at += 16u << 20)
+                hash.add(data_.data() + at, std::min<std::size_t>(payload - at, 16u << 20));
+            return hash.finish() == std::string(data_.data() + payload, 64);
+        });
+    }
+    ~Reader() {
+        if (checksum_.valid()) checksum_.wait();
     }
     void bytes(void* data, std::size_t size) {
         if (size > remaining_) throw std::runtime_error("Truncated parsed demo cache.");
-        auto* p = static_cast<char*>(data);
-        while (size) {
-            check_cancel(cancel_);
-            const auto count = std::min<std::size_t>(size, 1024 * 1024);
-            file_.read(p, count);
-            if (!file_) throw std::runtime_error("Could not read parsed demo cache.");
-            p += count;
-            size -= count;
-            remaining_ -= count;
-        }
+        check_cancel(cancel_);
+        std::memcpy(data, data_.data() + cursor_, size);
+        cursor_ += size;
+        remaining_ -= size;
     }
     void count(std::uint64_t count, std::size_t minimum) const {
         if (count > remaining_ / minimum)
             throw std::runtime_error("Invalid parsed demo cache length.");
     }
-    void finish() const {
+    void finish() {
         if (remaining_) throw std::runtime_error("Unexpected data in parsed demo cache.");
+        if (!checksum_.get()) throw std::runtime_error("Parsed demo cache checksum mismatch.");
     }
     template<class... T> void operator()(T&... v) { (fields(*this, v), ...); }
 private:
-    std::ifstream file_;
-    std::uintmax_t remaining_;
+    std::vector<char> data_;
+    std::size_t cursor_ = 0;
+    std::uintmax_t remaining_ = 0;
     const std::atomic<bool>& cancel_;
+    std::future<bool> checksum_;
 };
 
 template<class A, class T> void fields(A& a, T& v) {
@@ -308,6 +314,44 @@ std::string DemoCache::fingerprint(const std::filesystem::path& path,
         || std::filesystem::last_write_time(path) != modified)
         throw std::runtime_error("File changed or could not be read while hashing: " + path.string());
     return hash.finish();
+}
+
+std::string DemoCache::tool_fingerprint(const std::filesystem::path& file, const std::atomic<bool>& cancel) {
+    const auto memo_path = root_ / L"tools.fingerprint";
+    std::error_code error;
+    const auto size = std::filesystem::file_size(file, error);
+    if (error) return fingerprint(file, cancel);
+    const auto written = std::filesystem::last_write_time(file, error).time_since_epoch().count();
+    if (error) return fingerprint(file, cancel);
+    const auto name = file.u8string();
+    const std::string path_text(name.begin(), name.end());
+    const std::string stamp = std::to_string(size) + " " + std::to_string(written) + " " + path_text;
+    const auto about_this_tool = [&](const std::string& line) {
+        return line.size() > path_text.size() + 1
+            && line.compare(line.size() - path_text.size(), std::string::npos, path_text) == 0
+            && line[line.size() - path_text.size() - 1] == ' ';
+    };
+    std::vector<std::string> others;
+    {
+        std::ifstream memo(memo_path);
+        std::string line;
+        while (std::getline(memo, line)) {
+            if (!about_this_tool(line)) {
+                others.push_back(std::move(line));
+                continue;
+            }
+            // "<hash> <size> <write time> <path>"
+            if (line.size() == 65 + stamp.size() && line[64] == ' ' && line.compare(65, std::string::npos, stamp) == 0
+                && line.find_first_not_of("0123456789abcdef") == 64)
+                return line.substr(0, 64);
+        }
+    }
+    const auto hash = fingerprint(file, cancel);
+    std::filesystem::create_directories(root_, error);
+    std::ofstream memo(memo_path, std::ios::trunc);
+    for (const auto& line : others) memo << line << "\n";
+    memo << hash << " " << stamp << "\n";
+    return hash;
 }
 
 std::string DemoCache::key(const std::string& demo_hash, const std::string& parser_hash) {

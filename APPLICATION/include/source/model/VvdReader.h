@@ -16,11 +16,16 @@ struct ModelVertex {
     std::uint8_t bone_count = 0;
 };
 
+// The LOD 0 vertex pool, as stored (48 bytes per vertex, fixups applied). Vertices are
+// decoded as a mesh references them; most of a model's pool is referenced once.
 struct VvdSummary {
     int version = 0;
     int checksum = 0;
     int lod0_vertex_count = 0;
-    std::vector<ModelVertex> vertices;
+    std::vector<std::uint8_t> pool;
+
+    std::size_t vertex_count() const { return pool.size() / 48; }
+    ModelVertex vertex(std::size_t index) const;
 };
 
 class VvdReader {

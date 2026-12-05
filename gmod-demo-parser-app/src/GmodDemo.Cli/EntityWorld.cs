@@ -164,6 +164,9 @@ public sealed class EntityWorld
 {
     public const int SerialBits = 10;
 
+    // Research aid (see EmitInteresting); an environment read per entity update was 10% of a parse.
+    private static readonly string? DumpClass = Environment.GetEnvironmentVariable("GMODDEM_DUMP_CLASS");
+
     private readonly NetMessageWalker _walker = new();
     private readonly Dictionary<int, LiveEntity> _entities = [];
     private readonly HashSet<int> _dormant = [];
@@ -290,7 +293,9 @@ public sealed class EntityWorld
             return changes;
         }
 
+        var mark = Profiler.Now();
         var walk = _walker.Walk(payload);
+        Profiler.Add("ent:walk", mark);
         foreach (var span in walk.Messages)
         {
             if (span.Type != NetMessageType.SvcPacketEntities)
@@ -942,13 +947,16 @@ public sealed class EntityWorld
                     return false;
                 }
 
+                var mark = Profiler.Now();
                 if (!TryReadProps(ref reader, serverClass, endBit, out var updates))
                 {
                     return false;
                 }
+                Profiler.Add("ent:read_props", mark);
 
                 if (apply)
                 {
+                    mark = Profiler.Now();
                     int? previousHeld = _entities.TryGetValue(index, out var previous)
                         ? previous.LastEmittedWeapon
                         : null;
@@ -977,10 +985,10 @@ public sealed class EntityWorld
                     }
                     if (baselineProps is not null)
                     {
-                        var merged = baselineProps.ToDictionary(p => p.Prop.Index);
-                        foreach (var update in updates) merged[update.Prop.Index] = update;
-                        updates = merged.Values.OrderBy(p => p.Prop.Index).ToList();
+                        updates = MergeByIndex(baselineProps, updates);
                     }
+                    Profiler.Add("ent:baseline", mark);
+                    mark = Profiler.Now();
                     var live = new LiveEntity(index, classId, serial, serverClass);
                     if (serverClass.IsPlayer)
                     {
@@ -988,6 +996,7 @@ public sealed class EntityWorld
                         live.SetLifeState(0);
                     }
                     live.Apply(updates);
+                    Profiler.Add("ent:apply", mark);
 
                     if (header.UpdateBaseline)
                     {
@@ -1011,7 +1020,9 @@ public sealed class EntityWorld
                         live.IsDoor,
                         live.IsVehicle));
                     live.MarkSpawnLinks();
+                    mark = Profiler.Now();
                     EmitInteresting(tick, live, updates, camera, changes, spawned: true);
+                    Profiler.Add("ent:emit", mark);
                     Stats.EntitiesEntered++;
                 }
 
@@ -1030,14 +1041,18 @@ public sealed class EntityWorld
                 return false;
             }
 
+            var deltaMark = Profiler.Now();
             if (!TryReadProps(ref reader, existing.Class, endBit, out var delta))
             {
                 return false;
             }
+            Profiler.Add("ent:read_props", deltaMark);
 
             if (apply)
             {
+                deltaMark = Profiler.Now();
                 existing.Apply(delta);
+                Profiler.Add("ent:apply", deltaMark);
                 var reappeared = _dormant.Remove(index);
                 if (reappeared)
                 {
@@ -1046,7 +1061,9 @@ public sealed class EntityWorld
                         existing.ClassId, existing.Serial, existing.DisplayName, existing.EffectiveOwner,
                         existing.IsWeapon, existing.IsDoor, existing.IsVehicle));
                 }
+                deltaMark = Profiler.Now();
                 EmitInteresting(tick, existing, delta, camera, changes, spawned: reappeared);
+                Profiler.Add("ent:emit", deltaMark);
             }
         }
 
@@ -1080,6 +1097,37 @@ public sealed class EntityWorld
         }
 
         return !reader.IsOverflowed && reader.BitsRead <= endBit;
+    }
+
+    /// <summary>
+    /// The baseline with the delta's values written over it. Both lists are in field-index
+    /// order (field indices are delta-encoded upwards), so this is one pass.
+    /// </summary>
+    private static List<(FlattenedProp Prop, PropValue Value)> MergeByIndex(
+        List<(FlattenedProp Prop, PropValue Value)> baseline,
+        List<(FlattenedProp Prop, PropValue Value)> delta)
+    {
+        var merged = new List<(FlattenedProp Prop, PropValue Value)>(baseline.Count + delta.Count);
+        var b = 0;
+        var d = 0;
+        while (b < baseline.Count || d < delta.Count)
+        {
+            if (d >= delta.Count || (b < baseline.Count && baseline[b].Prop.Index < delta[d].Prop.Index))
+            {
+                merged.Add(baseline[b++]);
+            }
+            else
+            {
+                if (b < baseline.Count && baseline[b].Prop.Index == delta[d].Prop.Index)
+                {
+                    b++;
+                }
+
+                merged.Add(delta[d++]);
+            }
+        }
+
+        return merged;
     }
 
     private void RemoveEntity(int index)
@@ -1239,7 +1287,7 @@ public sealed class EntityWorld
         var originChanged = false;
         var anglesChanged = false;
         var eyeChanged = false;
-        var animChanged = spawned && entity.Class.Name=="CDynamicProp" && entity.Sequence is not null;
+        var animChanged = spawned && entity.Class.IsDynamicProp && entity.Sequence is not null;
         var stateChanged = spawned && entity.Class.IsPlayer;
         var nameChanged = false;
         var ownerChanged = false;
@@ -1249,7 +1297,7 @@ public sealed class EntityWorld
         var weaponChanged = false;
         var doorChanged = false;
 
-        if (Environment.GetEnvironmentVariable("GMODDEM_DUMP_CLASS") is { Length: > 0 } dumpClass
+        if (DumpClass is { Length: > 0 } dumpClass
             && (string.Equals(entity.Class.Name, dumpClass, StringComparison.Ordinal)
                 || string.Equals(entity.DisplayName, dumpClass, StringComparison.Ordinal)))
         {
@@ -1264,7 +1312,7 @@ public sealed class EntityWorld
         {
             foreach (var (tickProp, _) in updates)
             {
-                if (tickProp.Name == "m_nTickBase")
+                if (tickProp.Kind == PropKind.TickBase)
                 {
                     _tickBaseUpdates[entity.Index] = _tickBaseUpdates.GetValueOrDefault(entity.Index) + 1;
                     break;
@@ -1272,7 +1320,7 @@ public sealed class EntityWorld
             }
         }
 
-        if (entity.Class.Name.StartsWith("CWeapon", StringComparison.Ordinal))
+        if (entity.Class.IsCWeapon)
         {
             // Class names can arrive after the entity itself; remember the latest per handle.
             if (!string.IsNullOrEmpty(entity.DisplayName))
@@ -1359,7 +1407,7 @@ public sealed class EntityWorld
             }
         }
 
-        if (entity.Class.Name == "CPredictedViewModel")
+        if (entity.Class.IsViewModel)
         {
             if (!_viewModels.TryGetValue(entity.Index, out var vm))
             {
@@ -1403,7 +1451,7 @@ public sealed class EntityWorld
             }
         }
 
-        if (entity.Class.Name == "CRagdollProp")
+        if (entity.Class.IsRagdoll)
         {
             // Ragdolls are simulated on the server and networked bone by bone, so the exact
             // pose of every knocked-out player or corpse is in the demo.
@@ -1499,7 +1547,7 @@ public sealed class EntityWorld
             }
         }
 
-        if (entity.Class.Name == "CPlayerResource")
+        if (entity.Class.IsPlayerResource)
         {
             // The scoreboard entity carries every player's team, indexed by player entity.
             foreach (var (resourceProp, resourceValue) in updates)
@@ -1522,53 +1570,53 @@ public sealed class EntityWorld
 
         foreach (var (prop, value) in updates)
         {
-            switch (prop.Name)
+            switch (prop.Kind)
             {
-                case "m_vecOrigin":
-                case "m_vecOrigin[0]":
-                case "m_vecOrigin[1]":
-                case "m_vecOrigin[2]":
+                case PropKind.Origin:
+                case PropKind.OriginX:
+                case PropKind.OriginY:
+                case PropKind.OriginZ:
                     originChanged = true;
                     break;
-                case "m_angRotation":
-                case "m_angRotation[0]":
-                case "m_angRotation[1]":
-                case "m_angRotation[2]":
+                case PropKind.Rotation:
+                case PropKind.RotationX:
+                case PropKind.RotationY:
+                case PropKind.RotationZ:
                     anglesChanged = true;
                     break;
-                case "m_angEyeAngles":
-                case "m_angEyeAngles[0]":
-                case "m_angEyeAngles[1]":
-                case "m_angEyeAngles[2]":
+                case PropKind.EyeAngles:
+                case PropKind.EyeAnglesX:
+                case PropKind.EyeAnglesY:
+                case PropKind.EyeAnglesZ:
                     eyeChanged = true;
                     break;
-                case "m_nSequence":
-                case "m_flCycle":
-                case "m_flPlaybackRate":
+                case PropKind.Sequence:
+                case PropKind.Cycle:
+                case PropKind.PlaybackRate:
                     animChanged = true;
                     break;
-                case "m_iHealth":
-                case "m_lifeState":
-                case "m_fFlags":
-                case "m_iTeamNum":
-                case "m_nModelIndex":
-                case "m_nSkin":
-                case "m_nBody":
+                case PropKind.Health:
+                case PropKind.LifeState:
+                case PropKind.Flags:
+                case PropKind.TeamNum:
+                case PropKind.ModelIndex:
+                case PropKind.Skin:
+                case PropKind.Body:
                     stateChanged = true;
                     break;
-                case "m_strScriptName":
+                case PropKind.ScriptName:
                     nameChanged = true;
                     break;
-                case "m_hOwnerEntity":
-                case "m_hOwner":
-                case "m_hPlayer":
+                case PropKind.OwnerEntity:
+                case PropKind.Owner:
+                case PropKind.Player:
                     ownerChanged = true;
                     break;
-                case "m_hActiveWeapon":
+                case PropKind.ActiveWeapon:
                     weaponChanged = true;
                     break;
-                case "m_eDoorState":
-                case "m_fEffects":
+                case PropKind.DoorState:
+                case PropKind.Effects:
                     doorChanged = true;
                     break;
             }
@@ -1649,7 +1697,7 @@ public sealed class EntityWorld
             changes.Add(new EntityOwnerChange(tick, entity.Index, entity.EffectiveOwner, entity.DisplayName));
         }
 
-        if (entity.Class.Name == "CDynamicProp" && (spawned || doorChanged))
+        if (entity.Class.IsDynamicProp && (spawned || doorChanged))
         {
             var hidden = ((entity.Effects ?? 0) & 32) != 0;
             if (spawned || entity.LastEmittedVisibility != hidden)
@@ -1819,18 +1867,18 @@ public sealed class EntityWorld
 
         public Vec3? LastEmittedDoorOrigin { get; set; }
 
-        public bool IsWeapon => EntityIdentity.IsWeaponClass(Class.Name);
+        public bool IsWeapon => Class.IsWeapon;
 
-        public bool IsDoor => EntityIdentity.IsDoorClass(Class.Name);
+        public bool IsDoor => Class.IsDoor;
 
-        public bool IsVehicle => EntityIdentity.IsVehicleClass(Class.Name);
+        public bool IsVehicle => Class.IsVehicle;
 
-        public bool TracksOwner => EntityIdentity.TracksOwner(Class.Name);
+        public bool TracksOwner => Class.TracksOwner;
 
         public int? EffectiveOwner => HandleOwner ?? OwnerEntity ?? (IsVehicle ? Driver : null);
 
         public string? DisplayName =>
-            !string.IsNullOrEmpty(ScriptName) ? ScriptName : EntityIdentity.StockEntityName(Class.Name);
+            !string.IsNullOrEmpty(ScriptName) ? ScriptName : Class.StockName;
 
         public void MarkSpawnLinks()
         {
@@ -1842,154 +1890,143 @@ public sealed class EntityWorld
         {
             foreach (var (prop, value) in updates)
             {
-                switch (prop.Name)
+                switch (prop.Kind)
                 {
-                    case "m_vecOrigin":
+                    case PropKind.Origin:
                         Origin = AsVec3(value) ?? Origin;
                         break;
-                    case "m_vecOrigin[0]":
+                    case PropKind.OriginX:
                         Origin = SetX(Origin, AsFloat(value));
                         break;
-                    case "m_vecOrigin[1]":
+                    case PropKind.OriginY:
                         Origin = SetY(Origin, AsFloat(value));
                         break;
-                    case "m_vecOrigin[2]":
+                    case PropKind.OriginZ:
                         Origin = SetZ(Origin, AsFloat(value));
                         break;
-                    case "m_angRotation":
+                    case PropKind.Rotation:
                         Angles = AsVec3(value) ?? Angles;
                         break;
-                    case "m_angRotation[0]":
+                    case PropKind.RotationX:
                         Angles = SetX(Angles, AsFloat(value));
                         break;
-                    case "m_angRotation[1]":
+                    case PropKind.RotationY:
                         Angles = SetY(Angles, AsFloat(value));
                         break;
-                    case "m_angRotation[2]":
+                    case PropKind.RotationZ:
                         Angles = SetZ(Angles, AsFloat(value));
                         break;
-                    case "m_angEyeAngles":
+                    case PropKind.EyeAngles:
                         EyeAngles = AsVec3(value) ?? EyeAngles;
                         break;
-                    case "m_angEyeAngles[0]":
+                    case PropKind.EyeAnglesX:
                         EyeAngles = SetX(EyeAngles, AsFloat(value));
                         break;
-                    case "m_angEyeAngles[1]":
+                    case PropKind.EyeAnglesY:
                         EyeAngles = SetY(EyeAngles, AsFloat(value));
                         break;
-                    case "m_angEyeAngles[2]":
+                    case PropKind.EyeAnglesZ:
                         EyeAngles = SetZ(EyeAngles, AsFloat(value));
                         break;
-                    case "m_vecViewOffset":
-                    case "m_vecViewOffset[0]":
-                    case "m_vecViewOffset[1]":
-                    case "m_vecViewOffset[2]":
-                        if (prop.Name == "m_vecViewOffset")
-                        {
-                            ViewOffset = AsVec3(value) ?? ViewOffset;
-                        }
-                        else if (prop.Name.EndsWith("[0]", StringComparison.Ordinal))
-                        {
-                            ViewOffset = SetX(ViewOffset, AsFloat(value));
-                        }
-                        else if (prop.Name.EndsWith("[1]", StringComparison.Ordinal))
-                        {
-                            ViewOffset = SetY(ViewOffset, AsFloat(value));
-                        }
-                        else
-                        {
-                            ViewOffset = SetZ(ViewOffset, AsFloat(value));
-                        }
-
+                    case PropKind.ViewOffset:
+                        ViewOffset = AsVec3(value) ?? ViewOffset;
                         break;
-                    case "m_nSequence":
+                    case PropKind.ViewOffsetX:
+                        ViewOffset = SetX(ViewOffset, AsFloat(value));
+                        break;
+                    case PropKind.ViewOffsetY:
+                        ViewOffset = SetY(ViewOffset, AsFloat(value));
+                        break;
+                    case PropKind.ViewOffsetZ:
+                        ViewOffset = SetZ(ViewOffset, AsFloat(value));
+                        break;
+                    case PropKind.Sequence:
                         Sequence = AsInt(value);
                         break;
-                    case "m_flCycle":
+                    case PropKind.Cycle:
                         Cycle = AsFloat(value);
                         break;
-                    case "m_flPlaybackRate":
+                    case PropKind.PlaybackRate:
                         PlaybackRate = AsFloat(value);
                         break;
-                    case "m_iHealth":
+                    case PropKind.Health:
                         Health = AsInt(value);
                         break;
-                    case "m_lifeState":
+                    case PropKind.LifeState:
                         LifeState = AsInt(value);
                         break;
-                    case "m_fFlags":
+                    case PropKind.Flags:
                         Flags = AsInt(value);
                         break;
-                    case "m_iTeamNum":
+                    case PropKind.TeamNum:
                         Team = AsInt(value);
                         break;
-                    case "m_nModelIndex":
+                    case PropKind.ModelIndex:
                         ModelIndex = AsInt(value);
                         break;
-                    case "m_nSkin":
+                    case PropKind.Skin:
                         Skin = AsInt(value);
                         break;
-                    case "m_nBody":
+                    case PropKind.Body:
                         Body = AsInt(value);
                         break;
-                    case "m_iUserID":
-                    case "m_iUserId":
+                    case PropKind.UserId:
                         UserId = AsInt(value);
                         break;
-                    case "m_strScriptName":
+                    case PropKind.ScriptName:
                         ScriptName = AsString(value);
                         break;
-                    case "m_hOwnerEntity":
+                    case PropKind.OwnerEntity:
                         OwnerEntity = EntityIdentity.DecodeHandle(AsLong(value));
                         break;
-                    case "m_hOwner":
+                    case PropKind.Owner:
                         HandleOwner = EntityIdentity.DecodeHandle(AsLong(value));
                         break;
-                    case "m_hActiveWeapon":
+                    case PropKind.ActiveWeapon:
                         ActiveWeaponRaw = AsLong(value);
                         ActiveWeapon = EntityIdentity.DecodeHandle(ActiveWeaponRaw);
                         ActiveWeaponSerial = EntityIdentity.DecodeSerial(ActiveWeaponRaw);
                         break;
-                    case "m_hVehicle":
+                    case PropKind.Vehicle:
                         Vehicle = EntityIdentity.DecodeHandle(AsLong(value));
                         break;
-                    case "m_hPlayer":
+                    case PropKind.Player:
                         Driver = EntityIdentity.DecodeHandle(AsLong(value));
                         break;
-                    case "m_eDoorState":
+                    case PropKind.DoorState:
                         DoorState = AsInt(value);
                         break;
-                    case "m_fEffects":
+                    case PropKind.Effects:
                         Effects = AsInt(value);
                         break;
-                    case "moveparent":
+                    case PropKind.MoveParent:
                         Parent = EntityIdentity.DecodeHandle(AsLong(value));
                         break;
-                    case "m_iCreationID":
+                    case PropKind.CreationId:
                         CreationId = AsInt(value);
                         break;
-                    case "m_iMapCreatedID":
+                    case PropKind.MapCreatedId:
                         MapCreatedId = AsInt(value);
                         break;
-                    case "m_CreationTime":
+                    case PropKind.CreationTime:
                         CreationTime = AsFloat(value);
                         break;
-                    case "m_flModelScale":
+                    case PropKind.ModelScale:
                         ModelScale = AsFloat(value);
                         break;
-                    case "m_RealClassName":
+                    case PropKind.RealClassName:
                         RealClassIndex = AsInt(value);
                         break;
-                    case "m_GMOD_String0":
+                    case PropKind.GmodString0:
                         GmodString0 = AsString(value);
                         break;
-                    case "m_GMOD_String1":
+                    case PropKind.GmodString1:
                         GmodString1 = AsString(value);
                         break;
-                    case "m_GMOD_String2":
+                    case PropKind.GmodString2:
                         GmodString2 = AsString(value);
                         break;
-                    case "m_GMOD_String3":
+                    case PropKind.GmodString3:
                         GmodString3 = AsString(value);
                         break;
                 }

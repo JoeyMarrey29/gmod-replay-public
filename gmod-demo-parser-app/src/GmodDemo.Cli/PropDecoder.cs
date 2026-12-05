@@ -28,6 +28,13 @@ public static class PropDecoder
 {
     public const int MaxStringBits = 9;
 
+    // Small integers (flags, indices, parities, handles' low bits) are most of what is decoded.
+    private static readonly PropValue.Int[] SmallInts =
+        Enumerable.Range(-1, 1026).Select(value => new PropValue.Int(value)).ToArray();
+
+    private static PropValue.Int IntValue(long value) =>
+        value >= -1 && value <= 1024 ? SmallInts[value + 1] : new PropValue.Int(value);
+
     public static PropValue? Decode(
         ref BitReader reader,
         FlattenedProp prop,
@@ -45,7 +52,7 @@ public static class PropDecoder
         switch (prop.Type)
         {
             case SendPropType.Int:
-                return new PropValue.Int(DecodeInt(ref reader, prop));
+                return IntValue(DecodeInt(ref reader, prop));
             case SendPropType.Float:
                 return new PropValue.Float(DecodeFloat(ref reader, prop));
             case SendPropType.Vector:
@@ -57,7 +64,7 @@ public static class PropDecoder
             case SendPropType.Array:
                 return DecodeArray(ref reader, prop, arrayElement, zeroBitInt64Width);
             case SendPropType.Int64:
-                return new PropValue.Int(DecodeInt64(ref reader, prop, zeroBitInt64Width));
+                return IntValue(DecodeInt64(ref reader, prop, zeroBitInt64Width));
             case SendPropType.GmodTable:
                 return DecodeGmodTable(ref reader);
             default:
@@ -78,11 +85,11 @@ public static class PropDecoder
             {
                 0 => null,
                 1 => new PropValue.Float(reader.ReadFloat()),
-                2 => new PropValue.Int(reader.ReadLong()),
-                3 => new PropValue.Int(reader.ReadOneBit()),
+                2 => IntValue(reader.ReadLong()),
+                3 => IntValue(reader.ReadOneBit()),
                 4 or 5 => new PropValue.Vector(new Vec3(
                     reader.ReadFloat(), reader.ReadFloat(), reader.ReadFloat())),
-                6 => new PropValue.Int(reader.ReadUBitLong(23)),
+                6 => IntValue(reader.ReadUBitLong(23)),
                 7 => new PropValue.String(DecodeString(ref reader)),
                 _ => throw new InvalidOperationException("Invalid three-bit GMod variant type."),
             };

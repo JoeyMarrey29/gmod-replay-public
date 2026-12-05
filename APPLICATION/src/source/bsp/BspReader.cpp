@@ -4,7 +4,12 @@
 #include "source/bsp/BspModelGeometry.h"
 
 #include <algorithm>
+#include <atomic>
+#include <iostream>
+#include <chrono>
 #include <array>
+#include <future>
+#include <thread>
 #include <cfloat>
 #include <cctype>
 #include <cstdlib>
@@ -106,7 +111,14 @@ std::vector<std::uint8_t> read_lump(const BspFile& file, std::size_t index) {
 // Source ColorRGBExp32: three 8-bit mantissas sharing one signed exponent.
 // Lightmap luxels are stored in 0..255 light units; ambient samples in 0..1.
 float rgbexp_to_linear(std::uint8_t mantissa, std::int8_t exponent) {
-    return static_cast<float>(mantissa) * std::ldexp(1.0f, exponent);
+    // 2^e for every signed byte, so a luxel costs a multiply rather than an ldexp call.
+    static const auto scales = [] {
+        std::array<float, 256> table{};
+        for (int index = 0; index < 256; ++index)
+            table[static_cast<std::size_t>(index)] = std::ldexp(1.0f, static_cast<std::int8_t>(index));
+        return table;
+    }();
+    return static_cast<float>(mantissa) * scales[static_cast<std::uint8_t>(exponent)];
 }
 
 std::uint32_t encode_rgb9e5(float red, float green, float blue) {
@@ -334,6 +346,14 @@ BspReader::BspReader(std::filesystem::path path)
     : path_(std::move(path)) {}
 
 BspSummary BspReader::read() {
+    auto profile_mark = std::chrono::steady_clock::now();
+    std::string profile;
+    const auto lap = [&](const char* name) {
+        const auto now = std::chrono::steady_clock::now();
+        profile += std::string(" ") + name + "="
+            + std::to_string(std::chrono::duration<double>(now - profile_mark).count());
+        profile_mark = now;
+    };
     const auto bsp = BspFile::open(path_);
     const BspFile& file = *bsp;
     const auto& header = file.header();
@@ -380,6 +400,9 @@ BspSummary BspReader::read() {
             read_value<float>(dispvert_bytes, offset + 16)});
     }
 
+    // The largest lump; it is wanted for the lightmaps only, after the tables, sky and lights.
+    auto lighting_read = std::async(std::launch::async, [&file] { return read_lump(file, LightingLump); });
+    lap("lumps");
     if (vertex_bytes.size() % 12 != 0
         || edge_bytes.size() % 4 != 0
         || surfedge_bytes.size() % 4 != 0
@@ -478,6 +501,7 @@ BspSummary BspReader::read() {
         });
     }
 
+    lap("tables");
     const auto world_first_face = read_value<int32_t>(model_bytes, 40);
     const auto world_face_count = read_value<int32_t>(model_bytes, 44);
     if (world_first_face < 0 || world_face_count < 0
@@ -594,6 +618,7 @@ BspSummary BspReader::read() {
         }
     }
 
+    lap("sky");
     sun_light_.reset();
     {
         const auto worldlights = read_lump(file, WorldLightLump);
@@ -611,6 +636,7 @@ BspSummary BspReader::read() {
         }
     }
 
+    lap("lights");
     world_triangles_.clear();
     lightmap_atlas_ = {};
     // Indexed by face number: brush entities (doors...) share the face array.
@@ -751,138 +777,6 @@ BspSummary BspReader::read() {
         }
         return count;
     };
-    {
-        const auto lighting = read_lump(file, LightingLump);
-        const auto lighting_length = static_cast<std::uint64_t>(lighting.size());
-        std::vector<std::size_t> candidates;
-        for (std::size_t index = 0; index < blocks.size(); ++index) {
-            const auto& face = faces[index];
-            if (face.styles[0] == 255 || face.light_offset < 0) {
-                continue;
-            }
-            // Warp (water) surfaces are never lightmapped by the engine; their
-            // stored lightmaps are black.
-            if (face.texinfo >= 0 && static_cast<std::size_t>(face.texinfo) < texinfo_flags.size()
-                && (texinfo_flags[static_cast<std::size_t>(face.texinfo)] & 0x8) != 0) {
-                continue;
-            }
-            const int width = face.lightmap_size[0] + 1;
-            const int height = face.lightmap_size[1] + 1;
-            if (width < 1 || height < 1 || width > MaxLightmapSide || height > MaxLightmapSide
-                || static_cast<std::uint64_t>(face.light_offset)
-                    + static_cast<std::uint64_t>(width) * height * 4 * face_style_count(face)
-                        * bump_multiplier(face)
-                        > lighting_length) {
-                ++lightmap_failures;
-                continue;
-            }
-            blocks[index].width = width;
-            blocks[index].height = height;
-            candidates.push_back(index);
-        }
-        std::sort(candidates.begin(), candidates.end(), [&](std::size_t a, std::size_t b) {
-            return blocks[a].height != blocks[b].height
-                ? blocks[a].height > blocks[b].height
-                : blocks[a].width > blocks[b].width;
-        });
-        // Shelf packing with a replicated one-luxel border so bilinear
-        // filtering never reads a neighbouring face.
-        int cursor_x = 0;
-        int shelf_y = 0;
-        int shelf_height = 0;
-        for (const auto index : candidates) {
-            auto& block = blocks[index];
-            const int footprint_width = block.width + 2;
-            const int footprint_height = block.height + 2;
-            if (cursor_x + footprint_width > AtlasWidth) {
-                shelf_y += shelf_height;
-                shelf_height = 0;
-                cursor_x = 0;
-            }
-            block.x = cursor_x + 1;
-            block.y = shelf_y + 1;
-            cursor_x += footprint_width;
-            shelf_height = std::max(shelf_height, footprint_height);
-        }
-        const int atlas_height = shelf_y + shelf_height;
-        if (atlas_height > MaxAtlasHeight) {
-            throw std::runtime_error("BSP lightmaps do not fit in a Direct3D 12 texture.");
-        }
-        if (!candidates.empty()) {
-            lightmap_atlas_.width = AtlasWidth;
-            lightmap_atlas_.height = atlas_height;
-            lightmap_atlas_.texels.assign(
-                static_cast<std::size_t>(AtlasWidth) * atlas_height, 0);
-            std::vector<std::uint8_t> raw;
-            std::vector<float> accumulated;
-            std::vector<std::uint32_t> encoded;
-            for (const auto index : candidates) {
-                const auto& block = blocks[index];
-                const auto& face = faces[index];
-                const std::size_t luxels = static_cast<std::size_t>(block.width) * block.height;
-                const std::size_t styles = face_style_count(face);
-                const std::size_t stride = luxels * 4 * bump_multiplier(face);
-                raw.assign(lighting.begin() + face.light_offset,
-                           lighting.begin() + face.light_offset + stride * styles);
-                accumulated.assign(luxels * 3, 0.0f);
-                StyledLightmapBlock* retained = nullptr;
-                if (std::any_of(bank_styles_.begin(),bank_styles_.end(),[&](int bank_style) {
-                    return bank_style>=0 && std::find(face.styles.begin(),face.styles.begin()+styles,bank_style)!=face.styles.begin()+styles;
-                })) {
-                    styled->blocks.push_back({block.x,block.y,block.width,block.height});
-                    retained = &styled->blocks.back();
-                    for (std::size_t slot = 0; slot < styles; ++slot) {
-                        retained->styles.push_back(face.styles[slot]);
-                        auto& values = retained->samples.emplace_back(luxels * 3);
-                        const auto* samples = raw.data() + slot * stride;
-                        for (std::size_t luxel = 0; luxel < luxels; ++luxel)
-                            for (std::size_t c = 0; c < 3; ++c)
-                                values[luxel*3+c] = rgbexp_to_linear(samples[luxel*4+c],
-                                    static_cast<std::int8_t>(samples[luxel*4+3])) / 255.0f;
-                    }
-                }
-                for (std::size_t slot = 0; slot < styles; ++slot) {
-                    const float weight = style_weight[face.styles[slot]];
-                    if (weight <= 0.0f) {
-                        continue;
-                    }
-                    const auto* samples = raw.data() + slot * stride;
-                    for (std::size_t luxel = 0; luxel < luxels; ++luxel) {
-                        const auto exponent = static_cast<std::int8_t>(samples[luxel * 4 + 3]);
-                        for (std::size_t channel = 0; channel < 3; ++channel) {
-                            accumulated[luxel * 3 + channel] += weight
-                                * rgbexp_to_linear(samples[luxel * 4 + channel], exponent) / 255.0f;
-                        }
-                    }
-                }
-                encoded.resize(luxels);
-                for (std::size_t luxel = 0; luxel < luxels; ++luxel) {
-                    const float red = accumulated[luxel * 3];
-                    const float green = accumulated[luxel * 3 + 1];
-                    const float blue = accumulated[luxel * 3 + 2];
-                    encoded[luxel] = encode_rgb9e5(red, green, blue);
-                    lightmap_max = std::max({lightmap_max, red, green, blue});
-                    lightmap_sum += (red + green + blue) / 3.0f;
-                }                luxel_total += encoded.size();
-                for (int y = -1; y <= block.height; ++y) {
-                    const int source_y = std::clamp(y, 0, block.height - 1);
-                    for (int x = -1; x <= block.width; ++x) {
-                        const int source_x = std::clamp(x, 0, block.width - 1);
-                        lightmap_atlas_.texels[
-                            static_cast<std::size_t>(block.y + y) * AtlasWidth + block.x + x] =
-                            encoded[static_cast<std::size_t>(source_y) * block.width + source_x];
-                    }
-                }
-                ++lightmap_faces;
-            }
-        }
-    }
-    const float atlas_width_f = static_cast<float>(std::max(lightmap_atlas_.width, 1));
-    const float atlas_height_f = static_cast<float>(std::max(lightmap_atlas_.height, 1));
-    std::size_t displacement_count = 0;
-    std::size_t displacement_triangles = 0;
-    std::size_t displacement_failures = 0;
-
     // Entities that draw geometry: .mdl props/doors and brush models ("*N").
     struct FaceJob {
         int32_t face = 0;
@@ -894,6 +788,9 @@ BspSummary BspReader::read() {
     };
     std::vector<JobTransform> job_transforms(1);
     std::vector<FaceJob> jobs;
+    // The entities are parsed on another thread while the lightmaps are packed and filled;
+    // the triangles need the brush jobs, so the task is joined before them.
+    std::future<void> entities_task = std::async(std::launch::async, [&] {
     jobs.reserve(static_cast<std::size_t>(world_face_count) + 4096);
     for (int32_t face_index = world_first_face; face_index < world_first_face + world_face_count; ++face_index) {
         jobs.push_back({face_index, 0});
@@ -1033,6 +930,191 @@ BspSummary BspReader::read() {
         }
     }
 
+    });
+    // Function scope: the lightmap fill reads these from its own thread until it is joined, and
+    // the future is declared after them so that it is the first to go should anything throw.
+    const auto lighting = lighting_read.get();
+    const auto lighting_length = static_cast<std::uint64_t>(lighting.size());
+    std::vector<std::size_t> candidates;
+    std::future<void> lightmap_fill;
+    {
+        for (std::size_t index = 0; index < blocks.size(); ++index) {
+            const auto& face = faces[index];
+            if (face.styles[0] == 255 || face.light_offset < 0) {
+                continue;
+            }
+            // Warp (water) surfaces are never lightmapped by the engine; their
+            // stored lightmaps are black.
+            if (face.texinfo >= 0 && static_cast<std::size_t>(face.texinfo) < texinfo_flags.size()
+                && (texinfo_flags[static_cast<std::size_t>(face.texinfo)] & 0x8) != 0) {
+                continue;
+            }
+            const int width = face.lightmap_size[0] + 1;
+            const int height = face.lightmap_size[1] + 1;
+            if (width < 1 || height < 1 || width > MaxLightmapSide || height > MaxLightmapSide
+                || static_cast<std::uint64_t>(face.light_offset)
+                    + static_cast<std::uint64_t>(width) * height * 4 * face_style_count(face)
+                        * bump_multiplier(face)
+                        > lighting_length) {
+                ++lightmap_failures;
+                continue;
+            }
+            blocks[index].width = width;
+            blocks[index].height = height;
+            candidates.push_back(index);
+        }
+        std::sort(candidates.begin(), candidates.end(), [&](std::size_t a, std::size_t b) {
+            return blocks[a].height != blocks[b].height
+                ? blocks[a].height > blocks[b].height
+                : blocks[a].width > blocks[b].width;
+        });
+        // Shelf packing with a replicated one-luxel border so bilinear
+        // filtering never reads a neighbouring face.
+        int cursor_x = 0;
+        int shelf_y = 0;
+        int shelf_height = 0;
+        for (const auto index : candidates) {
+            auto& block = blocks[index];
+            const int footprint_width = block.width + 2;
+            const int footprint_height = block.height + 2;
+            if (cursor_x + footprint_width > AtlasWidth) {
+                shelf_y += shelf_height;
+                shelf_height = 0;
+                cursor_x = 0;
+            }
+            block.x = cursor_x + 1;
+            block.y = shelf_y + 1;
+            cursor_x += footprint_width;
+            shelf_height = std::max(shelf_height, footprint_height);
+        }
+        lap("lightmap_pack");
+        const int atlas_height = shelf_y + shelf_height;
+        if (atlas_height > MaxAtlasHeight) {
+            throw std::runtime_error("BSP lightmaps do not fit in a Direct3D 12 texture.");
+        }
+        if (!candidates.empty()) {
+            lightmap_atlas_.width = AtlasWidth;
+            lightmap_atlas_.height = atlas_height;
+            lightmap_atlas_.texels.assign(
+                static_cast<std::size_t>(AtlasWidth) * atlas_height, 0);
+            // The atlas fills on its own threads while the entities and triangles below are
+            // built; nothing before the summary reads the texels or the totals.
+            lightmap_fill = std::async(std::launch::async, [&] {
+            // Every face owns its own block of the atlas, so faces decode on all cores. The few
+            // faces the bank raid lighting switches also keep their raw styles; those are done
+            // first, on this thread, because they append to the shared styled list.
+            struct Scratch {
+                std::vector<float> accumulated;
+                std::vector<std::uint32_t> encoded;
+                float max = 0.0f;
+                double sum = 0.0;
+                std::uint64_t luxels = 0;
+                std::size_t faces = 0;
+            };
+            const auto bank_styled = [&](const Face& face, std::size_t styles) {
+                return std::any_of(bank_styles_.begin(),bank_styles_.end(),[&](int bank_style) {
+                    return bank_style>=0 && std::find(face.styles.begin(),face.styles.begin()+styles,bank_style)!=face.styles.begin()+styles;
+                });
+            };
+            const auto decode_face = [&](std::size_t index, Scratch& scratch, bool retain_styles) {
+                const auto& block = blocks[index];
+                const auto& face = faces[index];
+                const std::size_t luxels = static_cast<std::size_t>(block.width) * block.height;
+                const std::size_t styles = face_style_count(face);
+                const std::size_t stride = luxels * 4 * bump_multiplier(face);
+                const auto* raw = lighting.data() + face.light_offset;
+                auto& accumulated = scratch.accumulated;
+                auto& encoded = scratch.encoded;
+                accumulated.assign(luxels * 3, 0.0f);
+                if (retain_styles) {
+                    styled->blocks.push_back({block.x,block.y,block.width,block.height});
+                    StyledLightmapBlock* retained = &styled->blocks.back();
+                    for (std::size_t slot = 0; slot < styles; ++slot) {
+                        retained->styles.push_back(face.styles[slot]);
+                        auto& values = retained->samples.emplace_back(luxels * 3);
+                        const auto* samples = raw + slot * stride;
+                        for (std::size_t luxel = 0; luxel < luxels; ++luxel)
+                            for (std::size_t c = 0; c < 3; ++c)
+                                values[luxel*3+c] = rgbexp_to_linear(samples[luxel*4+c],
+                                    static_cast<std::int8_t>(samples[luxel*4+3])) / 255.0f;
+                    }
+                }
+                for (std::size_t slot = 0; slot < styles; ++slot) {
+                    const float weight = style_weight[face.styles[slot]];
+                    if (weight <= 0.0f) {
+                        continue;
+                    }
+                    const auto* samples = raw + slot * stride;
+                    for (std::size_t luxel = 0; luxel < luxels; ++luxel) {
+                        const auto exponent = static_cast<std::int8_t>(samples[luxel * 4 + 3]);
+                        for (std::size_t channel = 0; channel < 3; ++channel) {
+                            accumulated[luxel * 3 + channel] += weight
+                                * rgbexp_to_linear(samples[luxel * 4 + channel], exponent) / 255.0f;
+                        }
+                    }
+                }
+                encoded.resize(luxels);
+                for (std::size_t luxel = 0; luxel < luxels; ++luxel) {
+                    const float red = accumulated[luxel * 3];
+                    const float green = accumulated[luxel * 3 + 1];
+                    const float blue = accumulated[luxel * 3 + 2];
+                    encoded[luxel] = encode_rgb9e5(red, green, blue);
+                    scratch.max = std::max({scratch.max, red, green, blue});
+                    scratch.sum += (red + green + blue) / 3.0f;
+                }
+                scratch.luxels += encoded.size();
+                for (int y = -1; y <= block.height; ++y) {
+                    const int source_y = std::clamp(y, 0, block.height - 1);
+                    for (int x = -1; x <= block.width; ++x) {
+                        const int source_x = std::clamp(x, 0, block.width - 1);
+                        lightmap_atlas_.texels[
+                            static_cast<std::size_t>(block.y + y) * AtlasWidth + block.x + x] =
+                            encoded[static_cast<std::size_t>(source_y) * block.width + source_x];
+                    }
+                }
+                ++scratch.faces;
+            };
+            std::vector<char> done(blocks.size(), 0);
+            std::vector<Scratch> scratches(1);
+            for (const auto index : candidates) {
+                if (!bank_styled(faces[index], face_style_count(faces[index]))) continue;
+                decode_face(index, scratches.front(), true);
+                done[index] = 1;
+            }
+            // One core stays with the triangles that are built while the atlas fills.
+            const unsigned hardware = std::thread::hardware_concurrency();
+            const unsigned workers = std::clamp(hardware > 2 ? hardware - 1 : hardware, 1u, 16u);
+            scratches.resize(1 + workers);
+            std::atomic<std::size_t> next_candidate{0};
+            std::vector<std::thread> pool;
+            for (unsigned worker = 0; worker < workers; ++worker) {
+                pool.emplace_back([&, worker] {
+                    auto& scratch = scratches[1 + worker];
+                    for (std::size_t at = next_candidate++; at < candidates.size(); at = next_candidate++) {
+                        const auto index = candidates[at];
+                        if (!done[index]) decode_face(index, scratch, false);
+                    }
+                });
+            }
+            for (auto& thread : pool) thread.join();
+            for (const auto& scratch : scratches) {
+                lightmap_max = std::max(lightmap_max, scratch.max);
+                lightmap_sum += scratch.sum;
+                luxel_total += scratch.luxels;
+                lightmap_faces += scratch.faces;
+            }
+            });
+        }
+    }
+    lap("lightmap_fill");
+    const float atlas_width_f = static_cast<float>(std::max(lightmap_atlas_.width, 1));
+    const float atlas_height_f = static_cast<float>(std::max(lightmap_atlas_.height, 1));
+    std::size_t displacement_count = 0;
+    std::size_t displacement_triangles = 0;
+    std::size_t displacement_failures = 0;
+
+    entities_task.get();
+    lap("entities");
     // Brush triangles are retained in local space for recorded entity poses.
     std::size_t finished_begin = 0;
     std::size_t finished_job = 0;
@@ -1284,20 +1366,25 @@ BspSummary BspReader::read() {
     }
 
     finish_job();
+    lap("triangles");
+    if (lightmap_fill.valid()) lightmap_fill.get();
+    lap("lightmap_join");
 
     std::size_t triangle_count = world_triangles_.size();
     std::set<std::string> materials;
-    for (const auto& triangle : world_triangles_) {
-        if (!triangle.material.empty()) {
-            materials.insert(triangle.material);
-        }
-    }
+    const std::string* last_material = nullptr;  // triangles come in runs of one material
+    const auto note_material = [&](const std::string& material) {
+        if (material.empty() || (last_material && *last_material == material)) return;
+        materials.insert(material);
+        last_material = &material;
+    };
+    for (const auto& triangle : world_triangles_) note_material(triangle.material);
     for (const auto& brush : brush_models_) {
         triangle_count += brush.triangles.size();
-        for (const auto& triangle : brush.triangles) {
-            if (!triangle.material.empty()) materials.insert(triangle.material);
-        }
+        for (const auto& triangle : brush.triangles) note_material(triangle.material);
     }
+    lap("summary");
+    std::cout << "BSP_PROFILE" << profile << "\n";
     return {
         version,
         vertices.size(),

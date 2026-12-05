@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <map>
 #include <regex>
 #include <set>
@@ -341,24 +342,24 @@ ContentSet mount_content(const std::filesystem::path& application_root, const st
             }
         }
         std::sort(perp.begin(), perp.end(), [](const Addon* a, const Addon* b) { return lower(a->title) < lower(b->title); });
+        // The roots are listed first; then every archive mounts on its own thread (each reads
+        // its own index) and the roots that mounted are recorded in the listed order.
+        struct RootRequest {
+            std::filesystem::path path;
+            bool archive = false;
+            std::future<bool> mounted;
+        };
+        std::vector<RootRequest> requests;
         const auto mount_root = [&](const std::filesystem::path& archive) {
-            if (!is_file(archive)) return;
-            if (vfs::mount(archive)) {
-                set.roots.push_back(archive);
-                set.log.push_back("MOUNT " + to_utf8(archive.wstring()));
-            } else {
-                set.log.push_back("MOUNT_FAILED " + to_utf8(archive.wstring()));
-            }
+            if (is_file(archive)) requests.push_back({archive, true, {}});
         };
         const auto loose_root = [&](const std::filesystem::path& folder) {
-            if (!is_folder(folder)) return;
-            set.roots.push_back(folder);
-            set.log.push_back("FOLDER " + to_utf8(folder.wstring()));
+            if (is_folder(folder)) requests.push_back({folder, false, {}});
         };
         for (const auto* addon : perp) mount_root(addon->path);
-        std::size_t map_root = set.roots.size();
+        const std::size_t perp_requests = requests.size();
         if (map_addon && std::find(perp.begin(), perp.end(), map_addon) == perp.end()) mount_root(map_addon->path);
-        const std::size_t pak_slot = set.roots.size();
+        const std::size_t map_requests = requests.size();
         mount_root(gmod / L"garrysmod" / L"garrysmod_dir.vpk");
         for (const wchar_t* name : {L"hl2_textures_dir.vpk", L"hl2_sound_vo_english_dir.vpk",
                                     L"hl2_sound_misc_dir.vpk", L"hl2_misc_dir.vpk"}) {
@@ -372,6 +373,27 @@ ContentSet mount_content(const std::filesystem::path& application_root, const st
         mount_root(gmod / L"sourceengine" / L"content_hl2_dir.vpk");
         mount_root(gmod / L"sourceengine" / L"content_cstrike_dir.vpk");
         mount_root(gmod / L"garrysmod" / L"fallbacks_dir.vpk");
+        for (auto& request : requests) {
+            if (request.archive)
+                request.mounted = std::async(std::launch::async, [path = request.path] { return vfs::mount(path); });
+        }
+        std::size_t map_root = 0;
+        std::size_t pak_slot = 0;
+        for (std::size_t index = 0; index <= requests.size(); ++index) {
+            if (index == perp_requests) map_root = set.roots.size();
+            if (index == map_requests) pak_slot = set.roots.size();
+            if (index == requests.size()) break;
+            auto& request = requests[index];
+            if (!request.archive) {
+                set.roots.push_back(request.path);
+                set.log.push_back("FOLDER " + to_utf8(request.path.wstring()));
+            } else if (request.mounted.get()) {
+                set.roots.push_back(request.path);
+                set.log.push_back("MOUNT " + to_utf8(request.path.wstring()));
+            } else {
+                set.log.push_back("MOUNT_FAILED " + to_utf8(request.path.wstring()));
+            }
+        }
 
         const auto relative = std::filesystem::path(L"maps") / (from_utf8(map) + L".bsp");
         for (std::size_t i = map_root; i < set.roots.size() && set.bsp.empty(); ++i) {

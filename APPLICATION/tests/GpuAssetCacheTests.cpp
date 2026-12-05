@@ -338,7 +338,7 @@ int main() {
         cpu_cache.texture_headers[base_mesh_key].width = 512;
         cpu_cache.material_hits = cpu_cache.texture_header_hits = 1;
         require(cpu_cache.meshes.size() == 2, "CPU cache must retain different model variants.");
-        cpu_cache = {};
+        cpu_cache.clear();
         require(cpu_cache.meshes.empty() && cpu_cache.maps.empty() && cpu_cache.mesh_hits == 0
                     && cpu_cache.materials.empty() && cpu_cache.texture_headers.empty()
                     && cpu_cache.material_hits == 0 && cpu_cache.texture_header_hits == 0,

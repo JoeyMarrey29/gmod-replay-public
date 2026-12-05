@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -1962,7 +1963,7 @@ void run_parser(
     SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
 
     std::wstring command = quote(parser_exe.wstring()) + L" json " + quote(demo.wstring())
-        + L" -o " + quote(output.wstring()) + L" --no-gluapack --compact";
+        + L" -o " + quote(output.wstring()) + L" --no-gluapack --compact --no-sidecars";
     if (!perp_data_cache.empty()) command += L" --perp-data " + quote(perp_data_cache.wstring());
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
@@ -1971,8 +1972,10 @@ void run_parser(
     startup.hStdError = write_end;
     startup.hStdInput = nullptr;
     PROCESS_INFORMATION process{};
+    // The parser is the loading critical path: it runs at normal priority even when the viewer
+    // itself has been lowered (headless runs are below normal).
     const BOOL started = CreateProcessW(
-        nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+        nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
         nullptr, nullptr, &startup, &process);
     CloseHandle(write_end);
     if (!started) {
@@ -2428,16 +2431,31 @@ DemoData load_demo(
 
     const auto json_path = work / L"demo.json";
     progress(0.0f, "Reading the demo container in-app");
+    const auto profile_started = std::chrono::steady_clock::now();
+    auto profile_mark = profile_started;
+    const auto lap = [&profile_mark] {
+        const auto now = std::chrono::steady_clock::now();
+        const double seconds = std::chrono::duration<double>(now - profile_mark).count();
+        profile_mark = now;
+        return seconds;
+    };
+    // The parser process and the in-app container scan read the same file independently;
+    // the scan takes a fraction of the parser's time and runs alongside it.
+    progress(1.0f, "Parsing entity state (gmoddem reference)");
+    auto parsing = std::async(std::launch::async, [&] {
+        run_parser(parser_exe, demo_path, json_path, progress, cancel, perp_data_cache);
+    });
     const auto source_scan = scan_source_demo(demo_path, cancel);
+    const double scan_seconds = lap();
     if (source_scan.packet_count == 0) {
+        // The parser is left to fail on its own; its result is not waited for.
         throw std::runtime_error("The demo container has no signon or packet records.");
     }
     progress(1.0f, source_scan.tail_recovery_message.empty()
         ? "In-app demo container scan complete"
         : "Recovered incomplete demo tail: " + source_scan.tail_recovery_message);
-
-    progress(1.0f, "Parsing entity state (gmoddem reference)");
-    run_parser(parser_exe, demo_path, json_path, progress, cancel, perp_data_cache);
+    parsing.get();
+    const double parser_seconds = lap();
 
     progress(85.0f, "Reading demo data");
     std::string text;
@@ -2470,9 +2488,13 @@ DemoData load_demo(
             data.perp_data_note = "the parser did not report PERP data";
         }
     }
+    const double read_seconds = lap();
     Builder builder(data);
     Json json(text.data(), text.data() + text.size());
     builder.parse(json, progress, cancel);
+    std::cout << "DEMO_LOAD_PROFILE scan=" << scan_seconds << " parser=" << parser_seconds
+        << " read_json=" << read_seconds << " build=" << lap()
+        << " json_mb=" << static_cast<double>(text.size()) / (1024.0 * 1024.0) << "\n";
     if (!source_scan.header.map_name.empty()) {
         data.map_name = source_scan.header.map_name;
     }

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -24,6 +25,24 @@ bool is_archived(const std::filesystem::path& path);
 
 bool exists(const std::filesystem::path& path);
 bool is_directory(const std::filesystem::path& path);
+// The file on disk that holds `path` (a .gma, a _dir.vpk, or the file a mounted zip sits in);
+// nothing when the path is a plain disk file.
+std::optional<std::filesystem::path> archive_file(const std::filesystem::path& path);
+
+// Content roots resolved once, so looking a relative path up in all of them costs one hash
+// lookup per archive root (and one stat per folder root) instead of a full path resolution
+// each. Safe to use from several threads.
+class RootSet {
+public:
+    explicit RootSet(const std::vector<std::filesystem::path>& roots);
+    ~RootSet();
+    // The first root holding `relative` ("materials/x.vmt"), joined with it; empty when none.
+    std::filesystem::path find(std::string relative) const;
+
+private:
+    struct Impl;
+    std::shared_ptr<const Impl> impl_;
+};
 std::optional<std::uint64_t> file_size(const std::filesystem::path& path);
 // The whole file (decompressed). Throws std::runtime_error when it is missing or unreadable.
 std::vector<std::uint8_t> read(const std::filesystem::path& path);
@@ -34,6 +53,16 @@ std::vector<std::uint8_t> read_range(const std::filesystem::path& path, std::uin
 std::vector<std::string> list_files(const std::filesystem::path& folder, bool recursive);
 // Names of the folders directly inside `folder`.
 std::vector<std::string> list_folders(const std::filesystem::path& folder);
+
+// Running totals of lookups and reads, for load profiling.
+struct Stats {
+    std::uint64_t exists_calls = 0;
+    std::uint64_t exists_disk = 0;
+    std::uint64_t reads = 0;
+    std::uint64_t read_bytes = 0;
+    std::uint64_t disk_reads = 0;
+};
+Stats stats();
 
 // Raw LZMA stream with its 5 property bytes.
 std::vector<std::uint8_t> lzma_decode(const std::uint8_t* properties, const std::uint8_t* data,
