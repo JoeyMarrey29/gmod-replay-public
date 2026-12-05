@@ -12,12 +12,14 @@ public sealed class PrecacheTables
     public List<LightStyle> LightStyles { get; } = [];
     private readonly Dictionary<int, string> _lightStyles = [];
     private readonly Dictionary<int, string> _models = [];
-    private readonly Dictionary<int, string> _network = [];
+    // Replaced rather than changed in place, as are the instance baselines: entity packets
+    // decoded on another thread read the tables as they were when each packet was queued.
+    private Dictionary<int, string> _network = [];
     private readonly Dictionary<int, string> _sounds = [];
     private readonly Dictionary<int, string> _effects = [];
     private readonly Dictionary<int, string> _decals = [];
     private readonly List<StringTable?> _tablesById = [];
-    private readonly Dictionary<int, byte[]> _instanceBaselines = [];
+    private Dictionary<int, byte[]> _instanceBaselines = [];
     public IReadOnlyDictionary<int, byte[]> InstanceBaselines => _instanceBaselines;
     public int ModelUpdateFailures { get; private set; }
     public IReadOnlyDictionary<int, string> Effects => _effects;
@@ -45,7 +47,12 @@ public sealed class PrecacheTables
             if (dump.TryGetValue("instancebaseline", out var baselines))
                 AddInstanceBaselines(baselines);
             LoadList(dump, "modelprecache", _models, IsModelPath, preserveExisting: true);
-            LoadList(dump, "networkstring", _network, s => s.Length > 0);
+            if (dump.ContainsKey("networkstring"))
+            {
+                var network = new Dictionary<int, string>(_network);
+                LoadList(dump, "networkstring", network, s => s.Length > 0);
+                _network = network;
+            }
             LoadList(dump, "soundprecache", _sounds, s => s.Length > 0);
             LoadList(dump, "EffectDispatch", _effects, s => s.Length > 0);
             LoadList(dump, "decalprecache", _decals, s => s.Length > 0);
@@ -66,7 +73,9 @@ public sealed class PrecacheTables
 
         if (_network.Count < 8)
         {
-            TryLoadCreate(payload, "networkstring", _network, s => s.Length > 0);
+            var network = new Dictionary<int, string>(_network);
+            TryLoadCreate(payload, "networkstring", network, s => s.Length > 0);
+            _network = network;
         }
     }
 
@@ -185,9 +194,12 @@ public sealed class PrecacheTables
 
     private void AddInstanceBaselines(IEnumerable<StringTableEntry> entries)
     {
+        Dictionary<int, byte[]>? baselines = null;
         foreach (var entry in entries)
             if (int.TryParse(entry.Text, out var classId) && entry.UserData is { Length: > 0 } data)
-                _instanceBaselines[classId] = data;
+                (baselines ??= new Dictionary<int, byte[]>(_instanceBaselines))[classId] = data;
+        if (baselines is not null)
+            _instanceBaselines = baselines;
     }
 
     private static void LoadList(

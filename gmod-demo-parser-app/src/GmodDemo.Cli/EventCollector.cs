@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 
 namespace GmodDemo.Parser;
 
@@ -8,7 +10,18 @@ namespace GmodDemo.Parser;
 /// </summary>
 public abstract record GameEvent(int T, string Type, int? P = null, int? E = null)
 {
-    public bool PlayerBindingKnown { get; init; }
+    // Settable inside the parser: binding sets them on the event itself instead of a copy.
+    public int? P { get; internal set; } = P;
+
+    public bool PlayerBindingKnown { get; internal set; }
+
+    /// <summary>Sets the player the event is bound to (only the list of events holds it).</summary>
+    internal GameEvent Bind(int? player)
+    {
+        P = player;
+        PlayerBindingKnown = true;
+        return this;
+    }
 }
 
 public sealed record CameraMoveEvent(int T, Vec3 Origin, Vec3 Angles, int? P = null)
@@ -109,12 +122,18 @@ public sealed record VoiceEvent(int T, int Slot, bool Proximity, int Bytes, int?
 /// </remarks>
 public sealed class EventCollector
 {
-    public EventCollector() { _entities.Fires.ResolveClass = _precache.NetworkName; }
+    public EventCollector()
+    {
+        _entityNetworkNames = _precache.NetworkStrings;
+        _entities.ClassNamesVersion = _entityNetworkNames;
+        _entities.Fires.ResolveClass = index =>
+            index is { } i && i > 0 && _entityNetworkNames.TryGetValue(i, out var name) ? name : null;
+    }
 
     private readonly NetMessageWalker _walker = new();
     private readonly NetMessageLog _netLog = new();
     private readonly PerpheadsMessageDecoder _perpheads = new();
-    private readonly List<GameEvent> _events = [];
+    private List<GameEvent> _events = [];
     private readonly List<PacketCommand> _pendingPackets = [];
     private readonly Dictionary<int, string> _entityClass = [];
     private readonly Dictionary<int, int?> _lastHeldWeapon = [];
@@ -131,6 +150,15 @@ public sealed class EventCollector
     private string? _recorderName;
     private (int Entity, int PlayerId)? _recorderBodyId;
     private bool _tablesLoaded;
+
+    // Entity decoding on a thread of its own (DecodeEntitiesOnThread). The thread owns the
+    // entity world, _entityClass and _lastHeldWeapon; its events wait in _entityEvents, each
+    // packet's run noted with the place in _events it is spliced into by FinishStream.
+    private bool _entitiesOnThread;
+    private EntityThread? _entityThread;
+    private readonly List<GameEvent> _entityEvents = [];
+    private readonly List<(int At, int Start, int End)> _entityRuns = [];
+    private IReadOnlyDictionary<int, string> _entityNetworkNames;
 
     public IReadOnlyList<GameEvent> Events => _events;
 
@@ -160,8 +188,271 @@ public sealed class EventCollector
 
     public void SetRecorderName(string? name) => _recorderName = name;
 
+    /// <summary>
+    /// Decodes entity packets on a thread of their own from here on, beside the rest of each
+    /// packet. Their events are put in the event list where they would have been added, by
+    /// <see cref="FinishStream"/>; call it once the stream is read, before reading the events or
+    /// the entity state.
+    /// </summary>
+    public void DecodeEntitiesOnThread() => _entitiesOnThread = true;
+
+    /// <summary>Waits for the entity thread and puts its events in place.</summary>
+    public void FinishStream()
+    {
+        if (_entityThread is { } thread)
+        {
+            _entityThread = null;
+            thread.Finish();
+        }
+
+        if (_entityRuns.Count == 0)
+        {
+            return;
+        }
+
+        var events = CollectionsMarshal.AsSpan(_events);
+        var entityEvents = CollectionsMarshal.AsSpan(_entityEvents);
+        var merged = new List<GameEvent>(events.Length + entityEvents.Length);
+        var next = 0;
+        foreach (var (at, start, end) in _entityRuns)
+        {
+            merged.AddRange(events[next..at]);
+            merged.AddRange(entityEvents[start..end]);
+            next = at;
+        }
+
+        merged.AddRange(events[next..]);
+        _events = merged;
+        _entityEvents.Clear();
+        _entityRuns.Clear();
+    }
+
+    private void QueueEntityPacket(PacketCommand packet)
+    {
+        var work = new EntityWork(packet, _precache.InstanceBaselines, _precache.NetworkStrings, _events.Count);
+        if (_entitiesOnThread)
+        {
+            (_entityThread ??= new EntityThread(DecodeEntityWork, ApplyEntityWork, ConvertEntityWork)).Add(work);
+        }
+        else
+        {
+            _entities.InstanceBaselines = work.InstanceBaselines;
+            _entityNetworkNames = work.NetworkNames;
+            _entities.ClassNamesVersion = work.NetworkNames;
+            AddEntityPacket(work.Packet, _events, null);
+        }
+    }
+
+    // Entity thread, first stage: reads the packet's updates.
+    private EntityWorld.DecodedPacket DecodeEntityWork(EntityWork work)
+    {
+        _entities.InstanceBaselines = work.InstanceBaselines;
+        return _entities.DecodePacket(work.Packet.Payload);
+    }
+
+    // Entity thread, second stage: applies them.
+    private AppliedEntityPacket ApplyEntityWork(EntityWork work, EntityWorld.DecodedPacket decoded)
+    {
+        _entityNetworkNames = work.NetworkNames;
+        _entities.ClassNamesVersion = work.NetworkNames;
+        var applied = ApplyEntityPacket(work.Packet, decoded);
+        _entities.Recycle(decoded);
+        return applied;
+    }
+
+    // Entity thread, third stage: turns the changes into events.
+    private void ConvertEntityWork(EntityWork work, AppliedEntityPacket applied)
+    {
+        var start = _entityEvents.Count;
+        ConvertEntityChanges(applied, _entityEvents);
+        if (_entityEvents.Count > start)
+        {
+            _entityRuns.Add((work.EventsBefore, start, _entityEvents.Count));
+        }
+    }
+
+    private readonly record struct EntityWork(
+        PacketCommand Packet,
+        IReadOnlyDictionary<int, byte[]> InstanceBaselines,
+        IReadOnlyDictionary<int, string> NetworkNames,
+        int EventsBefore);
+
+    /// <summary>
+    /// Three threads in a line, fed in batches and kept in order: one reads each packet's entity
+    /// updates, the next applies them, the last turns the changes into events. The queues after
+    /// the first are bounded, so reading stays at most a few thousand packets ahead.
+    /// </summary>
+    private sealed class EntityThread
+    {
+        private const int BatchSize = 64;
+        private readonly BlockingCollection<List<EntityWork>> _queue = [];
+        private readonly BlockingCollection<List<(EntityWork, EntityWorld.DecodedPacket)>> _decoded = new(boundedCapacity: 32);
+        private readonly BlockingCollection<List<(EntityWork, AppliedEntityPacket)>> _applied = new(boundedCapacity: 32);
+        private readonly Task _decodeTask;
+        private readonly Task _applyTask;
+        private readonly Task _convertTask;
+        private readonly CancellationTokenSource _applyFailed = new();
+        private readonly CancellationTokenSource _convertFailed = new();
+        private List<EntityWork> _batch = new(BatchSize);
+
+        public EntityThread(
+            Func<EntityWork, EntityWorld.DecodedPacket> decode,
+            Func<EntityWork, EntityWorld.DecodedPacket, AppliedEntityPacket> apply,
+            Action<EntityWork, AppliedEntityPacket> convert)
+        {
+            _decodeTask = Task.Factory.StartNew(
+                () =>
+                {
+                    try
+                    {
+                        foreach (var batch in _queue.GetConsumingEnumerable())
+                        {
+                            var mark = Profiler.Now();
+                            var decoded = new List<(EntityWork, EntityWorld.DecodedPacket)>(batch.Count);
+                            foreach (var work in batch)
+                            {
+                                decoded.Add((work, decode(work)));
+                            }
+
+                            Profiler.Add("entity_decode_thread", mark);
+                            _decoded.Add(decoded, _applyFailed.Token);
+                        }
+                    }
+                    finally
+                    {
+                        _decoded.CompleteAdding();
+                    }
+                },
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            _applyTask = Task.Factory.StartNew(
+                () =>
+                {
+                    try
+                    {
+                        foreach (var batch in _decoded.GetConsumingEnumerable())
+                        {
+                            var mark = Profiler.Now();
+                            var applied = new List<(EntityWork, AppliedEntityPacket)>(batch.Count);
+                            foreach (var (work, decoded) in batch)
+                            {
+                                applied.Add((work, apply(work, decoded)));
+                            }
+
+                            Profiler.Add("entity_apply_thread", mark);
+                            _applied.Add(applied, _convertFailed.Token);
+                        }
+                    }
+                    catch
+                    {
+                        // Stops the reading thread waiting on a full queue.
+                        _applyFailed.Cancel();
+                        throw;
+                    }
+                    finally
+                    {
+                        _applied.CompleteAdding();
+                    }
+                },
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+            _convertTask = Task.Factory.StartNew(
+                () =>
+                {
+                    try
+                    {
+                        foreach (var batch in _applied.GetConsumingEnumerable())
+                        {
+                            var mark = Profiler.Now();
+                            foreach (var (work, applied) in batch)
+                            {
+                                convert(work, applied);
+                            }
+
+                            Profiler.Add("entity_convert_thread", mark);
+                        }
+                    }
+                    catch
+                    {
+                        // Stops the applying thread waiting on a full queue.
+                        _convertFailed.Cancel();
+                        throw;
+                    }
+                },
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+        }
+
+        public void Add(EntityWork work)
+        {
+            _batch.Add(work);
+            if (_batch.Count == BatchSize)
+            {
+                _queue.Add(_batch);
+                _batch = new List<EntityWork>(BatchSize);
+            }
+        }
+
+        public void Finish()
+        {
+            if (_batch.Count > 0)
+            {
+                _queue.Add(_batch);
+            }
+
+            _queue.CompleteAdding();
+            // Every thread is waited for. The failure reported is the last stage's that failed
+            // (the stages before it then stop at their next hand-over).
+            try
+            {
+                _convertTask.Wait();
+            }
+            catch (AggregateException)
+            {
+            }
+
+            try
+            {
+                _applyTask.Wait();
+            }
+            catch (AggregateException)
+            {
+            }
+
+            try
+            {
+                _decodeTask.Wait();
+            }
+            catch (AggregateException)
+            {
+            }
+
+            if (_convertTask.IsFaulted)
+            {
+                _convertTask.GetAwaiter().GetResult();
+            }
+
+            if (_applyTask.IsFaulted)
+            {
+                _applyTask.GetAwaiter().GetResult();
+            }
+
+            _decodeTask.GetAwaiter().GetResult();
+        }
+    }
+
     public void AddDataTables(DataTablesCommand command)
     {
+        // The entity world is the entity thread's until it has drained.
+        if (_entityThread is { } thread)
+        {
+            _entityThread = null;
+            thread.Finish();
+        }
+
         _entities.LoadTables(command.Payload);
         _tablesLoaded = _entities.Tables is { Overflowed: false, Classes.Count: > 0 };
         if (!_tablesLoaded)
@@ -178,7 +469,7 @@ public sealed class EventCollector
 
         foreach (var packet in _pendingPackets)
         {
-            AddEntityPacket(packet);
+            QueueEntityPacket(packet);
         }
 
         _pendingPackets.Clear();
@@ -227,7 +518,7 @@ public sealed class EventCollector
             if (_tablesLoaded)
             {
                 mark = Profiler.Now();
-                AddEntityPacket(packet);
+                QueueEntityPacket(packet);
                 Profiler.Add("ev:entities", mark);
             }
             else
@@ -247,14 +538,10 @@ public sealed class EventCollector
     /// </summary>
     public IReadOnlyList<DemoPlayer> BindPlayers(IReadOnlyList<DemoPlayer> players)
     {
+        FinishStream();
         _slotHistory.Clear();
         var sortMark = Profiler.Now();
-        var ordered = _events.OrderBy(e => e.T)
-            .ThenBy(e => e is SourceGameEvent game && IsPlayerConnect(game.Name) ? -1
-                : e is SourceGameEvent { Name: GmodGameEvents.PlayerDisconnect } ? 1 : 0)
-            .ToList();
-        _events.Clear();
-        _events.AddRange(ordered);
+        SortEventsForBinding();
         Profiler.Add("bind:sort_events", sortMark);
         int? recorderId = null;
         DemoPlayer? recorder = null;
@@ -297,10 +584,10 @@ public sealed class EventCollector
             _recorderBodyId = (recorderEntity, rec);
         }
 
-        var owners = new Dictionary<int, int?>();
-        var activeBySlot = new Dictionary<int, int>();
+        var state = new BindState(_recorderBodyId);
+        var activeBySlot = state.ActiveBySlot;
         var activeByUserId = new Dictionary<int, int>();
-        var managedSlots = new HashSet<int>();
+        var managedSlots = state.Managed;
         var joiningUsers = _events.OfType<SourceGameEvent>()
             .Where(e => e.T > 0 && IsPlayerConnect(e.Name))
             .Select(e => GmodGameEvents.UserId(e.Keys))
@@ -328,52 +615,35 @@ public sealed class EventCollector
 
         }
 
-        int? PlayerIdAt(int? entity)
-        {
-            if (entity is not { } index)
-            {
-                return null;
-            }
+        int? PlayerIdAt(int? entity) => state.PlayerIdAt(entity);
 
-            if (_recorderBodyId is { } body && body.Entity == index)
-            {
-                return body.PlayerId;
-            }
-
-            var slot = index - 1;
-            if (managedSlots.Contains(slot))
-            {
-                return activeBySlot.TryGetValue(slot, out var activePlayer) ? activePlayer : null;
-            }
-
-            return null;
-        }
-
-        int? ActorIdAt(int entity, int? knownOwner)
-        {
-            if (PlayerIdAt(entity) is { } direct)
-            {
-                return direct;
-            }
-
-            if (PlayerIdAt(knownOwner) is { } fromKnown)
-            {
-                return fromKnown;
-            }
-
-            if (owners.TryGetValue(entity, out var mapped) && PlayerIdAt(mapped) is { } fromMap)
-            {
-                return fromMap;
-            }
-
-            return null;
-        }
+        int? ActorIdAt(int entity, int? knownOwner) => state.ActorIdAt(entity, knownOwner);
 
         int? ResolveUser(int? userId) =>
             userId is { } id && activeByUserId.TryGetValue(id, out var activePlayer) ? activePlayer : null;
 
+        // First, in order, the events that change who is where (connections, disconnections,
+        // spawns, owners) and the few that read more than that (chat, game events), noting each
+        // change of the state the other events read and a copy of it at the start of each
+        // segment. Then the other events, segments at a time on every core, each segment from
+        // its copy with the changes made inside it replayed as it goes.
+        var segmentCount = _events.Count < 65536 ? 1 : Environment.ProcessorCount * 2;
+        var segmentLength = (_events.Count + segmentCount - 1) / Math.Max(1, segmentCount);
+        var segmentStates = new (BindState State, int LogStart)[segmentCount];
+        var nextSegment = 0;
         for (var i = 0; i < _events.Count; i++)
         {
+            state.At = i;
+            if (segmentLength > 0 && i % segmentLength == 0 && nextSegment < segmentCount)
+            {
+                segmentStates[nextSegment++] = (state.Copy(), state.Log.Count);
+            }
+
+            if (!ChangesBinding(_events[i]))
+            {
+                continue;
+            }
+
             if (_events[i] is SourceGameEvent connect && IsPlayerConnect(connect.Name))
             {
                 var userId = GmodGameEvents.UserId(connect.Keys);
@@ -388,7 +658,7 @@ public sealed class EventCollector
                     {
                         ConnectedTick = slotted[connectedIndex].ConnectedTick ?? connect.T,
                     };
-                    managedSlots.Add(connectedSlot);
+                    state.AddManaged(connectedSlot);
                     if (activeBySlot.TryGetValue(connectedSlot, out var displacedPlayerId)
                         && displacedPlayerId != connectedPlayerId)
                     {
@@ -405,11 +675,11 @@ public sealed class EventCollector
                                  .Where(pair => pair.Value == connectedPlayerId && pair.Key != connectedSlot)
                                  .Select(pair => pair.Key).ToList())
                     {
-                        activeBySlot.Remove(oldSlot);
+                        state.RemoveActive(oldSlot);
                         RecordSlot(oldSlot, connect.T, null);
                     }
 
-                    activeBySlot[connectedSlot] = connectedPlayerId;
+                    state.SetActive(connectedSlot, connectedPlayerId);
                     RecordSlot(connectedSlot, connect.T, connectedPlayerId);
                 }
 
@@ -429,52 +699,23 @@ public sealed class EventCollector
             switch (_events[i])
             {
                 case SpawnEvent spawn:
-                    owners[spawn.Entity] = spawn.Owner;
+                    state.SetOwner(spawn.Entity, spawn.Owner);
                     _events[i] = spawn with
                     {
                         P = spawn.IsPlayer
                             ? PlayerIdAt(spawn.Entity)
                             : ActorIdAt(spawn.Entity, spawn.Owner),
+                        PlayerBindingKnown = true,
                     };
                     break;
                 case OwnerEvent owner:
-                    owners[owner.Entity] = owner.Owner;
+                    state.SetOwner(owner.Entity, owner.Owner);
                     _events[i] = owner with
                     {
                         P = ActorIdAt(owner.Entity, owner.Owner),
                         Name = owner.Name ?? NameOf(owner.Entity),
+                        PlayerBindingKnown = true,
                     };
-                    break;
-                case CameraMoveEvent camera:
-                    _events[i] = camera with { P = recorderId };
-                    break;
-                case MoveEvent move:
-                    _events[i] = move with { P = ActorIdAt(move.Entity, null) };
-                    break;
-                case LookEvent look:
-                    _events[i] = look with { P = ActorIdAt(look.Entity, null) };
-                    break;
-                case AnimEvent anim:
-                    _events[i] = anim with { P = ActorIdAt(anim.Entity, null) };
-                    break;
-                case StateEvent state:
-                    _events[i] = state with { P = ActorIdAt(state.Entity, null) };
-                    break;
-                case RemoveEvent remove:
-                    _events[i] = remove with { P = ActorIdAt(remove.Entity, null) };
-                    break;
-                case WeaponEvent weapon:
-                    _events[i] = weapon with
-                    {
-                        P = PlayerIdAt(weapon.Entity),
-                        Name = weapon.Name ?? NameOf(weapon.Weapon),
-                    };
-                    break;
-                case PlayerVehicleEvent vehicle:
-                    _events[i] = vehicle with { P = PlayerIdAt(vehicle.Entity) };
-                    break;
-                case DoorEvent door:
-                    _events[i] = door with { P = ActorIdAt(door.Entity, null) };
                     break;
                 case ChatEvent chat:
                     _events[i] = chat with
@@ -486,6 +727,7 @@ public sealed class EventCollector
                             ?? (chat.UserId is { } senderUserId && ResolveUser(senderUserId) is { } chatPlayer
                                 ? slotted.First(pl => pl.Id == chatPlayer).Entity
                                 : null),
+                        PlayerBindingKnown = true,
                     };
                     break;
                 case SourceGameEvent game:
@@ -498,6 +740,7 @@ public sealed class EventCollector
                             ? ResolveUser(gameUserId)
                             : PlayerIdAt(entity) ?? game.P,
                         E = entity,
+                        PlayerBindingKnown = true,
                     };
                     if (string.Equals(game.Name, GmodGameEvents.PlayerDisconnect, StringComparison.Ordinal)
                         && userId is { } disconnectedUserId
@@ -511,23 +754,39 @@ public sealed class EventCollector
                             && activeBySlot.TryGetValue(slot, out var occupant)
                             && occupant == disconnectedPlayerId)
                         {
-                            activeBySlot.Remove(slot);
+                            state.RemoveActive(slot);
                             RecordSlot(slot, game.T, null);
                         }
                     }
 
                     break;
                 }
-                case VoiceEvent voice:
-                    _events[i] = voice with
-                    {
-                        P = activeBySlot.TryGetValue(voice.Slot, out var voicePlayer) ? voicePlayer : null,
-                    };
-                    break;
             }
-
-            _events[i] = _events[i] with { PlayerBindingKnown = true };
         }
+
+        var bindMark = Profiler.Now();
+        Parallel.For(0, nextSegment, segment =>
+        {
+            var (local, logAt) = segmentStates[segment];
+            var log = state.Log;
+            var end = Math.Min(_events.Count, (segment + 1) * segmentLength);
+            for (var i = segment * segmentLength; i < end; i++)
+            {
+                while (logAt < log.Count && log[logAt].At < i)
+                {
+                    local.Replay(log[logAt++]);
+                }
+
+                var e = _events[i];
+                // Most events are bound in place; only a copy is stored back.
+                if (!ChangesBinding(e) && BindOther(e, local, recorderId) is var bound
+                    && !ReferenceEquals(bound, e))
+                {
+                    _events[i] = bound;
+                }
+            }
+        });
+        Profiler.Add("bind:parallel", bindMark);
 
         Players = slotted;
         return slotted;
@@ -550,6 +809,131 @@ public sealed class EventCollector
         }
     }
 
+    /// <summary>Events bound in order, as they change (or read more of) the binding state.</summary>
+    private static bool ChangesBinding(GameEvent e) =>
+        e is SourceGameEvent or SpawnEvent or OwnerEvent or ChatEvent;
+
+    /// <summary>Binds an event that only reads who holds each slot and who owns each entity.</summary>
+    private GameEvent BindOther(GameEvent e, BindState state, int? recorderId) => e switch
+    {
+        CameraMoveEvent camera => camera.Bind(recorderId),
+        MoveEvent move => move.Bind(state.ActorIdAt(move.Entity, null)),
+        LookEvent look => look.Bind(state.ActorIdAt(look.Entity, null)),
+        AnimEvent anim => anim.Bind(state.ActorIdAt(anim.Entity, null)),
+        StateEvent entityState => entityState.Bind(state.ActorIdAt(entityState.Entity, null)),
+        RemoveEvent remove => remove.Bind(state.ActorIdAt(remove.Entity, null)),
+        WeaponEvent weapon => weapon with
+        {
+            P = state.PlayerIdAt(weapon.Entity),
+            Name = weapon.Name ?? NameOf(weapon.Weapon),
+            PlayerBindingKnown = true,
+        },
+        PlayerVehicleEvent vehicle => vehicle.Bind(state.PlayerIdAt(vehicle.Entity)),
+        DoorEvent door => door.Bind(state.ActorIdAt(door.Entity, null)),
+        VoiceEvent voice => voice.Bind(state.ActiveBySlot.TryGetValue(voice.Slot, out var voicePlayer) ? voicePlayer : null),
+        _ => e.Bind(e.P),
+    };
+
+    /// <summary>
+    /// What binding an entity event reads: which slots are managed, who holds each, and who
+    /// owns each entity. Changes made through it are logged with the event index they happen at.
+    /// </summary>
+    private sealed class BindState((int Entity, int PlayerId)? recorderBody)
+    {
+        public Dictionary<int, int?> Owners { get; private init; } = [];
+
+        public Dictionary<int, int> ActiveBySlot { get; private init; } = [];
+
+        public HashSet<int> Managed { get; private init; } = [];
+
+        public List<(int At, byte Op, int Key, int? Value)> Log { get; } = [];
+
+        public int At { get; set; }
+
+        public BindState Copy() => new(recorderBody)
+        {
+            Owners = new Dictionary<int, int?>(Owners),
+            ActiveBySlot = new Dictionary<int, int>(ActiveBySlot),
+            Managed = [.. Managed],
+        };
+
+        public void SetOwner(int entity, int? owner)
+        {
+            Owners[entity] = owner;
+            Log.Add((At, 0, entity, owner));
+        }
+
+        public void AddManaged(int slot)
+        {
+            Managed.Add(slot);
+            Log.Add((At, 1, slot, null));
+        }
+
+        public void SetActive(int slot, int player)
+        {
+            ActiveBySlot[slot] = player;
+            Log.Add((At, 2, slot, player));
+        }
+
+        public void RemoveActive(int slot)
+        {
+            ActiveBySlot.Remove(slot);
+            Log.Add((At, 3, slot, null));
+        }
+
+        public void Replay((int At, byte Op, int Key, int? Value) change)
+        {
+            switch (change.Op)
+            {
+                case 0: Owners[change.Key] = change.Value; break;
+                case 1: Managed.Add(change.Key); break;
+                case 2: ActiveBySlot[change.Key] = change.Value!.Value; break;
+                default: ActiveBySlot.Remove(change.Key); break;
+            }
+        }
+
+        public int? PlayerIdAt(int? entity)
+        {
+            if (entity is not { } index)
+            {
+                return null;
+            }
+
+            if (recorderBody is { } body && body.Entity == index)
+            {
+                return body.PlayerId;
+            }
+
+            var slot = index - 1;
+            if (Managed.Contains(slot))
+            {
+                return ActiveBySlot.TryGetValue(slot, out var activePlayer) ? activePlayer : null;
+            }
+
+            return null;
+        }
+
+        public int? ActorIdAt(int entity, int? knownOwner)
+        {
+            if (PlayerIdAt(entity) is { } direct)
+            {
+                return direct;
+            }
+
+            if (PlayerIdAt(knownOwner) is { } fromKnown)
+            {
+                return fromKnown;
+            }
+
+            if (Owners.TryGetValue(entity, out var mapped) && PlayerIdAt(mapped) is { } fromMap)
+            {
+                return fromMap;
+            }
+
+            return null;
+        }
+    }
+
     public DemoPlayer? PlayerAtSlot(int slot, int tick)
     {
         if (!_slotHistory.TryGetValue(slot, out var history))
@@ -569,6 +953,76 @@ public sealed class EventCollector
         }
 
         return playerId is { } id ? Players.FirstOrDefault(player => player.Id == id) : null;
+    }
+
+    /// <summary>
+    /// Sorts the events by tick, connections first and disconnections last within a tick, and
+    /// otherwise in their order: OrderBy(T).ThenBy(rank), stably. The stream leaves them nearly
+    /// in order, so the events at or after every key before them stay where they are, the
+    /// others are sorted on their own, and the two are merged by key and original position.
+    /// </summary>
+    private void SortEventsForBinding()
+    {
+        var count = _events.Count;
+        var keys = new long[count];
+        var inOrder = new List<int>(count);
+        var rest = new List<int>();
+        var highest = long.MinValue;
+        for (var i = 0; i < count; i++)
+        {
+            var e = _events[i];
+            var rank = e is SourceGameEvent game && IsPlayerConnect(game.Name) ? -1
+                : e is SourceGameEvent { Name: GmodGameEvents.PlayerDisconnect } ? 1 : 0;
+            var key = ((long)e.T << 2) | (uint)(rank + 1);
+            keys[i] = key;
+            if (key >= highest)
+            {
+                inOrder.Add(i);
+                highest = key;
+            }
+            else
+            {
+                rest.Add(i);
+            }
+        }
+
+        Profiler.Count("bind:events_out_of_order", rest.Count);
+        if (rest.Count == 0)
+        {
+            return;
+        }
+
+        rest.Sort((a, b) => keys[a] != keys[b] ? keys[a].CompareTo(keys[b]) : a.CompareTo(b));
+        var merged = new List<GameEvent>(count);
+        int x = 0, y = 0;
+        while (x < inOrder.Count && y < rest.Count)
+        {
+            var a = inOrder[x];
+            var b = rest[y];
+            if (keys[a] < keys[b] || (keys[a] == keys[b] && a < b))
+            {
+                merged.Add(_events[a]);
+                x++;
+            }
+            else
+            {
+                merged.Add(_events[b]);
+                y++;
+            }
+        }
+
+        for (; x < inOrder.Count; x++)
+        {
+            merged.Add(_events[inOrder[x]]);
+        }
+
+        for (; y < rest.Count; y++)
+        {
+            merged.Add(_events[rest[y]]);
+        }
+
+        _events.Clear();
+        _events.AddRange(merged);
     }
 
     private static bool IsPlayerConnect(string? name) =>
@@ -742,24 +1196,62 @@ public sealed class EventCollector
     private int? PlayerId(int? entity, IReadOnlyList<DemoPlayer> players) =>
         entity is { } index ? PlayerId(index, players) : null;
 
-    private void AddEntityPacket(PacketCommand packet)
+    private void AddEntityPacket(PacketCommand packet, List<GameEvent> target, EntityWorld.DecodedPacket? decoded)
     {
-        _entities.InstanceBaselines = _precache.InstanceBaselines;
+        var applied = ApplyEntityPacket(packet, decoded);
+        ConvertEntityChanges(applied, target);
+    }
+
+    /// <summary>A packet's entity changes, with what turning them into events reads of the entity world.</summary>
+    private sealed record AppliedEntityPacket(
+        List<EntityChange> Changes,
+        List<(EntitySnapshot? Snapshot, string? Name)> Resolved);
+
+    /// <summary>
+    /// Applies a packet's entity updates and reads, once it is applied, what the events need
+    /// of the world: each spawn's snapshot (and a player's held weapon name) and the name of a
+    /// weapon whose change came without one, in the order of the changes.
+    /// </summary>
+    private AppliedEntityPacket ApplyEntityPacket(PacketCommand packet, EntityWorld.DecodedPacket? decoded)
+    {
         Vec3? camera = packet.Type == DemoCommandType.Packet
             ? packet.Info.EffectiveViewOrigin
             : null;
         var mark = Profiler.Now();
-        var changes = _entities.ApplyPacket(packet.Tick, packet.Payload, camera);
-        Profiler.Add("ent:apply_packet", mark);
-        mark = Profiler.Now();
+        var changes = decoded is null
+            ? _entities.ApplyPacket(packet.Tick, packet.Payload, camera)
+            : _entities.ApplyDecoded(packet.Tick, decoded, camera);
+        var resolved = new List<(EntitySnapshot? Snapshot, string? Name)>();
         foreach (var change in changes)
+        {
+            if (change is EntitySpawnChange spawn)
+            {
+                var snapshot = _entities.Snapshot(spawn.Entity);
+                resolved.Add((snapshot, spawn.IsPlayer ? NameOf(snapshot?.ActiveWeapon) : null));
+            }
+            else if (change is EntityWeaponChange { Name: null } weapon)
+            {
+                resolved.Add((null, NameOf(weapon.Weapon)));
+            }
+        }
+
+        Profiler.Add("ent:apply_packet", mark);
+        return new AppliedEntityPacket(changes, resolved);
+    }
+
+    /// <summary>Turns a packet's entity changes into events.</summary>
+    private void ConvertEntityChanges(AppliedEntityPacket applied, List<GameEvent> target)
+    {
+        var mark = Profiler.Now();
+        var next = 0;
+        foreach (var change in applied.Changes)
         {
             switch (change)
             {
                 case EntitySpawnChange spawn:
                     _entityClass[spawn.Entity] = spawn.ClassName;
-                    var snap = _entities.Snapshot(spawn.Entity);
-                    _events.Add(new SpawnEvent(
+                    var (snap, heldName) = applied.Resolved[next++];
+                    target.Add(new SpawnEvent(
                         spawn.Tick,
                         spawn.Entity,
                         spawn.ClassName,
@@ -782,7 +1274,7 @@ public sealed class EventCollector
                         GmodString3: snap?.GmodString3,
                         Origin: snap?.Origin,
                         Health: snap?.Health,
-                        HeldWeapon: spawn.IsPlayer ? NameOf(snap?.ActiveWeapon) : null,
+                        HeldWeapon: heldName,
                         Angles: snap?.Angles,
                         Skin: snap?.Skin,
                         Body: snap?.Body));
@@ -790,13 +1282,13 @@ public sealed class EventCollector
                 case EntityRemoveChange remove:
                     _entityClass.Remove(remove.Entity);
                     _lastHeldWeapon.Remove(remove.Entity);
-                    _events.Add(new RemoveEvent(remove.Tick, remove.Entity, remove.Deleted));
+                    target.Add(new RemoveEvent(remove.Tick, remove.Entity, remove.Deleted));
                     break;
                 case EntityOriginChange origin:
-                    _events.Add(new MoveEvent(origin.Tick, origin.Entity, origin.Origin));
+                    target.Add(new MoveEvent(origin.Tick, origin.Entity, origin.Origin));
                     break;
                 case EntityEyeChange eye:
-                    _events.Add(new LookEvent(eye.Tick, eye.Entity, eye.EyeAngles));
+                    target.Add(new LookEvent(eye.Tick, eye.Entity, eye.EyeAngles));
                     break;
                 case EntityAnglesChange angles:
                     if (!string.Equals(
@@ -804,15 +1296,15 @@ public sealed class EventCollector
                             "player",
                             StringComparison.OrdinalIgnoreCase))
                     {
-                        _events.Add(new LookEvent(angles.Tick, angles.Entity, angles.Angles));
+                        target.Add(new LookEvent(angles.Tick, angles.Entity, angles.Angles));
                     }
 
                     break;
                 case EntityAnimChange anim:
-                    _events.Add(new AnimEvent(anim.Tick, anim.Entity, anim.Sequence, anim.Cycle, anim.PlaybackRate));
+                    target.Add(new AnimEvent(anim.Tick, anim.Entity, anim.Sequence, anim.Cycle, anim.PlaybackRate));
                     break;
                 case EntityStateChange state:
-                    _events.Add(new StateEvent(
+                    target.Add(new StateEvent(
                         state.Tick,
                         state.Entity,
                         state.Health,
@@ -824,26 +1316,29 @@ public sealed class EventCollector
                         state.Body));
                     break;
                 case EntityWeaponChange weapon:
+                {
+                    var name = weapon.Name ?? applied.Resolved[next++].Name;
                     if (_lastHeldWeapon.TryGetValue(weapon.Entity, out var held) && held == weapon.Weapon)
                     {
                         break;
                     }
 
                     _lastHeldWeapon[weapon.Entity] = weapon.Weapon;
-                    _events.Add(new WeaponEvent(weapon.Tick, weapon.Entity, weapon.Weapon, weapon.Name ?? NameOf(weapon.Weapon)));
+                    target.Add(new WeaponEvent(weapon.Tick, weapon.Entity, weapon.Weapon, name));
                     break;
+                }
                 case EntityOwnerChange owner:
-                    _events.Add(new OwnerEvent(owner.Tick, owner.Entity, owner.Owner, owner.Name));
+                    target.Add(new OwnerEvent(owner.Tick, owner.Entity, owner.Owner, owner.Name));
                     break;
                 case EntityVehicleChange vehicle:
-                    _events.Add(new PlayerVehicleEvent(
+                    target.Add(new PlayerVehicleEvent(
                         vehicle.Tick, vehicle.Entity, vehicle.Vehicle, vehicle.Parent));
                     break;
                 case EntityDoorChange door:
-                    _events.Add(new DoorEvent(door.Tick, door.Entity, door.Origin, door.DoorState, null, door.Hidden));
+                    target.Add(new DoorEvent(door.Tick, door.Entity, door.Origin, door.DoorState, null, door.Hidden));
                     break;
                 case EntityVisibilityChange visibility:
-                    _events.Add(new VisibilityEvent(visibility.Tick,visibility.Entity,visibility.Hidden));
+                    target.Add(new VisibilityEvent(visibility.Tick,visibility.Entity,visibility.Hidden));
                     break;
             }
         }

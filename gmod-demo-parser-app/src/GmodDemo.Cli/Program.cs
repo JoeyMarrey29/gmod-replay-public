@@ -1897,7 +1897,10 @@ internal static partial class Program
 
         outputPath ??= CliReport.Current?.OutputPath ?? Path.ChangeExtension(Path.GetFullPath(path), ".json");
 
-        using var output = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16);
+        using var file = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16);
+        // The document is written to disk on another thread while the export goes on; it is
+        // complete once this method returns and the stream is disposed.
+        using var output = new BackgroundWriteStream(file);
         using var reader = DemoReader.Open(path);
         var exporter = new JsonExporter(includeCommands, includeRaw, maxCommands, indent);
         var summary = exporter.Write(

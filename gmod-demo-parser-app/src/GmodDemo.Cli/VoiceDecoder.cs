@@ -111,7 +111,7 @@ public static class VoiceDecoder
         var count = decoder.Decode(packet, buffer, Math.Max(frame, 960), false);
         if (count > 0)
         {
-            samples.AddRange(buffer.AsSpan(0, count).ToArray());
+            samples.AddRange(buffer.AsSpan(0, count));
         }
     }
 
@@ -128,7 +128,7 @@ public static class VoiceDecoder
             var count = decoder.Decode([], buffer.AsSpan(0, frame), frame, false);
             if (count > 0)
             {
-                samples.AddRange(buffer.AsSpan(0, count).ToArray());
+                samples.AddRange(buffer.AsSpan(0, count));
             }
         }
     }

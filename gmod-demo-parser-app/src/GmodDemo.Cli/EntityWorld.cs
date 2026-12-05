@@ -1,5 +1,86 @@
 namespace GmodDemo.Parser;
 
+/// <summary>Bits of <see cref="PropKind"/> sets, one bit per kind.</summary>
+internal static class KindMask
+{
+    public static ulong Bit(PropKind kind) => 1UL << (int)kind;
+
+    public static readonly ulong Origin =
+        Bit(PropKind.Origin) | Bit(PropKind.OriginX) | Bit(PropKind.OriginY) | Bit(PropKind.OriginZ);
+
+    public static readonly ulong Rotation =
+        Bit(PropKind.Rotation) | Bit(PropKind.RotationX) | Bit(PropKind.RotationY) | Bit(PropKind.RotationZ);
+
+    public static readonly ulong Eye =
+        Bit(PropKind.EyeAngles) | Bit(PropKind.EyeAnglesX) | Bit(PropKind.EyeAnglesY) | Bit(PropKind.EyeAnglesZ);
+
+    public static readonly ulong Anim =
+        Bit(PropKind.Sequence) | Bit(PropKind.Cycle) | Bit(PropKind.PlaybackRate);
+
+    public static readonly ulong State =
+        Bit(PropKind.Health) | Bit(PropKind.LifeState) | Bit(PropKind.Flags) | Bit(PropKind.TeamNum)
+        | Bit(PropKind.ModelIndex) | Bit(PropKind.Skin) | Bit(PropKind.Body);
+
+    public static readonly ulong Name = Bit(PropKind.ScriptName);
+
+    public static readonly ulong Owner =
+        Bit(PropKind.OwnerEntity) | Bit(PropKind.Owner) | Bit(PropKind.Player);
+
+    public static readonly ulong Weapon = Bit(PropKind.ActiveWeapon);
+
+    public static readonly ulong Door = Bit(PropKind.DoorState) | Bit(PropKind.Effects);
+}
+
+/// <summary>A map from entity index to a value, held in an array (indices are small).</summary>
+internal sealed class EntitySlots<T>(int size)
+    where T : class
+{
+    private readonly T?[] _slots = new T?[size];
+
+    public T this[int index]
+    {
+        get => _slots[index] ?? throw new KeyNotFoundException($"no entity {index}");
+        set => _slots[index] = value;
+    }
+
+    public bool TryGetValue(int index, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out T? value)
+    {
+        value = (uint)index < (uint)_slots.Length ? _slots[index] : null;
+        return value is not null;
+    }
+
+    public bool ContainsKey(int index) => (uint)index < (uint)_slots.Length && _slots[index] is not null;
+
+    public void Remove(int index)
+    {
+        if ((uint)index < (uint)_slots.Length)
+        {
+            _slots[index] = null;
+        }
+    }
+
+    public void Clear() => Array.Clear(_slots);
+}
+
+/// <summary>A set of entity indices, held in an array.</summary>
+internal sealed class EntityFlags(int size)
+{
+    private readonly bool[] _flags = new bool[size];
+
+    public void Add(int index) => _flags[index] = true;
+
+    public bool Remove(int index)
+    {
+        if ((uint)index >= (uint)_flags.Length || !_flags[index])
+        {
+            return false;
+        }
+
+        _flags[index] = false;
+        return true;
+    }
+}
+
 public readonly record struct PacketEntitiesHeader(
     int MaxEntries,
     bool IsDelta,
@@ -168,8 +249,8 @@ public sealed class EntityWorld
     private static readonly string? DumpClass = Environment.GetEnvironmentVariable("GMODDEM_DUMP_CLASS");
 
     private readonly NetMessageWalker _walker = new();
-    private readonly Dictionary<int, LiveEntity> _entities = [];
-    private readonly HashSet<int> _dormant = [];
+    private readonly EntitySlots<LiveEntity> _entities = new(1 << NetMessageLayout.MaxEdictBits);
+    private readonly EntityFlags _dormant = new(1 << NetMessageLayout.MaxEdictBits);
     private readonly Dictionary<int, int> _entityToPlayerId = [];
     private DataTableSet? _tables;
     private int _classBits;
@@ -181,6 +262,37 @@ public sealed class EntityWorld
     public IReadOnlyDictionary<int, byte[]> InstanceBaselines { get; set; } = new Dictionary<int, byte[]>();
     private readonly Dictionary<int, (byte[] Data, List<(FlattenedProp Prop, PropValue Value)> Props)>
         _classBaselines = [];
+
+    // The state each baseline leaves on a fresh entity, built once per baseline list.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<
+        List<(FlattenedProp Prop, PropValue Value)>, LiveEntity> _baselineTemplates = new();
+
+    // Delta updates are read into one reused list: nothing keeps them past the update.
+    // Which class each entity index holds, as the reading side sees it: deltas are read with
+    // it, before (or while) the entity itself is updated.
+    private readonly ServerClass?[] _indexClass = new ServerClass?[1 << NetMessageLayout.MaxEdictBits];
+    private readonly DecodedPacket _syncDecoded = new();
+    private readonly System.Collections.Concurrent.ConcurrentBag<DecodedPacket> _decodedPool = [];
+
+    private LiveEntity BaselineTemplate(
+        List<(FlattenedProp Prop, PropValue Value)> baseline, int classId, ServerClass serverClass)
+    {
+        if (!_baselineTemplates.TryGetValue(baseline, out var template) || template.Class != serverClass)
+        {
+            template = new LiveEntity(-1, classId, 0, serverClass);
+            if (serverClass.IsPlayer)
+            {
+                template.SetFlags(0);
+                template.SetLifeState(0);
+            }
+
+            template.TemplateKinds = template.Apply(baseline);
+            template.ContendedBaseline = ContendedOf(new PropUpdates(null, baseline), serverClass.ContendedKinds);
+            _baselineTemplates.AddOrUpdate(baseline, template);
+        }
+
+        return template;
+    }
 
     /// <summary>Team number changes per player entity, from the scoreboard entity.</summary>
     public List<TeamEntry> TeamHistory { get; } = [];
@@ -221,9 +333,75 @@ public sealed class EntityWorld
     private readonly Dictionary<int, RagdollState> _ragdolls = [];
 
     // Entering entities are delta-encoded against these per-entity baseline snapshots,
-    // not their last live state. Two slots, switched by the packet header.
-    private readonly Dictionary<int, (int ClassId, List<(FlattenedProp Prop, PropValue Value)> Props)>[]
-        _baselineEntities = [[], []];
+    // not their last live state. Two slots, switched by the packet header, indexed by entity.
+    // A baseline update copies one slot over the other, up to the highest index ever stored.
+    private readonly EntityBaseline?[][] _baselineEntities =
+        [new EntityBaseline?[1 << NetMessageLayout.MaxEdictBits], new EntityBaseline?[1 << NetMessageLayout.MaxEdictBits]];
+    private int _baselineHighest = -1;
+
+    /// <summary>
+    /// An entering entity's properties kept as its baseline: the baseline it was sent against
+    /// and its delta, merged into one list only if another entity is ever sent against it.
+    /// </summary>
+    internal sealed class EntityBaseline(
+        int classId,
+        EntityBaseline? source,
+        List<(FlattenedProp Prop, PropValue Value)>? classBaseline,
+        List<(FlattenedProp Prop, PropValue Value)> delta)
+    {
+        private List<(FlattenedProp Prop, PropValue Value)>? _merged;
+
+        public int ClassId { get; } = classId;
+
+        /// <summary>Its properties of the class's contended kinds (set when it is read).</summary>
+        public List<(FlattenedProp Prop, PropValue Value)> Contended { get; init; } = [];
+
+        /// <summary>
+        /// The state its properties leave on a fresh entity: the entering entity's own state once
+        /// applied (set by the applying side, before any entity entering against it is applied).
+        /// </summary>
+        public LiveEntity? Template { get; set; }
+
+        /// <summary>
+        /// Its properties: the delta its entity entered with merged over the baseline that was
+        /// sent against (another entity baseline, a class baseline or none). Merged only when
+        /// read, down a chain of entity baselines not read yet, without recursing. Either side
+        /// may read it; a list once made is never changed, so two making it make the same.
+        /// </summary>
+        public List<(FlattenedProp Prop, PropValue Value)> Props
+        {
+            get
+            {
+                if (_merged is { } merged)
+                {
+                    return merged;
+                }
+
+                var chain = new List<EntityBaseline>();
+                for (var b = this; ; b = b._source!)
+                {
+                    chain.Add(b);
+                    if (b._source is null || b._source._merged is not null)
+                    {
+                        break;
+                    }
+                }
+
+                for (var i = chain.Count - 1; i >= 0; i--)
+                {
+                    var b = chain[i];
+                    var under = b._source is { } s ? s._merged : b._classBaseline;
+                    b._merged = new PropUpdates(under, b._delta).ToList();
+                }
+
+                return _merged!;
+            }
+        }
+
+        private readonly EntityBaseline? _source = source;
+        private readonly List<(FlattenedProp Prop, PropValue Value)>? _classBaseline = classBaseline;
+        private readonly List<(FlattenedProp Prop, PropValue Value)> _delta = delta;
+    }
 
     private readonly Dictionary<int, (int? Index, int Serial)> _lastActiveWeapon = [];
 
@@ -286,11 +464,76 @@ public sealed class EntityWorld
 
     public List<EntityChange> ApplyPacket(int tick, byte[] payload, Vec3? cameraOrigin)
     {
-        _lastCamera = cameraOrigin;
-        var changes = new List<EntityChange>();
+        DecodeInto(payload, _syncDecoded);
+        return ApplyDecoded(tick, _syncDecoded, cameraOrigin);
+    }
+
+    /// <summary>
+    /// One packet's entity updates, read and resolved against their baselines but not yet
+    /// applied to the live entities. Reading needs only the tables, the baselines and which
+    /// class each index holds, never the entities' state, so one packet can be read on one
+    /// thread while an earlier one is applied on another. Applying the records in order has the
+    /// same effect as reading and applying each update in turn.
+    /// </summary>
+    public sealed class DecodedPacket
+    {
+        internal readonly List<EntityRecord> Records = [];
+
+        // The delta properties of the packet's updates, each update a run of them.
+        internal readonly List<(FlattenedProp Prop, PropValue Value)> Props = [];
+
+        internal void Reset()
+        {
+            Records.Clear();
+            Props.Clear();
+        }
+    }
+
+    internal enum EntityOp : byte
+    {
+        Leave,
+        Enter,
+        Delta,
+        Delete,
+    }
+
+    /// <summary>
+    /// One update of a packet. An entering entity carries its class, serial, the baseline it was
+    /// sent against and its properties merged over it; a delta carries its run of properties.
+    /// </summary>
+    internal readonly record struct EntityRecord(
+        EntityOp Op,
+        int Index,
+        bool Deleted = false,
+        int ClassId = 0,
+        int Serial = 0,
+        ServerClass? Class = null,
+        List<(FlattenedProp Prop, PropValue Value)>? BaselineProps = null,
+        PropUpdates Props = default,
+        EntityBaseline? Source = null,
+        EntityBaseline? Created = null);
+
+    /// <summary>Reads a packet's entity updates without applying them (see <see cref="DecodedPacket"/>).</summary>
+    public DecodedPacket DecodePacket(byte[] payload)
+    {
+        var decoded = _decodedPool.TryTake(out var pooled) ? pooled : new DecodedPacket();
+        DecodeInto(payload, decoded);
+        return decoded;
+    }
+
+    /// <summary>Hands a packet back once applied, for its lists to be reused.</summary>
+    public void Recycle(DecodedPacket decoded)
+    {
+        decoded.Reset();
+        _decodedPool.Add(decoded);
+    }
+
+    private void DecodeInto(byte[] payload, DecodedPacket decoded)
+    {
+        decoded.Reset();
         if (_tables is null || _tables.Overflowed || _tables.Classes.Count == 0)
         {
-            return changes;
+            return;
         }
 
         var mark = Profiler.Now();
@@ -303,7 +546,18 @@ public sealed class EntityWorld
                 continue;
             }
 
-            ApplyMessage(tick, payload, span.StartBit, cameraOrigin, changes);
+            DecodeMessage(payload, span.StartBit, decoded);
+        }
+    }
+
+    /// <summary>Applies a read packet's updates to the live entities, in order.</summary>
+    public List<EntityChange> ApplyDecoded(int tick, DecodedPacket decoded, Vec3? cameraOrigin)
+    {
+        _lastCamera = cameraOrigin;
+        var changes = new List<EntityChange>();
+        foreach (var record in decoded.Records)
+        {
+            ApplyRecord(tick, record, cameraOrigin, changes);
         }
 
         return changes;
@@ -443,6 +697,7 @@ public sealed class EntityWorld
                 if (enterPvs)
                 {
                     _entities[index] = new LiveEntity(index, serverClass.ClassId, 0, serverClass);
+                    _indexClass[index] = serverClass;
                     entered++;
                     lastClass = $"{serverClass.Name}#{index}";
                     recent.Add(lastClass);
@@ -471,6 +726,7 @@ public sealed class EntityWorld
         }
 
         _entities.Clear();
+        Array.Clear(_indexClass);
         ForceMode(mode);
         var walk = _walker.Walk(payload);
         foreach (var span in walk.Messages)
@@ -540,6 +796,7 @@ public sealed class EntityWorld
                 if (enterPvs)
                 {
                     _entities[index] = new LiveEntity(index, serverClass.ClassId, 0, serverClass);
+                    _indexClass[index] = serverClass;
                     entered++;
                 }
             }
@@ -807,7 +1064,7 @@ public sealed class EntityWorld
         return null;
     }
 
-    private void ApplyMessage(int tick, byte[] payload, int startBit, Vec3? camera, List<EntityChange> changes)
+    private void DecodeMessage(byte[] payload, int startBit, DecodedPacket decoded)
     {
         if (_mode == PropIndexMode.Unknown)
         {
@@ -827,7 +1084,7 @@ public sealed class EntityWorld
         }
 
         Stats.Packets++;
-        var ok = TryReadEntities(ref reader, header, apply: true, tick, camera, changes);
+        var ok = DecodeEntities(ref reader, header, decoded);
         var consumed = reader.BitsRead - header.DataStartBit;
         if (!ok || reader.IsOverflowed || consumed > header.LengthBits)
         {
@@ -868,23 +1125,23 @@ public sealed class EntityWorld
         return true;
     }
 
-    private bool TryReadEntities(
-        ref BitReader reader,
-        PacketEntitiesHeader header,
-        bool apply,
-        int tick,
-        Vec3? camera,
-        List<EntityChange>? changes)
+    /// <summary>
+    /// Reads a packet's updates into records, resolving entering entities against their
+    /// baselines. Returns false where the packet stops making sense; the records read before
+    /// that point are kept (and applied), as the engine keeps what it applied.
+    /// </summary>
+    private bool DecodeEntities(ref BitReader reader, PacketEntitiesHeader header, DecodedPacket decoded)
     {
+        var records = decoded.Records;
         var endBit = header.DataStartBit + header.LengthBits;
         var index = -1;
         // Entering entities are sent as a delta against the class baseline in use. A baseline
         // update promotes this packet's entering entities to the other slot (CopyEntityBaseline
         // first), so "weapon not sent" means "same as that baseline", which can be a real weapon.
         var baselineSlot = header.Baseline ? 1 : 0;
-        if (apply && header.UpdateBaseline)
+        if (header.UpdateBaseline)
         {
-            _baselineEntities[1 - baselineSlot] = new(_baselineEntities[baselineSlot]);
+            Array.Copy(_baselineEntities[baselineSlot], _baselineEntities[1 - baselineSlot], _baselineHighest + 1);
         }
         for (var i = 0; i < header.UpdatedEntries; i++)
         {
@@ -903,31 +1160,12 @@ public sealed class EntityWorld
             if (leavePvs)
             {
                 var deleted = reader.ReadOneBit() != 0;
-                if (apply)
+                if (deleted)
                 {
-                    // A deleted weapon (dropped, consumed, unequipped) is gone from every
-                    // inventory; one that merely left view is still owned.
-                    if (deleted && _entities.TryGetValue(index, out var removed)
-                        && removed.Class.Name.StartsWith("CWeapon", StringComparison.Ordinal))
-                    {
-                        WeaponLog.Add(new WeaponLogEntry(tick, "gone", index, null, 0, removed.Serial));
-                    }
-
-                    Fires.Remove(tick, index);
-                    if (deleted)
-                    {
-                        RemoveEntity(index);
-                    }
-                    else
-                    {
-                        // Leaving PVS makes the client entity dormant, not deleted. A later
-                        // delta can reference a frame where it was still visible.
-                        _dormant.Add(index);
-                    }
-                    changes?.Add(new EntityRemoveChange(tick, index, deleted));
-                    Stats.EntitiesLeft++;
+                    _indexClass[index] = null;
                 }
 
+                records.Add(new EntityRecord(EntityOp.Leave, index, Deleted: deleted));
                 continue;
             }
 
@@ -947,124 +1185,79 @@ public sealed class EntityWorld
                     return false;
                 }
 
-                var mark = Profiler.Now();
+                var mark = Profiler.DetailNow();
                 if (!TryReadProps(ref reader, serverClass, endBit, out var updates))
                 {
                     return false;
                 }
-                Profiler.Add("ent:read_props", mark);
+                Profiler.AddDetail("ent:read_props", mark);
 
-                if (apply)
+                mark = Profiler.DetailNow();
+                List<(FlattenedProp Prop, PropValue Value)>? baselineProps = null;
+                EntityBaseline? source = null;
+                if (_baselineEntities[baselineSlot][index] is { } baselineEntity
+                    && baselineEntity.ClassId == classId)
                 {
-                    mark = Profiler.Now();
-                    int? previousHeld = _entities.TryGetValue(index, out var previous)
-                        ? previous.LastEmittedWeapon
-                        : null;
-                    if (previous is not null && previous.Serial != serial && previous.IsWeapon)
-                    {
-                        WeaponLog.Add(new WeaponLogEntry(tick, "gone", index, null, 0, previous.Serial));
-                    }
-                    List<(FlattenedProp Prop, PropValue Value)>? baselineProps = null;
-                    if (_baselineEntities[baselineSlot].TryGetValue(index, out var baselineEntity)
-                        && baselineEntity.ClassId == classId)
-                    {
-                        baselineProps = baselineEntity.Props;
-                    }
-                    else if (InstanceBaselines.TryGetValue(classId, out var baselineData))
-                    {
-                        if (!_classBaselines.TryGetValue(classId, out var cached)
-                            || !ReferenceEquals(cached.Data, baselineData))
-                        {
-                            var baselineReader = new BitReader(baselineData);
-                            if (!TryReadProps(ref baselineReader, serverClass, baselineData.Length * 8, out var decoded))
-                                throw new InvalidDataException($"Could not decode instance baseline for {serverClass.Name} ({classId}).");
-                            cached = (baselineData, decoded);
-                            _classBaselines[classId] = cached;
-                        }
-                        baselineProps = cached.Props;
-                    }
-                    if (baselineProps is not null)
-                    {
-                        updates = MergeByIndex(baselineProps, updates);
-                    }
-                    Profiler.Add("ent:baseline", mark);
-                    mark = Profiler.Now();
-                    var live = new LiveEntity(index, classId, serial, serverClass);
-                    if (serverClass.IsPlayer)
-                    {
-                        live.SetFlags(0);
-                        live.SetLifeState(0);
-                    }
-                    live.Apply(updates);
-                    Profiler.Add("ent:apply", mark);
-
-                    if (header.UpdateBaseline)
-                    {
-                        _baselineEntities[1 - baselineSlot][index] = (classId, updates);
-                    }
-
-                    live.LastEmittedWeapon = previousHeld;
-                    if (previous is not null && previous.Serial != serial) Fires.Remove(tick,index);
-                    _entities[index] = live;
-                    _dormant.Remove(index);
-                    changes?.Add(new EntitySpawnChange(
-                        tick,
-                        index,
-                        serverClass.Name,
-                        serverClass.IsPlayer,
-                        classId,
-                        serial,
-                        live.DisplayName,
-                        live.EffectiveOwner,
-                        live.IsWeapon,
-                        live.IsDoor,
-                        live.IsVehicle));
-                    live.MarkSpawnLinks();
-                    mark = Profiler.Now();
-                    EmitInteresting(tick, live, updates, camera, changes, spawned: true);
-                    Profiler.Add("ent:emit", mark);
-                    Stats.EntitiesEntered++;
+                    // Its properties are merged only if the applying side reads them.
+                    source = baselineEntity;
                 }
+                else if (InstanceBaselines.TryGetValue(classId, out var baselineData))
+                {
+                    if (!_classBaselines.TryGetValue(classId, out var cached)
+                        || !ReferenceEquals(cached.Data, baselineData))
+                    {
+                        var baselineReader = new BitReader(baselineData);
+                        if (!TryReadProps(ref baselineReader, serverClass, baselineData.Length * 8, out var baselineDecoded))
+                            throw new InvalidDataException($"Could not decode instance baseline for {serverClass.Name} ({classId}).");
+                        cached = (baselineData, baselineDecoded);
+                        _classBaselines[classId] = cached;
+                    }
+                    baselineProps = cached.Props;
+                }
+                Profiler.CountDetail("ent:enters");
+                Profiler.CountDetail("ent:enter_delta_props", updates.Count);
+                Profiler.CountDetail(baselineProps is null && source is null ? "ent:enter_no_baseline"
+                    : serverClass.ApplyOrderFree ? "ent:enter_template" : "ent:enter_merge");
+                var entered = new PropUpdates(baselineProps, updates);
+                EntityBaseline? created = null;
+                if (header.UpdateBaseline)
+                {
+                    created = new EntityBaseline(classId, source, baselineProps, updates)
+                    {
+                        Contended = ContendedOf(
+                            new PropUpdates(
+                                source?.Contended ?? (baselineProps is null ? null : ClassContended(baselineProps, serverClass)),
+                                updates),
+                            serverClass.ContendedKinds),
+                    };
+                    _baselineEntities[1 - baselineSlot][index] = created;
+                    _baselineHighest = Math.Max(_baselineHighest, index);
+                }
+                Profiler.AddDetail("ent:baseline", mark);
 
+                _indexClass[index] = serverClass;
+                records.Add(new EntityRecord(
+                    EntityOp.Enter, index, ClassId: classId, Serial: serial, Class: serverClass,
+                    BaselineProps: baselineProps, Props: entered, Source: source, Created: created));
                 continue;
             }
 
-            if (!apply)
-            {
-                // Scoring runs without entity state. A full update is all enter-PVS, so a delta
-                // here means this candidate encoding is the wrong one.
-                return false;
-            }
-
-            if (!_entities.TryGetValue(index, out var existing))
+            if (_indexClass[index] is not { } existingClass)
             {
                 return false;
             }
 
-            var deltaMark = Profiler.Now();
-            if (!TryReadProps(ref reader, existing.Class, endBit, out var delta))
+            var deltaMark = Profiler.DetailNow();
+            var props = decoded.Props;
+            var start = props.Count;
+            if (!TryReadPropsInto(ref reader, existingClass, endBit, props))
             {
                 return false;
             }
-            Profiler.Add("ent:read_props", deltaMark);
-
-            if (apply)
-            {
-                deltaMark = Profiler.Now();
-                existing.Apply(delta);
-                Profiler.Add("ent:apply", deltaMark);
-                var reappeared = _dormant.Remove(index);
-                if (reappeared)
-                {
-                    changes?.Add(new EntitySpawnChange(
-                        tick, index, existing.Class.Name, existing.Class.IsPlayer,
-                        existing.ClassId, existing.Serial, existing.DisplayName, existing.EffectiveOwner,
-                        existing.IsWeapon, existing.IsDoor, existing.IsVehicle));
-                }
-                deltaMark = Profiler.Now();
-                EmitInteresting(tick, existing, delta, camera, changes, spawned: reappeared);
-                Profiler.Add("ent:emit", deltaMark);
-            }
+            Profiler.AddDetail("ent:read_props", deltaMark);
+            Profiler.CountDetail("ent:deltas");
+            Profiler.CountDetail("ent:delta_props", props.Count - start);
+            records.Add(new EntityRecord(EntityOp.Delta, index, Props: new PropUpdates(null, props, start, props.Count - start)));
         }
 
         // Dormant entities can be deleted without appearing in UpdatedEntries.
@@ -1080,54 +1273,238 @@ public sealed class EntityWorld
                 removed.Add((int)reader.ReadUBitLong(NetMessageLayout.MaxEdictBits));
             }
 
-            if (apply)
+            foreach (var entityIndex in removed)
             {
-                foreach (var entityIndex in removed)
-                {
-                    if (_entities.TryGetValue(entityIndex, out var entity) && entity.IsWeapon)
-                    {
-                        WeaponLog.Add(new WeaponLogEntry(tick, "gone", entityIndex, null, 0, entity.Serial));
-                    }
-                    Fires.Remove(tick, entityIndex);
-                    RemoveEntity(entityIndex);
-                    changes?.Add(new EntityRemoveChange(tick, entityIndex, true));
-                    Stats.EntitiesLeft++;
-                }
+                _indexClass[entityIndex] = null;
+                records.Add(new EntityRecord(EntityOp.Delete, entityIndex));
             }
         }
 
         return !reader.IsOverflowed && reader.BitsRead <= endBit;
     }
 
-    /// <summary>
-    /// The baseline with the delta's values written over it. Both lists are in field-index
-    /// order (field indices are delta-encoded upwards), so this is one pass.
-    /// </summary>
-    private static List<(FlattenedProp Prop, PropValue Value)> MergeByIndex(
-        List<(FlattenedProp Prop, PropValue Value)> baseline,
-        List<(FlattenedProp Prop, PropValue Value)> delta)
+    private void ApplyRecord(int tick, EntityRecord record, Vec3? camera, List<EntityChange>? changes)
     {
-        var merged = new List<(FlattenedProp Prop, PropValue Value)>(baseline.Count + delta.Count);
-        var b = 0;
-        var d = 0;
-        while (b < baseline.Count || d < delta.Count)
+        var index = record.Index;
+        switch (record.Op)
         {
-            if (d >= delta.Count || (b < baseline.Count && baseline[b].Prop.Index < delta[d].Prop.Index))
+            case EntityOp.Leave:
             {
-                merged.Add(baseline[b++]);
-            }
-            else
-            {
-                if (b < baseline.Count && baseline[b].Prop.Index == delta[d].Prop.Index)
+                var deleted = record.Deleted;
+                // A deleted weapon (dropped, consumed, unequipped) is gone from every
+                // inventory; one that merely left view is still owned.
+                if (deleted && _entities.TryGetValue(index, out var removed)
+                    && removed.Class.Name.StartsWith("CWeapon", StringComparison.Ordinal))
                 {
-                    b++;
+                    WeaponLog.Add(new WeaponLogEntry(tick, "gone", index, null, 0, removed.Serial));
                 }
 
-                merged.Add(delta[d++]);
+                Fires.Remove(tick, index);
+                if (deleted)
+                {
+                    RemoveEntity(index);
+                }
+                else
+                {
+                    // Leaving PVS makes the client entity dormant, not deleted. A later
+                    // delta can reference a frame where it was still visible.
+                    _dormant.Add(index);
+                }
+                changes?.Add(new EntityRemoveChange(tick, index, deleted));
+                Stats.EntitiesLeft++;
+                break;
+            }
+
+            case EntityOp.Enter:
+            {
+                var classId = record.ClassId;
+                var serial = record.Serial;
+                var serverClass = record.Class!;
+                var baselineProps = record.BaselineProps;
+                var entered = record.Props;
+                var mark = Profiler.DetailNow();
+                int? previousHeld = _entities.TryGetValue(index, out var previous)
+                    ? previous.LastEmittedWeapon
+                    : null;
+                if (previous is not null && previous.Serial != serial && previous.IsWeapon)
+                {
+                    WeaponLog.Add(new WeaponLogEntry(tick, "gone", index, null, 0, previous.Serial));
+                }
+                var live = new LiveEntity(index, classId, serial, serverClass);
+                ulong kinds;
+                if (baselineProps is not null || record.Source is not null)
+                {
+                    // The baseline's state (kept with an entity baseline, or applied once per
+                    // class baseline) is copied and the delta applied over it. A field two of the
+                    // class's properties write (a player's two origins, an animated entity's
+                    // layer cycles) ends with the later of them in index order, so when the delta
+                    // writes one, those fields are applied in order on a fresh entity from the
+                    // baseline's properties that write them merged with the delta, and copied.
+                    LiveEntity template;
+                    List<(FlattenedProp Prop, PropValue Value)> contendedBaseline;
+                    if (record.Source?.Template is { } kept && kept.Class == serverClass)
+                    {
+                        template = kept;
+                        contendedBaseline = record.Source.Contended;
+                    }
+                    else
+                    {
+                        template = BaselineTemplate(baselineProps ?? record.Source!.Props, classId, serverClass);
+                        contendedBaseline = template.ContendedBaseline;
+                    }
+
+                    live.CopyNetworkedFrom(template);
+                    var deltaKinds = live.Apply(entered.Delta);
+                    kinds = template.TemplateKinds | deltaKinds;
+                    if ((deltaKinds & serverClass.ContendedKinds) != 0)
+                    {
+                        var shared = new LiveEntity(index, classId, serial, serverClass);
+                        if (serverClass.IsPlayer)
+                        {
+                            shared.SetFlags(0);
+                            shared.SetLifeState(0);
+                        }
+
+                        shared.Apply(new PropUpdates(contendedBaseline, entered.Delta));
+                        live.CopyFields(shared, serverClass.ContendedKinds);
+                    }
+                }
+                else
+                {
+                    // A field written by two of the class's properties (a player's two
+                    // origins, an animated entity's layer cycles) ends with the later one,
+                    // so the merged view is applied in index order.
+                    if (serverClass.IsPlayer)
+                    {
+                        live.SetFlags(0);
+                        live.SetLifeState(0);
+                    }
+                    kinds = live.Apply(entered);
+                }
+                Profiler.AddDetail("ent:apply", mark);
+
+                if (record.Created is { } created)
+                {
+                    var state = new LiveEntity(-1, classId, 0, serverClass);
+                    state.CopyNetworkedFrom(live);
+                    state.TemplateKinds = kinds;
+                    created.Template = state;
+                }
+
+                live.LastEmittedWeapon = previousHeld;
+                if (previous is not null && previous.Serial != serial) Fires.Remove(tick,index);
+                _entities[index] = live;
+                _dormant.Remove(index);
+                changes?.Add(new EntitySpawnChange(
+                    tick,
+                    index,
+                    serverClass.Name,
+                    serverClass.IsPlayer,
+                    classId,
+                    serial,
+                    live.DisplayName,
+                    live.EffectiveOwner,
+                    live.IsWeapon,
+                    live.IsDoor,
+                    live.IsVehicle));
+                live.MarkSpawnLinks();
+                mark = Profiler.DetailNow();
+                // Of the merged view, only some classes read more than the delta.
+                if (record.Source is { } sourceBaseline
+                    && (serverClass.IsCWeapon || serverClass.IsViewModel || serverClass.IsRagdoll
+                        || serverClass.IsVehicle || serverClass.IsPlayerResource || DumpClass is { Length: > 0 }))
+                {
+                    entered = new PropUpdates(sourceBaseline.Props, entered.Delta);
+                }
+
+                EmitInteresting(tick, live, entered, camera, changes, spawned: true, kinds);
+                Profiler.AddDetail("ent:emit", mark);
+                Stats.EntitiesEntered++;
+                break;
+            }
+
+            case EntityOp.Delta:
+            {
+                var existing = _entities[index];
+                var delta = record.Props;
+                var deltaMark = Profiler.DetailNow();
+                var deltaKinds = existing.Apply(delta);
+                Profiler.AddDetail("ent:apply", deltaMark);
+                var reappeared = _dormant.Remove(index);
+                if (reappeared)
+                {
+                    changes?.Add(new EntitySpawnChange(
+                        tick, index, existing.Class.Name, existing.Class.IsPlayer,
+                        existing.ClassId, existing.Serial, existing.DisplayName, existing.EffectiveOwner,
+                        existing.IsWeapon, existing.IsDoor, existing.IsVehicle));
+                }
+                deltaMark = Profiler.DetailNow();
+                EmitInteresting(tick, existing, delta, camera, changes, spawned: reappeared, deltaKinds);
+                Profiler.AddDetail("ent:emit", deltaMark);
+                break;
+            }
+
+            case EntityOp.Delete:
+            {
+                if (_entities.TryGetValue(index, out var entity) && entity.IsWeapon)
+                {
+                    WeaponLog.Add(new WeaponLogEntry(tick, "gone", index, null, 0, entity.Serial));
+                }
+                Fires.Remove(tick, index);
+                RemoveEntity(index);
+                changes?.Add(new EntityRemoveChange(tick, index, true));
+                Stats.EntitiesLeft++;
+                break;
+            }
+        }
+    }
+
+    // Reading side: the contended properties of each class baseline list.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<
+        List<(FlattenedProp Prop, PropValue Value)>, List<(FlattenedProp Prop, PropValue Value)>> _classContended = new();
+
+    private List<(FlattenedProp Prop, PropValue Value)> ClassContended(
+        List<(FlattenedProp Prop, PropValue Value)> baseline, ServerClass serverClass)
+    {
+        if (!_classContended.TryGetValue(baseline, out var contended))
+        {
+            contended = ContendedOf(new PropUpdates(null, baseline), serverClass.ContendedKinds);
+            _classContended.AddOrUpdate(baseline, contended);
+        }
+
+        return contended;
+    }
+
+    private static List<(FlattenedProp Prop, PropValue Value)> ContendedOf(PropUpdates props, ulong contended)
+    {
+        var list = new List<(FlattenedProp Prop, PropValue Value)>();
+        if (contended == 0)
+        {
+            return list;
+        }
+
+        foreach (var entry in props)
+        {
+            if ((contended & (1UL << (int)entry.Prop.Kind)) != 0)
+            {
+                list.Add(entry);
             }
         }
 
-        return merged;
+        return list;
+    }
+
+    // The kinds of the delta's properties (the part of an entering update not from its baseline).
+    private static ulong KindsOf(PropUpdates entered)
+    {
+        var kinds = 0UL;
+        var delta = entered.Delta;
+        for (var i = 0; i < delta.Count; i++)
+        {
+            kinds |= 1UL << (int)delta[i].Prop.Kind;
+        }
+
+        return kinds;
     }
 
     private void RemoveEntity(int index)
@@ -1144,6 +1521,15 @@ public sealed class EntityWorld
         out List<(FlattenedProp Prop, PropValue Value)> updates)
     {
         updates = [];
+        return TryReadPropsInto(ref reader, serverClass, endBit, updates);
+    }
+
+    private bool TryReadPropsInto(
+        ref BitReader reader,
+        ServerClass serverClass,
+        int endBit,
+        List<(FlattenedProp Prop, PropValue Value)> updates)
+    {
         var last = -1;
         var flattened = serverClass.Flattened;
         var newWay = false;
@@ -1268,34 +1654,65 @@ public sealed class EntityWorld
 
     public FireTimeline Fires { get; } = new();
 
+    /// <summary>
+    /// The network string table <see cref="FireTimeline.ResolveClass"/> reads, as an identity:
+    /// a new table is a new object, so an entity's fire check is redone only when it changes.
+    /// </summary>
+    public object? ClassNamesVersion { get; set; }
+
+    private bool IsFire(LiveEntity entity)
+    {
+        var version = ClassNamesVersion;
+        if (version is null)
+        {
+            return (Fires.ResolveClass(entity.RealClassIndex) ?? entity.DisplayName) == "ent_fire";
+        }
+
+        if (!entity.FireKnown
+            || !ReferenceEquals(entity.FireVersion, version)
+            || entity.FireClass != entity.RealClassIndex
+            || !ReferenceEquals(entity.FireScript, entity.ScriptName))
+        {
+            entity.FireVersion = version;
+            entity.FireClass = entity.RealClassIndex;
+            entity.FireScript = entity.ScriptName;
+            entity.FireIs = (Fires.ResolveClass(entity.RealClassIndex) ?? entity.DisplayName) == "ent_fire";
+            entity.FireKnown = true;
+        }
+
+        return entity.FireIs;
+    }
+
     private void EmitInteresting(
         int tick,
         LiveEntity entity,
-        List<(FlattenedProp Prop, PropValue Value)> updates,
+        PropUpdates updates,
         Vec3? camera,
         List<EntityChange>? changes,
-        bool spawned)
+        bool spawned,
+        ulong kinds)
     {
         if (changes is null)
         {
             return;
         }
 
-        if ((Fires.ResolveClass(entity.RealClassIndex) ?? entity.DisplayName) == "ent_fire")
+        if (IsFire(entity))
             Fires.Observe(tick, entity.ToSnapshot());
 
-        var originChanged = false;
-        var anglesChanged = false;
-        var eyeChanged = false;
-        var animChanged = spawned && entity.Class.IsDynamicProp && entity.Sequence is not null;
-        var stateChanged = spawned && entity.Class.IsPlayer;
-        var nameChanged = false;
-        var ownerChanged = false;
+        var originChanged = (kinds & KindMask.Origin) != 0;
+        var anglesChanged = (kinds & KindMask.Rotation) != 0;
+        var eyeChanged = (kinds & KindMask.Eye) != 0;
+        var animChanged = (spawned && entity.Class.IsDynamicProp && entity.Sequence is not null)
+            || (kinds & KindMask.Anim) != 0;
+        var stateChanged = (spawned && entity.Class.IsPlayer) || (kinds & KindMask.State) != 0;
+        var nameChanged = (kinds & KindMask.Name) != 0;
+        var ownerChanged = (kinds & KindMask.Owner) != 0;
         var vehicleChanged = entity.Class.IsPlayer
             && (entity.LastEmittedVehicle != entity.Vehicle
                 || entity.LastEmittedParent != entity.Parent);
-        var weaponChanged = false;
-        var doorChanged = false;
+        var weaponChanged = (kinds & KindMask.Weapon) != 0;
+        var doorChanged = (kinds & KindMask.Door) != 0;
 
         if (DumpClass is { Length: > 0 } dumpClass
             && (string.Equals(entity.Class.Name, dumpClass, StringComparison.Ordinal)
@@ -1308,16 +1725,9 @@ public sealed class EntityWorld
             }
         }
 
-        if (entity.Class.IsPlayer)
+        if (entity.Class.IsPlayer && (kinds & KindMask.Bit(PropKind.TickBase)) != 0)
         {
-            foreach (var (tickProp, _) in updates)
-            {
-                if (tickProp.Kind == PropKind.TickBase)
-                {
-                    _tickBaseUpdates[entity.Index] = _tickBaseUpdates.GetValueOrDefault(entity.Index) + 1;
-                    break;
-                }
-            }
+            _tickBaseUpdates[entity.Index] = _tickBaseUpdates.GetValueOrDefault(entity.Index) + 1;
         }
 
         if (entity.Class.IsCWeapon)
@@ -1341,12 +1751,17 @@ public sealed class EntityWorld
 
             foreach (var (weaponProp, weaponValue) in updates)
             {
-                if (weaponProp.Table == "DT_WeaponSWEP" && weaponProp.Name == "m_strHoldType"
-                    && weaponValue is PropValue.String hold)
+                var weaponTag = weaponProp.WeaponTag;
+                if (weaponTag == WeaponPropTag.None)
+                {
+                    continue;
+                }
+
+                if (weaponTag == WeaponPropTag.HoldType && weaponValue is PropValue.String hold)
                 {
                     WeaponLog.Add(new WeaponLogEntry(tick, "hold", entity.Index, hold.Value, 0, entity.Serial));
                 }
-                else if (weaponProp.Name == "m_nMuzzleFlashParity" && weaponValue is PropValue.Int parity)
+                else if (weaponTag == WeaponPropTag.MuzzleFlashParity && weaponValue is PropValue.Int parity)
                 {
                     // The parity flips on every shot, so a change after the first value is a shot.
                     if (!spawned && _lastParity.TryGetValue(entity.Index, out var known)
@@ -1357,8 +1772,7 @@ public sealed class EntityWorld
 
                     _lastParity[entity.Index] = parity.Value;
                 }
-                else if (weaponProp.Name == "m_hOwner" && weaponProp.Table == "DT_BaseCombatWeapon"
-                    && weaponValue is PropValue.Int ownerHandle)
+                else if (weaponTag == WeaponPropTag.Owner && weaponValue is PropValue.Int ownerHandle)
                 {
                     // Who carries the weapon: owner entity index, or -1 when on nobody.
                     var ownerIndex = ownerHandle.Value == 8388607 || ownerHandle.Value < 0
@@ -1367,31 +1781,29 @@ public sealed class EntityWorld
                         tick, "owner", entity.Index,
                         ownerIndex.ToString(System.Globalization.CultureInfo.InvariantCulture), 0, entity.Serial));
                 }
-                else if (weaponProp.Name == "m_GMOD_String0" && weaponValue is PropValue.String attachments)
+                else if (weaponTag == WeaponPropTag.Attachments && weaponValue is PropValue.String attachments)
                 {
                     // The firearm base's AttachmentListString: comma separated attachment ids.
                     WeaponLog.Add(new WeaponLogEntry(tick, "attach", entity.Index, attachments.Value, 0, entity.Serial));
                 }
-                else if (weaponProp.Table == "m_GMOD_int" && weaponProp.Name == "001"
-                    && weaponValue is PropValue.Int grenadeState)
+                else if (weaponTag == WeaponPropTag.GrenadeState && weaponValue is PropValue.Int grenadeState)
                 {
                     // Grenade-base slot 1 follows weapon_idle_base's StateIndex. Only
                     // grenade view models may interpret it as pin/spoon/throw state.
                     WeaponLog.Add(new WeaponLogEntry(tick, "grenade", entity.Index,
                         grenadeState.Value.ToString(System.Globalization.CultureInfo.InvariantCulture), 0, entity.Serial));
                 }
-                else if (weaponProp.Table is "m_GMOD_float" or "m_GMOD_bool")
+                else if (weaponTag is WeaponPropTag.Aim or WeaponPropTag.Passive or WeaponPropTag.Reload)
                 {
                     // Lua NetworkVar slots of the Perpheads firearm base: float 4 IronSights
                     // (CurTime the sights went up, 0 when down), bool 0 Passive, bool 1
                     // Reloading. Other weapon bases use these slots for other things, so the
                     // viewer only reads them for firearms.
-                    var kind = (weaponProp.Table, weaponProp.Name) switch
+                    var kind = weaponTag switch
                     {
-                        ("m_GMOD_float", "004") => "aim",
-                        ("m_GMOD_bool", "000") => "passive",
-                        ("m_GMOD_bool", "001") => "reload",
-                        _ => null,
+                        WeaponPropTag.Aim => "aim",
+                        WeaponPropTag.Passive => "passive",
+                        _ => "reload",
                     };
                     var text = weaponValue switch
                     {
@@ -1418,22 +1830,27 @@ public sealed class EntityWorld
             var vmChanged = false;
             foreach (var (vmProp, vmValue) in updates)
             {
+                if (vmProp.ViewModelTag == ViewModelPropTag.None)
+                {
+                    continue;
+                }
+
                 var number = vmValue switch
                 {
                     PropValue.Int i => (long?)i.Value,
                     _ => null,
                 };
-                switch (vmProp.Name)
+                switch (vmProp.ViewModelTag)
                 {
-                    case "m_nModelIndex" when number is { } model: vm.Model = (int)model; vmChanged = true; break;
-                    case "m_nSequence" when number is { } sequence: vm.Sequence = (int)sequence; vmChanged = true; break;
-                    case "m_nViewModelIndex" when number is { } slot: vm.VmIndex = (int)slot; vmChanged = true; break;
-                    case "m_nNewSequenceParity" when number is { } parity: vm.NewSequenceParity = (int)parity; vmChanged = true; break;
-                    case "m_nAnimationParity" when number is { } parity: vm.AnimationParity = (int)parity; vmChanged = true; break;
-                    case "m_hWeapon" when number is { } weapon: vm.Weapon = (int)weapon; vmChanged = true; break;
-                    case "m_hOwner" when number is { } owner: vm.Owner = (int)owner; vmChanged = true; break;
-                    case "m_fEffects" when number is { } effects: vm.Effects = (int)effects; vmChanged = true; break;
-                    case "m_flPlaybackRate" when vmValue is PropValue.Float rate: vm.Rate = rate.Value; vmChanged = true; break;
+                    case ViewModelPropTag.ModelIndex when number is { } model: vm.Model = (int)model; vmChanged = true; break;
+                    case ViewModelPropTag.Sequence when number is { } sequence: vm.Sequence = (int)sequence; vmChanged = true; break;
+                    case ViewModelPropTag.ViewModelIndex when number is { } slot: vm.VmIndex = (int)slot; vmChanged = true; break;
+                    case ViewModelPropTag.NewSequenceParity when number is { } parity: vm.NewSequenceParity = (int)parity; vmChanged = true; break;
+                    case ViewModelPropTag.AnimationParity when number is { } parity: vm.AnimationParity = (int)parity; vmChanged = true; break;
+                    case ViewModelPropTag.Weapon when number is { } weapon: vm.Weapon = (int)weapon; vmChanged = true; break;
+                    case ViewModelPropTag.Owner when number is { } owner: vm.Owner = (int)owner; vmChanged = true; break;
+                    case ViewModelPropTag.Effects when number is { } effects: vm.Effects = (int)effects; vmChanged = true; break;
+                    case ViewModelPropTag.PlaybackRate when vmValue is PropValue.Float rate: vm.Rate = rate.Value; vmChanged = true; break;
                 }
             }
 
@@ -1464,23 +1881,13 @@ public sealed class EntityWorld
             var ragChanged = false;
             foreach (var (ragProp, ragValue) in updates)
             {
-                if (ragValue is not PropValue.Vector vector
-                    || (!ragProp.Name.StartsWith("m_ragPos", StringComparison.Ordinal)
-                        && !ragProp.Name.StartsWith("m_ragAngles", StringComparison.Ordinal)))
-                {
-                    continue;
-                }
-
-                var open = ragProp.Name.IndexOf('[');
-                var close = ragProp.Name.IndexOf(']');
-                if (open < 0 || close <= open
-                    || !int.TryParse(ragProp.Name.AsSpan(open + 1, close - open - 1).Trim(), out var boneIndex)
+                if (ragProp.RagdollBone is not { } boneIndex || ragValue is not PropValue.Vector vector
                     || boneIndex < 0 || boneIndex >= rag.Pos.Length)
                 {
                     continue;
                 }
 
-                if (ragProp.Name.StartsWith("m_ragPos", StringComparison.Ordinal))
+                if (ragProp.RagdollPosition)
                 {
                     rag.Pos[boneIndex] = vector.Value;
                 }
@@ -1516,8 +1923,7 @@ public sealed class EntityWorld
             var sent = new float?[PoseCount];
             foreach (var (poseProp, poseValue) in updates)
             {
-                if (poseProp.Table == "m_flPoseParameter" && poseValue is PropValue.Float poseFloat
-                    && int.TryParse(poseProp.Name, out var poseIndex) && poseIndex >= 0 && poseIndex < PoseCount)
+                if (poseProp.PoseIndex is var poseIndex and >= 0 and < PoseCount && poseValue is PropValue.Float poseFloat)
                 {
                     sent[poseIndex] = poseFloat.Value;
                 }
@@ -1552,8 +1958,7 @@ public sealed class EntityWorld
             // The scoreboard entity carries every player's team, indexed by player entity.
             foreach (var (resourceProp, resourceValue) in updates)
             {
-                if (resourceProp.Table != "m_iTeam"
-                    || !int.TryParse(resourceProp.Name, out var teamSlot)
+                if (resourceProp.TeamSlot is not { } teamSlot
                     || resourceValue is not PropValue.Int teamValue)
                 {
                     continue;
@@ -1565,60 +1970,6 @@ public sealed class EntityWorld
                     _lastTeam[teamSlot] = teamNumber;
                     TeamHistory.Add(new TeamEntry(tick, teamSlot, teamNumber));
                 }
-            }
-        }
-
-        foreach (var (prop, value) in updates)
-        {
-            switch (prop.Kind)
-            {
-                case PropKind.Origin:
-                case PropKind.OriginX:
-                case PropKind.OriginY:
-                case PropKind.OriginZ:
-                    originChanged = true;
-                    break;
-                case PropKind.Rotation:
-                case PropKind.RotationX:
-                case PropKind.RotationY:
-                case PropKind.RotationZ:
-                    anglesChanged = true;
-                    break;
-                case PropKind.EyeAngles:
-                case PropKind.EyeAnglesX:
-                case PropKind.EyeAnglesY:
-                case PropKind.EyeAnglesZ:
-                    eyeChanged = true;
-                    break;
-                case PropKind.Sequence:
-                case PropKind.Cycle:
-                case PropKind.PlaybackRate:
-                    animChanged = true;
-                    break;
-                case PropKind.Health:
-                case PropKind.LifeState:
-                case PropKind.Flags:
-                case PropKind.TeamNum:
-                case PropKind.ModelIndex:
-                case PropKind.Skin:
-                case PropKind.Body:
-                    stateChanged = true;
-                    break;
-                case PropKind.ScriptName:
-                    nameChanged = true;
-                    break;
-                case PropKind.OwnerEntity:
-                case PropKind.Owner:
-                case PropKind.Player:
-                    ownerChanged = true;
-                    break;
-                case PropKind.ActiveWeapon:
-                    weaponChanged = true;
-                    break;
-                case PropKind.DoorState:
-                case PropKind.Effects:
-                    doorChanged = true;
-                    break;
             }
         }
 
@@ -1751,7 +2102,7 @@ public sealed class EntityWorld
         && Math.Abs(a.Y - b.Y) < 0.01f
         && Math.Abs(a.Z - b.Z) < 0.01f;
 
-    private sealed class LiveEntity(int index, int classId, int serial, ServerClass serverClass)
+    internal sealed class LiveEntity(int index, int classId, int serial, ServerClass serverClass)
     {
         public int Index { get; } = index;
 
@@ -1886,10 +2237,75 @@ public sealed class EntityWorld
             LastEmittedName = DisplayName;
         }
 
-        public void Apply(List<(FlattenedProp Prop, PropValue Value)> updates)
+        // Fire check cache (see IsFire).
+        public bool FireKnown;
+        public bool FireIs;
+        public object? FireVersion;
+        public int? FireClass;
+        public string? FireScript;
+
+        /// <summary>For a baseline template: the kinds of property the baseline holds.</summary>
+        public ulong TemplateKinds;
+
+        /// <summary>For a baseline template: the baseline's properties of the class's contended kinds.</summary>
+        public List<(FlattenedProp Prop, PropValue Value)> ContendedBaseline = [];
+
+        /// <summary>Copies the fields the given kinds of property write (see <see cref="Apply(PropUpdates)"/>).</summary>
+        public void CopyFields(LiveEntity other, ulong kinds)
         {
+            static bool Any(ulong kinds, PropKind a, PropKind b = PropKind.Other, PropKind c = PropKind.Other, PropKind d = PropKind.Other) =>
+                (kinds & ((1UL << (int)a) | (1UL << (int)b) | (1UL << (int)c) | (1UL << (int)d)) & ~1UL) != 0;
+
+            if (Any(kinds, PropKind.Origin, PropKind.OriginX, PropKind.OriginY, PropKind.OriginZ)) Origin = other.Origin;
+            if (Any(kinds, PropKind.Rotation, PropKind.RotationX, PropKind.RotationY, PropKind.RotationZ)) Angles = other.Angles;
+            if (Any(kinds, PropKind.EyeAngles, PropKind.EyeAnglesX, PropKind.EyeAnglesY, PropKind.EyeAnglesZ)) EyeAngles = other.EyeAngles;
+            if (Any(kinds, PropKind.ViewOffset, PropKind.ViewOffsetX, PropKind.ViewOffsetY, PropKind.ViewOffsetZ)) ViewOffset = other.ViewOffset;
+            if (Any(kinds, PropKind.Sequence)) Sequence = other.Sequence;
+            if (Any(kinds, PropKind.Cycle)) Cycle = other.Cycle;
+            if (Any(kinds, PropKind.PlaybackRate)) PlaybackRate = other.PlaybackRate;
+            if (Any(kinds, PropKind.Health)) Health = other.Health;
+            if (Any(kinds, PropKind.LifeState)) LifeState = other.LifeState;
+            if (Any(kinds, PropKind.Flags)) Flags = other.Flags;
+            if (Any(kinds, PropKind.TeamNum)) Team = other.Team;
+            if (Any(kinds, PropKind.ModelIndex)) ModelIndex = other.ModelIndex;
+            if (Any(kinds, PropKind.Skin)) Skin = other.Skin;
+            if (Any(kinds, PropKind.Body)) Body = other.Body;
+            if (Any(kinds, PropKind.UserId)) UserId = other.UserId;
+            if (Any(kinds, PropKind.ScriptName)) ScriptName = other.ScriptName;
+            if (Any(kinds, PropKind.OwnerEntity)) OwnerEntity = other.OwnerEntity;
+            if (Any(kinds, PropKind.Owner)) HandleOwner = other.HandleOwner;
+            if (Any(kinds, PropKind.ActiveWeapon))
+            {
+                ActiveWeaponRaw = other.ActiveWeaponRaw;
+                ActiveWeapon = other.ActiveWeapon;
+                ActiveWeaponSerial = other.ActiveWeaponSerial;
+            }
+
+            if (Any(kinds, PropKind.Vehicle)) Vehicle = other.Vehicle;
+            if (Any(kinds, PropKind.Player)) Driver = other.Driver;
+            if (Any(kinds, PropKind.DoorState)) DoorState = other.DoorState;
+            if (Any(kinds, PropKind.Effects)) Effects = other.Effects;
+            if (Any(kinds, PropKind.MoveParent)) Parent = other.Parent;
+            if (Any(kinds, PropKind.CreationId)) CreationId = other.CreationId;
+            if (Any(kinds, PropKind.MapCreatedId)) MapCreatedId = other.MapCreatedId;
+            if (Any(kinds, PropKind.CreationTime)) CreationTime = other.CreationTime;
+            if (Any(kinds, PropKind.ModelScale)) ModelScale = other.ModelScale;
+            if (Any(kinds, PropKind.RealClassName)) RealClassIndex = other.RealClassIndex;
+            if (Any(kinds, PropKind.GmodString0)) GmodString0 = other.GmodString0;
+            if (Any(kinds, PropKind.GmodString1)) GmodString1 = other.GmodString1;
+            if (Any(kinds, PropKind.GmodString2)) GmodString2 = other.GmodString2;
+            if (Any(kinds, PropKind.GmodString3)) GmodString3 = other.GmodString3;
+        }
+
+        public ulong Apply(List<(FlattenedProp Prop, PropValue Value)> updates) => Apply(new PropUpdates(null, updates));
+
+        /// <summary>Applies the updates; returns the kinds of property among them, one bit each.</summary>
+        public ulong Apply(PropUpdates updates)
+        {
+            var kinds = 0UL;
             foreach (var (prop, value) in updates)
             {
+                kinds |= 1UL << (int)prop.Kind;
                 switch (prop.Kind)
                 {
                     case PropKind.Origin:
@@ -2031,6 +2447,48 @@ public sealed class EntityWorld
                         break;
                 }
             }
+
+            return kinds;
+        }
+
+        /// <summary>Copies every field <see cref="Apply"/> writes (and the player defaults).</summary>
+        public void CopyNetworkedFrom(LiveEntity other)
+        {
+            Origin = other.Origin;
+            Angles = other.Angles;
+            EyeAngles = other.EyeAngles;
+            ViewOffset = other.ViewOffset;
+            Sequence = other.Sequence;
+            Cycle = other.Cycle;
+            PlaybackRate = other.PlaybackRate;
+            Health = other.Health;
+            LifeState = other.LifeState;
+            Flags = other.Flags;
+            Team = other.Team;
+            ModelIndex = other.ModelIndex;
+            Skin = other.Skin;
+            Body = other.Body;
+            UserId = other.UserId;
+            ScriptName = other.ScriptName;
+            OwnerEntity = other.OwnerEntity;
+            HandleOwner = other.HandleOwner;
+            ActiveWeaponRaw = other.ActiveWeaponRaw;
+            ActiveWeapon = other.ActiveWeapon;
+            ActiveWeaponSerial = other.ActiveWeaponSerial;
+            Vehicle = other.Vehicle;
+            Driver = other.Driver;
+            DoorState = other.DoorState;
+            Effects = other.Effects;
+            Parent = other.Parent;
+            CreationId = other.CreationId;
+            MapCreatedId = other.MapCreatedId;
+            CreationTime = other.CreationTime;
+            ModelScale = other.ModelScale;
+            RealClassIndex = other.RealClassIndex;
+            GmodString0 = other.GmodString0;
+            GmodString1 = other.GmodString1;
+            GmodString2 = other.GmodString2;
+            GmodString3 = other.GmodString3;
         }
 
         public EntitySnapshot ToSnapshot() => new(

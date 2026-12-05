@@ -22,6 +22,9 @@ public sealed class VoiceTrack
 
     private readonly List<VoicePacket> _packets = [];
 
+    // Speech decoded ahead by PrepareDecoding, by the first packet of each run.
+    private Task<Dictionary<VoicePacket, (int Count, bool Wav, short[] Pcm, int SampleRate)>>? _predecoded;
+
     public VoiceInitInfo? Init { get; private set; }
 
     public IReadOnlyList<VoicePacket> Packets => _packets;
@@ -122,6 +125,58 @@ public sealed class VoiceTrack
     /// Writes one file per speech line (same slot, packets closer than <see cref="UtteranceGapTicks"/>).
     /// Returns JSON-relative paths; play each file at <see cref="VoiceClip.Time"/>.
     /// </summary>
+    /// <summary>
+    /// Starts decoding the speech on other threads once every packet is in, before players are
+    /// known. Each slot's packets are cut into runs wherever an utterance would be cut without
+    /// knowing who holds the slot (a proximity change or a gap). Utterances are those runs, cut
+    /// again where the slot changes hands; one that is a whole run uses the run's decoding, which
+    /// is the same since every utterance is decoded from a fresh decoder.
+    /// </summary>
+    public void PrepareDecoding()
+    {
+        if (_packets.Count == 0 || _predecoded is not null)
+        {
+            return;
+        }
+
+        var packets = _packets.ToArray();
+        _predecoded = Task.Run(() =>
+        {
+            var runs = new List<List<VoicePacket>>();
+            foreach (var group in packets.GroupBy(p => p.Slot).OrderBy(g => g.Key))
+            {
+                List<VoicePacket>? current = null;
+                foreach (var packet in group.OrderBy(p => p.Tick))
+                {
+                    if (current is null
+                        || packet.Proximity != current[^1].Proximity
+                        || packet.Tick - current[^1].Tick > UtteranceGapTicks)
+                    {
+                        current = [];
+                        runs.Add(current);
+                    }
+
+                    current.Add(packet);
+                }
+            }
+
+            var decoded = new (int Count, bool Wav, short[] Pcm, int SampleRate)[runs.Count];
+            Parallel.For(0, runs.Count, index =>
+            {
+                var wav = VoiceDecoder.TryDecode(runs[index], out var pcm, out var sampleRate);
+                decoded[index] = (runs[index].Count, wav, pcm, sampleRate);
+            });
+            var byFirst = new Dictionary<VoicePacket, (int Count, bool Wav, short[] Pcm, int SampleRate)>(
+                runs.Count, ReferenceEqualityComparer.Instance);
+            for (var index = 0; index < runs.Count; index++)
+            {
+                byFirst[runs[index][0]] = decoded[index];
+            }
+
+            return byFirst;
+        });
+    }
+
     public IReadOnlyList<VoiceClip> WriteSidecars(
         string jsonPath,
         IReadOnlyList<DemoPlayer> players,
@@ -165,10 +220,18 @@ public sealed class VoiceTrack
             }
         }
 
+        var predecoded = _predecoded?.GetAwaiter().GetResult();
         var decoded = new (bool Wav, short[] Pcm, int SampleRate)[utterances.Count];
         Parallel.For(0, utterances.Count, index =>
         {
-            var wav = VoiceDecoder.TryDecode(utterances[index].Packets, out var pcm, out var sampleRate);
+            var packets = utterances[index].Packets;
+            if (predecoded is not null && predecoded.TryGetValue(packets[0], out var run) && run.Count == packets.Count)
+            {
+                decoded[index] = (run.Wav, run.Pcm, run.SampleRate);
+                return;
+            }
+
+            var wav = VoiceDecoder.TryDecode(packets, out var pcm, out var sampleRate);
             decoded[index] = (wav, pcm, sampleRate);
         });
 

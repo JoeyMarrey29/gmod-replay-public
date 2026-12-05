@@ -151,10 +151,19 @@ internal sealed class NpcGuiReplay
                 if (value is string or bool or int or float or double)
                     variables[key.ToLowerInvariant()]=value;
             script.Globals["recorded_variables"]=variables;
+            // Every translation file runs in one coroutine (each coroutine allocates interpreter
+            // stacks of its own, megabytes), each file under pcall so that one that fails leaves
+            // the others usable, with each file's instruction budget. The sandbox's globals
+            // have no pcall; the runner gets it as an argument.
+            var chunks=new Table(script);
             foreach (var (path,lua) in translations) {
-                try { Run(script.LoadString(lua,codeFriendlyName:path)); }
+                try { chunks.Append(script.LoadString(lua,codeFriendlyName:path)); }
                 catch (InterpreterException) { /* Other translation groups remain usable. */ }
             }
+            Profiler.Count("npc:translation_files",chunks.Length);
+            if (chunks.Length>0)
+                Run(script.LoadString(TranslationRunner,codeFriendlyName:"translation runner"),chunks.Length+1,
+                    DynValue.NewTable(chunks),DynValue.NewCallback(MoonSharp.Interpreter.CoreLib.ErrorHandlingModule.pcall,"pcall"));
             try {
                 if (source.Length==0) throw new InvalidOperationException();
                 Run(script.LoadString(Glua(source),codeFriendlyName:"recorded NPC definition"));
@@ -171,9 +180,11 @@ internal sealed class NpcGuiReplay
                 script.Globals["fallback_visible"]=true;
             }
         }
-        private void Run(DynValue function, params DynValue[] args) {
+        private void Run(DynValue function, params DynValue[] args) => Run(function,1,args);
+        private void Run(DynValue function, int budgets, params DynValue[] args) {
+            Profiler.Count("npc:coroutines");
             var coroutine=script.CreateCoroutine(function).Coroutine;
-            coroutine.AutoYieldCounter=50000;
+            coroutine.AutoYieldCounter=50000L*budgets;
             coroutine.Resume(args);
             if (coroutine.State!=CoroutineState.Dead) throw new InvalidOperationException("NPC script instruction limit");
         }
@@ -217,6 +228,11 @@ internal sealed class NpcGuiReplay
         return GluaOperators.Replace(text,m=>
             m.Value.StartsWith("//")?"--"+m.Value[2..]:m.Value switch {"!="=>"~=","&&"=>" and ","||"=>" or ","!"=>" not ",_=>m.Value});
     }
+
+    private const string TranslationRunner="""
+        local chunks, pcall = ...
+        for i = 1, #chunks do pcall(chunks[i]) end
+        """;
 
     private const string Prelude="""
         translations = {}

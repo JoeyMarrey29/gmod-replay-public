@@ -1530,6 +1530,7 @@ public:
 
     ~Dx12Foundation() {
         stop_texture_decoders();
+        stop_upload_releaser();
         if (fence_event_) {
             wait_for_gpu();
             CloseHandle(fence_event_);
@@ -2725,9 +2726,14 @@ private:
     }
 
     void start_texture_decoders() {
+        texture_stream_start_ = std::chrono::steady_clock::now();
+        texture_stream_frames_ = 0;
+        texture_stream_reported_ = false;
+        texture_stream_cpu_ms_ = texture_stream_wait_ms_ = 0;
+        texture_stream_bytes_ = 0;
         const unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
         // Leave cores for the render thread and the OS.
-        const unsigned workers = std::clamp(hardware > 2 ? hardware - 2 : 1u, 1u, 8u);
+        const unsigned workers = std::clamp(hardware > 4 ? hardware - 4 : 1u, 1u, 24u);
         for (unsigned index = 0; index < workers; ++index) {
             decode_workers_.emplace_back([this] { decode_worker(); });
         }
@@ -2759,13 +2765,17 @@ private:
             DecodedTexture result{index};
             try {
                 const auto& item = texture_requests_[index];
-                result.pixels = item.png
+                const auto pixels = item.png
                     ? gmod::source::png::PngReader(item.path).read()
                     : gmod::source::vtf::VtfReader(item.path).read_native();
+                result.bytes = pixels.rgba.size();
+                // The hashing, resource creation and copy into upload memory happen here, so
+                // the render thread only records the GPU copy.
+                result.prepared = prepare_texture_upload(pixels, true);
             } catch (const std::exception& error) {
                 result.error = error.what();
             }
-            const std::size_t bytes = result.pixels ? result.pixels->rgba.size() : 0;
+            const std::size_t bytes = result.bytes;
             std::unique_lock lock(decode_mutex_);
             // Bounds decoded-but-not-uploaded memory so a slow GPU can't let
             // gigabytes of pixels pile up in RAM.
@@ -2796,9 +2806,60 @@ private:
         }
     }
 
+    // A texture ready to copy: its GPU resource, and an upload buffer already holding its mip
+    // chain. Made without the command list or the cache, so any thread can make one.
+    struct PreparedTexture {
+        ComPtr<ID3D12Resource> texture;
+        ComPtr<ID3D12Resource> upload;
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
+        std::string cache_key;
+    };
+
     ComPtr<ID3D12Resource> record_texture_upload(
         const gmod::source::vtf::Pixels& texture_pixels,
         ComPtr<ID3D12Resource>& destination_texture, bool cache = true) {
+        auto prepared = prepare_texture_upload(texture_pixels, cache);
+        return record_prepared_upload(prepared, destination_texture);
+    }
+
+    // Render thread: takes the cached texture with the same content if there is one, otherwise
+    // records the copies and the transition. Returns the upload buffer, which must outlive the copy.
+    ComPtr<ID3D12Resource> record_prepared_upload(
+        PreparedTexture& prepared, ComPtr<ID3D12Resource>& destination_texture) {
+        if (!prepared.cache_key.empty()) {
+            if (auto cached = asset_cache_->find(prepared.cache_key)) {
+                destination_texture = std::move(cached);
+                return {};
+            }
+        }
+        const auto mips = static_cast<UINT>(prepared.footprints.size());
+        for (UINT mip = 0; mip < mips; ++mip) {
+            D3D12_TEXTURE_COPY_LOCATION destination{};
+            destination.pResource = prepared.texture.Get();
+            destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            destination.SubresourceIndex = mip;
+            D3D12_TEXTURE_COPY_LOCATION source{};
+            source.pResource = prepared.upload.Get();
+            source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            source.PlacedFootprint = prepared.footprints[mip];
+            command_list_->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        }
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = prepared.texture.Get();
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        command_list_->ResourceBarrier(1, &barrier);
+        destination_texture = prepared.texture;
+        if (!prepared.cache_key.empty()) pending_cached_textures_.emplace_back(prepared.cache_key, destination_texture);
+        return std::move(prepared.upload);
+    }
+
+    // Any thread: checks the pixels, hashes them for the cache, creates the texture and fills
+    // an upload buffer with its mip chain.
+    PreparedTexture prepare_texture_upload(
+        const gmod::source::vtf::Pixels& texture_pixels, bool cache) const {
         const auto format = texture_dxgi_format(texture_pixels.format);
         const bool block_compressed =
             texture_pixels.format == gmod::source::vtf::PixelFormat::Bc1
@@ -2815,10 +2876,6 @@ private:
             cache_key = gmod::dx12::GpuAssetCache::content_key(texture_pixels.rgba.data(), texture_pixels.rgba.size(),
                 "texture:" + std::to_string(format) + ":" + std::to_string(texture_pixels.width)
                 + ":" + std::to_string(texture_pixels.height) + ":" + std::to_string(mips));
-            if (auto cached = asset_cache_->find(cache_key)) {
-                destination_texture = std::move(cached);
-                return {};
-            }
         }
         D3D12_RESOURCE_DESC description{};
         description.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -2870,28 +2927,7 @@ private:
             source_offset += static_cast<std::size_t>(row_sizes[mip]) * rows[mip];
         }
         upload->Unmap(0, nullptr);
-
-        for (UINT mip = 0; mip < mips; ++mip) {
-            D3D12_TEXTURE_COPY_LOCATION destination{};
-            destination.pResource = texture.Get();
-            destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            destination.SubresourceIndex = mip;
-            D3D12_TEXTURE_COPY_LOCATION source{};
-            source.pResource = upload.Get();
-            source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            source.PlacedFootprint = footprints[mip];
-            command_list_->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
-        }
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource = texture.Get();
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        command_list_->ResourceBarrier(1, &barrier);
-        destination_texture = std::move(texture);
-        if (!cache_key.empty()) pending_cached_textures_.emplace_back(cache_key, destination_texture);
-        return upload;
+        return {std::move(texture), std::move(upload), std::move(footprints), std::move(cache_key)};
     }
 
     // Uploads the baked lightmap atlas; an empty atlas becomes one white luxel.
@@ -2978,32 +3014,57 @@ private:
     // means "until nothing is ready"). Only GPU work happens on this thread.
     void stream_world_materials(double budget_ms = StreamBudgetMs) {
         if (completed_requests_ >= texture_requests_.size()) {
+            if (!texture_stream_reported_ && !texture_requests_.empty()) {
+                // How long the textures took to arrive after the decoders started.
+                texture_stream_reported_ = true;
+                std::cout << "TEXTURE_STREAM requests=" << texture_requests_.size() << " ms="
+                          << std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - texture_stream_start_).count()
+                          << " frames=" << texture_stream_frames_
+                          << " stream_ms=" << texture_stream_cpu_ms_ << " gpu_wait_ms=" << texture_stream_wait_ms_
+                          << " mb=" << (texture_stream_bytes_ >> 20) << " starved=" << texture_stream_starved_
+                          << " full=" << texture_stream_full_frames_ << std::endl;
+            }
             return;
         }
+        ++texture_stream_frames_;
+        const auto stream_start = std::chrono::steady_clock::now();
+        struct StreamTimer {
+            double& total; std::chrono::steady_clock::time_point start;
+            ~StreamTimer() { total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); }
+        } stream_timer{texture_stream_cpu_ms_, stream_start};
         const auto start = std::chrono::steady_clock::now();
         std::vector<ComPtr<ID3D12Resource>> uploads;
         std::vector<std::pair<std::size_t, std::size_t>> binds;
         bool recording = false;
+        std::size_t frame_bytes = 0;
         while (completed_requests_ < texture_requests_.size()) {
-            if (budget_ms >= 0.0 && std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - start).count() > budget_ms) {
+            // Recording is cheap now (the decoders prepare each texture), so the GPU copies
+            // bound a frame: at most StreamBytesPerFrame of texture data is copied per frame.
+            if (budget_ms >= 0.0 && frame_bytes >= StreamBytesPerFrame) ++texture_stream_full_frames_;
+            if (budget_ms >= 0.0 && (frame_bytes >= StreamBytesPerFrame
+                    || std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - start).count() > budget_ms)) {
                 break;
             }
             DecodedTexture item;
             {
                 std::lock_guard lock(decode_mutex_);
                 if (decoded_.empty()) {
+                    ++texture_stream_starved_;
                     break;
                 }
                 item = std::move(decoded_.front());
                 decoded_.pop_front();
-                decoded_bytes_ -= item.pixels ? item.pixels->rgba.size() : 0;
+                decoded_bytes_ -= item.bytes;
+                frame_bytes += item.bytes;
+                texture_stream_bytes_ += item.bytes;
             }
             decode_space_.notify_all();
             ++completed_requests_;
             const auto& request = texture_requests_[item.request];
             bool uploaded = false;
-            if (item.pixels) {
+            if (item.prepared) {
                 try {
                     if (!recording) {
                         upload_allocator_->Reset();
@@ -3011,8 +3072,8 @@ private:
                         recording = true;
                     }
                     uploads.push_back(
-                        record_texture_upload(
-                            *item.pixels, world_textures_[request.targets.front().slot]));
+                        record_prepared_upload(
+                            *item.prepared, world_textures_[request.targets.front().slot]));
                     uploaded = true;
                 } catch (const std::exception& error) {
                     item.error = error.what();
@@ -3049,10 +3110,57 @@ private:
         }
         if (!binds.empty()) {
             // Also drains in-flight frames, so rewriting their descriptors is safe.
+            const auto wait_start = std::chrono::steady_clock::now();
             wait_for_gpu();
+            texture_stream_wait_ms_ += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - wait_start).count();
             for (const auto& [slot, source] : binds) {
                 bind_texture(slot, source);
             }
+        }
+        // The copies are done (waited for above); freeing upload memory is slow, so it is
+        // freed on another thread.
+        release_in_background(uploads);
+    }
+
+    // Upload buffers whose copies have finished are released on a thread of its own.
+    void release_in_background(std::vector<ComPtr<ID3D12Resource>>& resources) {
+        {
+            std::lock_guard lock(release_mutex_);
+            if (!upload_releaser_.joinable()) {
+                upload_releaser_ = std::thread([this] { release_worker(); });
+            }
+            for (auto& resource : resources) {
+                if (resource) to_release_.push_back(std::move(resource));
+            }
+        }
+        resources.clear();
+        release_ready_.notify_one();
+    }
+
+    void release_worker() {
+        std::unique_lock lock(release_mutex_);
+        while (true) {
+            release_ready_.wait(lock, [&] { return stop_releasing_ || !to_release_.empty(); });
+            if (to_release_.empty()) {
+                return;
+            }
+            auto batch = std::move(to_release_);
+            to_release_.clear();
+            lock.unlock();
+            batch.clear();
+            lock.lock();
+        }
+    }
+
+    void stop_upload_releaser() {
+        {
+            std::lock_guard lock(release_mutex_);
+            stop_releasing_ = true;
+        }
+        release_ready_.notify_one();
+        if (upload_releaser_.joinable()) {
+            upload_releaser_.join();
         }
     }
 
@@ -5145,6 +5253,7 @@ private:
     static constexpr std::size_t MissingSlot = 1;
     static constexpr std::size_t WaterSlot = 2;
     static constexpr double StreamBudgetMs = 4.0;
+    static constexpr std::size_t StreamBytesPerFrame = std::size_t{32} << 20;
     static constexpr std::size_t MaxPendingDecodeBytes = 512ull * 1024 * 1024;
     struct TextureTarget {
         std::size_t slot = 0;
@@ -5157,7 +5266,8 @@ private:
     };
     struct DecodedTexture {
         std::size_t request = 0;
-        std::optional<gmod::source::vtf::Pixels> pixels;
+        std::optional<PreparedTexture> prepared;
+        std::size_t bytes = 0;  // decoded size, counted against MaxPendingDecodeBytes
         std::string error;
     };
     // Written only before the decode workers start; read-only afterwards.
@@ -5170,6 +5280,19 @@ private:
     std::deque<DecodedTexture> decoded_;
     std::size_t decoded_bytes_ = 0;
     std::size_t completed_requests_ = 0;
+    std::chrono::steady_clock::time_point texture_stream_start_{};
+    std::size_t texture_stream_frames_ = 0;
+    bool texture_stream_reported_ = false;
+    double texture_stream_cpu_ms_ = 0;
+    double texture_stream_wait_ms_ = 0;
+    std::thread upload_releaser_;
+    std::mutex release_mutex_;
+    std::condition_variable release_ready_;
+    std::vector<ComPtr<ID3D12Resource>> to_release_;
+    bool stop_releasing_ = false;
+    std::size_t texture_stream_starved_ = 0;
+    std::size_t texture_stream_full_frames_ = 0;
+    std::size_t texture_stream_bytes_ = 0;
     ComPtr<ID3D12Resource> camera_buffer_;
     std::uint8_t* camera_mapped_ = nullptr;
     Matrix4 view_projection_{};

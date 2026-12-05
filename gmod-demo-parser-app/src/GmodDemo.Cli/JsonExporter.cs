@@ -16,6 +16,18 @@ public sealed class JsonExporter(
     /// <summary>
     /// Writes the document and returns the summary accumulated during the same pass.
     /// </summary>
+    /// <summary>
+    /// Writes the writer's pending bytes to its stream once they pass a megabyte. Without it
+    /// the writer keeps the whole document in one buffer, regrown and copied as it doubles.
+    /// </summary>
+    internal static void FlushIfFull(Utf8JsonWriter writer)
+    {
+        if (writer.BytesPending >= 1 << 20)
+        {
+            writer.Flush();
+        }
+    }
+
     public DemoSummary Write(
         Stream output,
         DemoReader reader,
@@ -42,6 +54,7 @@ public sealed class JsonExporter(
             writer.WriteStartArray("commands");
         }
 
+        Profiler.Phase("start");
         var written = 0;
 
         // Reading the stream is the first part of the progress bar; the sections written after
@@ -59,23 +72,39 @@ public sealed class JsonExporter(
         // The player directory scans every packet for player records. It shares nothing with
         // the event collector and is only read once the stream ends, so it works on its own
         // thread, fed in stream order.
-        var playerFeed = Channel.CreateUnbounded<(byte[] Payload, bool StringTablesDump)>(
+        var playerFeed = Channel.CreateUnbounded<List<(byte[] Payload, bool StringTablesDump)>>(
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        var playerBatch = new List<(byte[] Payload, bool StringTablesDump)>(256);
+        void FeedPlayers(byte[] payload, bool stringTablesDump)
+        {
+            playerBatch.Add((payload, stringTablesDump));
+            if (playerBatch.Count == 256)
+            {
+                playerFeed.Writer.TryWrite(playerBatch);
+                playerBatch = new List<(byte[] Payload, bool StringTablesDump)>(256);
+            }
+        }
         var playerScan = Task.Run(async () =>
         {
-            await foreach (var (payload, dump) in playerFeed.Reader.ReadAllAsync().ConfigureAwait(false))
+            await foreach (var batch in playerFeed.Reader.ReadAllAsync().ConfigureAwait(false))
             {
-                if (dump)
+                var scanMark = Profiler.Now();
+                foreach (var (payload, dump) in batch)
                 {
-                    players.AddStringTablesDump(payload);
+                    if (dump)
+                    {
+                        players.AddStringTablesDump(payload);
+                    }
+                    else
+                    {
+                        players.AddPacket(payload);
+                    }
                 }
-                else
-                {
-                    players.AddPacket(payload);
-                }
+                Profiler.Add("players_thread", scanMark);
             }
         });
         var events = new EventCollector();
+        events.DecodeEntitiesOnThread();
         var npcGui = new NpcGuiReplay();
         events.SetRecorderName(reader.Header.ClientName);
         using var commands = reader.ReadCommands().GetEnumerator();
@@ -98,7 +127,9 @@ public sealed class JsonExporter(
             switch (command)
             {
                 case PacketCommand packet:
-                    playerFeed.Writer.TryWrite((packet.Payload, false));
+                    FeedPlayers(packet.Payload, false);
+                    Profiler.Add("player_feed", mark);
+                    mark = Profiler.Now();
                     events.AddPacket(packet);
                     Profiler.Add("events", mark);
                     break;
@@ -115,7 +146,7 @@ public sealed class JsonExporter(
                     Profiler.Add("datatables", mark);
                     break;
                 case StringTablesCommand stringTables:
-                    playerFeed.Writer.TryWrite((stringTables.Payload, true));
+                    FeedPlayers(stringTables.Payload, true);
                     events.Precache.AddPayload(stringTables.Payload, stringTables.Tick);
                     Profiler.Add("stringtables", mark);
                     break;
@@ -133,23 +164,40 @@ public sealed class JsonExporter(
             writer.WriteEndArray();
         }
 
+        Profiler.Phase("stream");
         var post = Profiler.Now();
+        // Every voice packet is in; the speech decodes while the entity threads finish.
+        if (outputPath is { Length: > 0 })
+        {
+            events.Voice.PrepareDecoding();
+        }
+
+        events.FinishStream();
+        Profiler.Add("entity_wait", post);
+        Profiler.Phase("entity_wait");
+        post = Profiler.Now();
+        if (playerBatch.Count > 0)
+        {
+            playerFeed.Writer.TryWrite(playerBatch);
+        }
         playerFeed.Writer.Complete();
         playerScan.GetAwaiter().GetResult();
         Profiler.Add("player_scan_wait", post);
+        Profiler.Phase("player_scan_wait");
         post = Profiler.Now();
         var snapshot = players.Snapshot();
         snapshot = events.BindPlayers(snapshot);
         Profiler.Add("bind_players", post);
+        Profiler.Phase("bind_players"); FlushIfFull(writer);
         Phase(0.64);
         var tickRate = reader.Header.TickRate ?? 66.6666666667;
 
-        IReadOnlyList<VoiceClip> clips = [];
+        // The voice is decoded on other threads while the playback document is built; only
+        // writing the document needs its clips.
+        var voice = Task.FromResult<IReadOnlyList<VoiceClip>>([]);
         if (outputPath is { Length: > 0 })
         {
-            post = Profiler.Now();
-            clips = events.Voice.WriteSidecars(outputPath, snapshot, tickRate, events.PlayerAtSlot);
-            Profiler.Add("voice", post);
+            voice = Task.Run(() => events.Voice.WriteSidecars(outputPath, snapshot, tickRate, events.PlayerAtSlot));
             Phase(0.72);
             var dir = Path.GetDirectoryName(outputPath);
             var stem = Path.GetFileNameWithoutExtension(outputPath);
@@ -161,6 +209,7 @@ public sealed class JsonExporter(
                     events.NetLog.WriteJsonl(Path.Combine(dir, stem + ".net.jsonl"));
                 }
                 Profiler.Add("netlog", post);
+                Profiler.Phase("netlog");
                 post = Profiler.Now();
                 events.Gluapack.CollectFromDemo(events.Precache);
                 if (events.Gluapack.Detected && !events.Gluapack.HasPack)
@@ -188,6 +237,7 @@ public sealed class JsonExporter(
                     LuaExporter.Write(Path.Combine(dir, stem + ".lua"), events.Precache, events.Gluapack);
                 }
                 Profiler.Add("lua", post);
+                Profiler.Phase("lua"); FlushIfFull(writer);
                 Phase(0.74);
             }
         }
@@ -220,236 +270,276 @@ public sealed class JsonExporter(
             return record is null ? null : LuaExporter.FromUserData(record.UserData);
         }
 
+        // The clothing layout is resolved as soon as its Lua is read. It changes only the
+        // Perpheads decoder, which nothing reads before the sections below.
+        var clothingResolved = clothingLua.ContinueWith(task =>
+        {
+            var (clothesLua, clothingEntLua) = task.GetAwaiter().GetResult();
+            events.Perpheads.ResolveClothingLayout(clothesLua, clothingEntLua);
+        }, TaskScheduler.Default);
+
+        // The sections after the playback document only read what the stream collected. In
+        // compact output each is written on another thread while the playback document is
+        // built and written here, and copied in at its place.
+        var parallelSections = !indent;
+        var middle = new JsonSection(parallelSections, clothingResolved, section =>
+        {
+            WriteModels(section, events.Precache);
+            section.WriteStartArray("lightStyles");
+            foreach (var style in events.Precache.LightStyles)
+            {
+                section.WriteStartObject();
+                section.WriteNumber("time", Math.Max(0, style.Tick) / tickRate);
+                section.WriteNumber("style", style.Style);
+                section.WriteString("pattern", style.Pattern);
+                section.WriteEndObject();
+            }
+
+            section.WriteEndArray();
+            events.TempEntities.Write(section, events.Precache, tickRate, events.Perpheads.BloodImpacts,
+                events.Perpheads.SurfaceImpacts);
+            events.TempEntities.WritePlayerAnimations(section, tickRate);
+            events.Entities.Fires.Write(section, events.Precache.NetworkName, tickRate);
+            events.NetLog.WriteClothing(section);
+            events.Perpheads.WriteNwVars(section, tickRate);
+            events.Perpheads.WriteClothingData(section, tickRate);
+            events.Perpheads.WriteUiEvents(section, tickRate);
+        });
+        var npcMenus = new JsonSection(parallelSections, clothingResolved, section =>
+        {
+            var npcLua = events.NetLog.Rows.Any(r => r.Name == "perpheads_npc_used")
+                ? GmodDemo.Cli.PerpData.BuildTree(events, reader.SourcePath, null).Files
+                : Array.Empty<(string Path, string Text)>();
+            npcGui.Write(section, npcLua, events.NetLog.Rows, tickRate, tick => {
+                int entity=events.Entities.LocalPlayerEntity ?? events.Entities.RecorderEntity ?? -1;
+                var team=events.Entities.TeamHistory.LastOrDefault(t=>t.Entity==entity && t.Tick<=tick);
+                return new NpcGuiReplay.PlayerContext(team?.Team ?? 1,events.Perpheads.NpcPlayerStateAt(entity,tick));
+            });
+        });
+        // The logs after the NPC menus, each written on a thread of its own: ragdoll bones and
+        // pose parameters alone are millions of numbers to format.
+        var teamsAndWeapons = new JsonSection(parallelSections, clothingResolved, section =>
+        {
+            section.WriteStartArray("teams");
+            foreach (var entry in events.Entities.TeamHistory)
+            {
+                section.WriteStartObject();
+                section.WriteNumber("t", entry.Tick);
+                section.WriteNumber("time", tickRate > 0 ? entry.Tick / tickRate : 0);
+                section.WriteNumber("e", entry.Entity);
+                section.WriteNumber("team", entry.Team);
+                section.WriteEndObject();
+            }
+
+            section.WriteEndArray();
+            section.WriteStartArray("weaponState");
+            foreach (var entry in events.Entities.WeaponLog)
+            {
+                section.WriteStartObject();
+                section.WriteNumber("t", entry.Tick);
+                section.WriteString("kind", entry.Kind);
+                section.WriteNumber("e", entry.Entity);
+                section.WriteNumber("serial", entry.Serial);
+                // An active weapon is named by its exact handle (index and serial), never by
+                // whatever entity later reused that index.
+                var value = entry.Kind == "active"
+                    ? (events.Entities.HandleNames.TryGetValue((entry.Other, entry.Serial), out var named) ? named : null)
+                    : entry.Value;
+                if (value is not null)
+                {
+                    section.WriteString("value", value);
+                }
+
+                if (entry.Kind == "active")
+                {
+                    section.WriteNumber("weapon", entry.Other);
+                }
+                else if (entry.Kind is "owner" or "gone"
+                    && events.Entities.HandleNames.TryGetValue((entry.Entity, entry.Serial), out var ownedClass))
+                {
+                    section.WriteString("cls", ownedClass);
+                }
+
+                section.WriteEndObject();
+            }
+
+            section.WriteEndArray();
+        });
+        var ragdolls = new JsonSection(parallelSections, clothingResolved, section =>
+        {
+            section.WriteStartArray("ragdolls");
+            foreach (var entry in events.Entities.RagdollLog)
+            {
+                section.WriteStartObject();
+                section.WriteNumber("t", entry.Tick);
+                section.WriteNumber("e", entry.Entity);
+                section.WriteNumber("serial", entry.Serial);
+                section.WriteNumber("model", entry.Model);
+                section.WriteStartArray("pos");
+                foreach (var p in entry.Pos)
+                {
+                    section.WriteNumberValue(p.X);
+                    section.WriteNumberValue(p.Y);
+                    section.WriteNumberValue(p.Z);
+                }
+
+                section.WriteEndArray();
+                section.WriteStartArray("ang");
+                foreach (var a in entry.Ang)
+                {
+                    section.WriteNumberValue(a.X);
+                    section.WriteNumberValue(a.Y);
+                    section.WriteNumberValue(a.Z);
+                }
+
+                section.WriteEndArray();
+                section.WriteEndObject();
+            }
+
+            section.WriteEndArray();
+        });
+        var viewModels = new JsonSection(parallelSections, clothingResolved, section =>
+        {
+            section.WriteStartArray("viewModels");
+            foreach (var entry in events.Entities.ViewModelLog)
+            {
+                section.WriteStartObject();
+                section.WriteNumber("t", entry.Tick);
+                section.WriteNumber("e", entry.Entity);
+                section.WriteNumber("vm", entry.VmIndex);
+                section.WriteNumber("owner", entry.Owner);
+                section.WriteNumber("model", entry.Model);
+                section.WriteNumber("seq", entry.Sequence);
+                section.WriteNumber("rate", entry.Rate);
+                section.WriteNumber("newSeq", entry.NewSequenceParity);
+                section.WriteNumber("animParity", entry.AnimationParity);
+                section.WriteNumber("weapon", entry.Weapon);
+                section.WriteNumber("effects", entry.Effects);
+                section.WriteEndObject();
+            }
+
+            section.WriteEndArray();
+        });
+        var poses = new JsonSection(parallelSections, clothingResolved, section =>
+        {
+            section.WriteStartArray("poses");
+            foreach (var entry in events.Entities.PoseLog)
+            {
+                section.WriteStartObject();
+                section.WriteNumber("t", entry.Tick);
+                section.WriteNumber("e", entry.Entity);
+                section.WriteStartArray("i");
+                foreach (var index in entry.Index)
+                {
+                    section.WriteNumberValue(index);
+                }
+
+                section.WriteEndArray();
+                section.WriteStartArray("v");
+                foreach (var value in entry.Value)
+                {
+                    section.WriteNumberValue(Math.Round(value, 4));
+                }
+
+                section.WriteEndArray();
+                section.WriteEndObject();
+            }
+
+            section.WriteEndArray();
+        });
+        var sounds = new JsonSection(parallelSections, clothingResolved, section =>
+        {
+            section.WriteStartArray("sounds");
+            var sounds = events.Sounds
+                .Select(sound => (sound.Tick, Source: (SoundRow?)sound, Lua: (PerpheadsSoundPlay?)null))
+                .Concat(events.Perpheads.SoundPlays.Select(sound =>
+                    (sound.Tick, Source: (SoundRow?)null, Lua: (PerpheadsSoundPlay?)sound)))
+                .OrderBy(sound => sound.Tick);
+            foreach (var soundEvent in sounds)
+            {
+                if (soundEvent.Source is { } sound)
+                {
+                    section.WriteStartObject();
+                    section.WriteNumber("t", sound.Tick);
+                    section.WriteNumber("e", sound.Entity);
+                    section.WriteNumber("n", sound.SoundNum);
+                    if (events.Precache.Sounds.TryGetValue(sound.SoundNum, out var soundName))
+                    {
+                        section.WriteString("name", soundName);
+                    }
+
+                    section.WriteNumber("f", sound.Flags);
+                    section.WriteNumber("c", sound.Channel);
+                    if (!sound.IsStop)
+                    {
+                        section.WriteNumber("v", Math.Round(sound.Volume, 3));
+                        section.WriteNumber("lvl", sound.Level);
+                        section.WriteNumber("p", sound.Pitch);
+                        section.WriteStartArray("pos");
+                        section.WriteNumberValue(sound.X);
+                        section.WriteNumberValue(sound.Y);
+                        section.WriteNumberValue(sound.Z);
+                        section.WriteEndArray();
+                        if (Math.Abs(sound.Delay) > 0.001f)
+                        {
+                            section.WriteNumber("delay", Math.Round(sound.Delay, 3));
+                        }
+                    }
+
+                    section.WriteEndObject();
+                }
+                else if (soundEvent.Lua is { } luaSound)
+                {
+                    section.WriteStartObject();
+                    section.WriteNumber("t", luaSound.Tick);
+                    section.WriteString("name", luaSound.Name);
+                    section.WriteNumber("v", Math.Round(luaSound.Volume, 3));
+                    section.WriteNumber("lvl", luaSound.Level);
+                    section.WriteNumber("p", luaSound.Pitch);
+                    section.WriteStartArray("pos");
+                    section.WriteNumberValue(luaSound.X);
+                    section.WriteNumberValue(luaSound.Y);
+                    section.WriteNumberValue(luaSound.Z);
+                    section.WriteEndArray();
+                    section.WriteEndObject();
+                }
+
+            }
+
+            section.WriteEndArray();
+        });
+
         var playback = PlaybackDocument.Build(
             snapshot,
             events.Events,
             events.Precache,
-            tickRate,
-            clips);
+            tickRate);
         Profiler.Add("playback_build", post);
+        Profiler.Phase("playback_build"); FlushIfFull(writer);
         Phase(0.80);
+        var clips = voice.GetAwaiter().GetResult();
+        playback.AttachVoice(clips);
+        Profiler.Phase("voice_wait");
         post = Profiler.Now();
-        playback.Write(writer);
+        playback.Write(writer, output);
         Profiler.Add("playback_write", post);
+        Profiler.Phase("playback_write"); FlushIfFull(writer);
         Phase(0.88);
-        post = Profiler.Now();
-        var (clothesLua, clothingEntLua) = clothingLua.GetAwaiter().GetResult();
-        events.Perpheads.ResolveClothingLayout(clothesLua, clothingEntLua);
-        Profiler.Add("clothing_layout", post);
-        post = Profiler.Now();
-        WriteModels(writer, events.Precache);
-        writer.WriteStartArray("lightStyles");
-        foreach (var style in events.Precache.LightStyles)
-        {
-            writer.WriteStartObject();
-            writer.WriteNumber("time", Math.Max(0, style.Tick) / tickRate);
-            writer.WriteNumber("style", style.Style);
-            writer.WriteString("pattern", style.Pattern);
-            writer.WriteEndObject();
-        }
-        writer.WriteEndArray();
-        Profiler.Add("models_lights", post);
-        post = Profiler.Now();
-        events.TempEntities.Write(writer, events.Precache, tickRate, events.Perpheads.BloodImpacts,
-            events.Perpheads.SurfaceImpacts);
-        Profiler.Add("temp_entities", post);
-        post = Profiler.Now();
-        events.TempEntities.WritePlayerAnimations(writer, tickRate);
-        events.Entities.Fires.Write(writer, events.Precache.NetworkName, tickRate);
-        events.NetLog.WriteClothing(writer);
-        events.Perpheads.WriteNwVars(writer, tickRate);
-        events.Perpheads.WriteClothingData(writer, tickRate);
-        events.Perpheads.WriteUiEvents(writer, tickRate);
-        var npcLua = events.NetLog.Rows.Any(r => r.Name == "perpheads_npc_used")
-            ? GmodDemo.Cli.PerpData.BuildTree(events, reader.SourcePath, null).Files
-            : Array.Empty<(string Path, string Text)>();
-        Profiler.Add("anims_fires_nwvars_ui", post);
+        middle.WriteTo(writer, output);
+        Profiler.Phase("middle_sections"); FlushIfFull(writer);
         Phase(0.92);
-        post = Profiler.Now();
-        npcGui.Write(writer, npcLua, events.NetLog.Rows, tickRate, tick => {
-            int entity=events.Entities.LocalPlayerEntity ?? events.Entities.RecorderEntity ?? -1;
-            var team=events.Entities.TeamHistory.LastOrDefault(t=>t.Entity==entity && t.Tick<=tick);
-            return new NpcGuiReplay.PlayerContext(team?.Team ?? 1,events.Perpheads.NpcPlayerStateAt(entity,tick));
-        });
-        Profiler.Add("npcgui_write", post);
+        npcMenus.WriteTo(writer, output);
+        Profiler.Phase("npcgui_write"); FlushIfFull(writer);
         Phase(0.96);
         post = Profiler.Now();
-        writer.WriteStartArray("teams");
-        foreach (var entry in events.Entities.TeamHistory)
+        foreach (var log in (JsonSection[])[teamsAndWeapons, ragdolls, viewModels, poses, sounds])
         {
-            writer.WriteStartObject();
-            writer.WriteNumber("t", entry.Tick);
-            writer.WriteNumber("time", tickRate > 0 ? entry.Tick / tickRate : 0);
-            writer.WriteNumber("e", entry.Entity);
-            writer.WriteNumber("team", entry.Team);
-            writer.WriteEndObject();
+            log.WriteTo(writer, output);
         }
 
-        writer.WriteEndArray();
-        writer.WriteStartArray("weaponState");
-        foreach (var entry in events.Entities.WeaponLog)
-        {
-            writer.WriteStartObject();
-            writer.WriteNumber("t", entry.Tick);
-            writer.WriteString("kind", entry.Kind);
-            writer.WriteNumber("e", entry.Entity);
-            writer.WriteNumber("serial", entry.Serial);
-            // An active weapon is named by its exact handle (index and serial), never by
-            // whatever entity later reused that index.
-            var value = entry.Kind == "active"
-                ? (events.Entities.HandleNames.TryGetValue((entry.Other, entry.Serial), out var named) ? named : null)
-                : entry.Value;
-            if (value is not null)
-            {
-                writer.WriteString("value", value);
-            }
-
-            if (entry.Kind == "active")
-            {
-                writer.WriteNumber("weapon", entry.Other);
-            }
-            else if (entry.Kind is "owner" or "gone"
-                && events.Entities.HandleNames.TryGetValue((entry.Entity, entry.Serial), out var ownedClass))
-            {
-                writer.WriteString("cls", ownedClass);
-            }
-
-            writer.WriteEndObject();
-        }
-
-        writer.WriteEndArray();
-        writer.WriteStartArray("ragdolls");
-        foreach (var entry in events.Entities.RagdollLog)
-        {
-            writer.WriteStartObject();
-            writer.WriteNumber("t", entry.Tick);
-            writer.WriteNumber("e", entry.Entity);
-            writer.WriteNumber("serial", entry.Serial);
-            writer.WriteNumber("model", entry.Model);
-            writer.WriteStartArray("pos");
-            foreach (var p in entry.Pos)
-            {
-                writer.WriteNumberValue(p.X);
-                writer.WriteNumberValue(p.Y);
-                writer.WriteNumberValue(p.Z);
-            }
-
-            writer.WriteEndArray();
-            writer.WriteStartArray("ang");
-            foreach (var a in entry.Ang)
-            {
-                writer.WriteNumberValue(a.X);
-                writer.WriteNumberValue(a.Y);
-                writer.WriteNumberValue(a.Z);
-            }
-
-            writer.WriteEndArray();
-            writer.WriteEndObject();
-        }
-
-        writer.WriteEndArray();
-        writer.WriteStartArray("viewModels");
-        foreach (var entry in events.Entities.ViewModelLog)
-        {
-            writer.WriteStartObject();
-            writer.WriteNumber("t", entry.Tick);
-            writer.WriteNumber("e", entry.Entity);
-            writer.WriteNumber("vm", entry.VmIndex);
-            writer.WriteNumber("owner", entry.Owner);
-            writer.WriteNumber("model", entry.Model);
-            writer.WriteNumber("seq", entry.Sequence);
-            writer.WriteNumber("rate", entry.Rate);
-            writer.WriteNumber("newSeq", entry.NewSequenceParity);
-            writer.WriteNumber("animParity", entry.AnimationParity);
-            writer.WriteNumber("weapon", entry.Weapon);
-            writer.WriteNumber("effects", entry.Effects);
-            writer.WriteEndObject();
-        }
-
-        writer.WriteEndArray();
-        writer.WriteStartArray("poses");
-        foreach (var entry in events.Entities.PoseLog)
-        {
-            writer.WriteStartObject();
-            writer.WriteNumber("t", entry.Tick);
-            writer.WriteNumber("e", entry.Entity);
-            writer.WriteStartArray("i");
-            foreach (var index in entry.Index)
-            {
-                writer.WriteNumberValue(index);
-            }
-
-            writer.WriteEndArray();
-            writer.WriteStartArray("v");
-            foreach (var value in entry.Value)
-            {
-                writer.WriteNumberValue(Math.Round(value, 4));
-            }
-
-            writer.WriteEndArray();
-            writer.WriteEndObject();
-        }
-
-        writer.WriteEndArray();
-        writer.WriteStartArray("sounds");
-        var sounds = events.Sounds
-            .Select(sound => (sound.Tick, Source: (SoundRow?)sound, Lua: (PerpheadsSoundPlay?)null))
-            .Concat(events.Perpheads.SoundPlays.Select(sound =>
-                (sound.Tick, Source: (SoundRow?)null, Lua: (PerpheadsSoundPlay?)sound)))
-            .OrderBy(sound => sound.Tick);
-        foreach (var soundEvent in sounds)
-        {
-            if (soundEvent.Source is { } sound)
-            {
-                writer.WriteStartObject();
-                writer.WriteNumber("t", sound.Tick);
-                writer.WriteNumber("e", sound.Entity);
-                writer.WriteNumber("n", sound.SoundNum);
-                if (events.Precache.Sounds.TryGetValue(sound.SoundNum, out var soundName))
-                {
-                    writer.WriteString("name", soundName);
-                }
-
-                writer.WriteNumber("f", sound.Flags);
-                writer.WriteNumber("c", sound.Channel);
-                if (!sound.IsStop)
-                {
-                    writer.WriteNumber("v", Math.Round(sound.Volume, 3));
-                    writer.WriteNumber("lvl", sound.Level);
-                    writer.WriteNumber("p", sound.Pitch);
-                    writer.WriteStartArray("pos");
-                    writer.WriteNumberValue(sound.X);
-                    writer.WriteNumberValue(sound.Y);
-                    writer.WriteNumberValue(sound.Z);
-                    writer.WriteEndArray();
-                    if (Math.Abs(sound.Delay) > 0.001f)
-                    {
-                        writer.WriteNumber("delay", Math.Round(sound.Delay, 3));
-                    }
-                }
-
-                writer.WriteEndObject();
-            }
-            else if (soundEvent.Lua is { } luaSound)
-            {
-                writer.WriteStartObject();
-                writer.WriteNumber("t", luaSound.Tick);
-                writer.WriteString("name", luaSound.Name);
-                writer.WriteNumber("v", Math.Round(luaSound.Volume, 3));
-                writer.WriteNumber("lvl", luaSound.Level);
-                writer.WriteNumber("p", luaSound.Pitch);
-                writer.WriteStartArray("pos");
-                writer.WriteNumberValue(luaSound.X);
-                writer.WriteNumberValue(luaSound.Y);
-                writer.WriteNumberValue(luaSound.Z);
-                writer.WriteEndArray();
-                writer.WriteEndObject();
-            }
-
-        }
-
-        writer.WriteEndArray();
+        Profiler.Phase("log_sections");
         WriteAudio(writer, clips, events.Voice.ResolvedInit);
+        Profiler.Phase("audio");
 
         if (fileLength is { } knownLength)
         {
@@ -458,13 +548,16 @@ public sealed class JsonExporter(
 
         var summary = builder.Build(reader, fileLength);
         WriteSummary(writer, summary, events.EntityStats);
+        Profiler.Phase("summary");
 
         writer.WriteEndObject();
         writer.Flush();
         Profiler.Add("tail_sections", post);
+        Profiler.Phase("tail_sections");
         post = Profiler.Now();
         afterWalk?.Invoke(events);
         Profiler.Add("perp_data", post);
+        Profiler.Phase("perp_data");
         Profiler.Report();
 
         return summary;

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text.Json;
 
 namespace GmodDemo.Parser;
@@ -74,7 +75,7 @@ public sealed class PlaybackDocument
             {
                 case ChatEvent chat when chat.P is { } chatId && tracks.TryGetValue(chatId, out var chatTrack):
                     if (InWindow(chat.T, fromTick, toTick)
-                        && !chatTrack.Chat.Any(c => c.T == chat.T && c.Text == chat.Text))
+                        && !HasChat(chatTrack.Chat, chat.T, chat.Text))
                     {
                         chatTrack.Chat.Add(new ChatRow(chat.T, chat.Text, chat.SenderEntity, chat.TeamOnly));
                     }
@@ -82,19 +83,19 @@ public sealed class PlaybackDocument
                     break;
 
                 case CameraMoveEvent camera when camera.P is { } camId && tracks.TryGetValue(camId, out var camTrack):
-                    camTrack.Apply(camera.T, pose =>
-                    {
-                        pose.Origin = camera.Origin;
-                        pose.Angles = camera.Angles;
-                    });
+                {
+                    var pose = camTrack.At(camera.T);
+                    pose.Origin = camera.Origin;
+                    pose.Angles = camera.Angles;
                     break;
+                }
 
                 case MoveEvent move when IsBody(move, entityToPlayer, tracks, out var moveTrack):
-                    moveTrack.Apply(move.T, pose => pose.Origin = move.Origin);
+                    moveTrack.At(move.T).Origin = move.Origin;
                     break;
 
                 case LookEvent look when IsBody(look, entityToPlayer, tracks, out var lookTrack):
-                    lookTrack.Apply(look.T, pose => pose.Angles = look.Angles);
+                    lookTrack.At(look.T).Angles = look.Angles;
                     break;
 
                 // Vehicles, physics props and scripted props: their full rotation over time.
@@ -112,55 +113,58 @@ public sealed class PlaybackDocument
                     break;
 
                 case StateEvent state when IsBody(state, entityToPlayer, tracks, out var stateTrack):
-                    stateTrack.Apply(state.T, pose =>
-                    {
-                        pose.Health = state.Health ?? pose.Health;
-                        pose.LifeState = state.LifeState ?? pose.LifeState;
-                        pose.Flags = state.Flags ?? pose.Flags;
-                        pose.Team = state.Team ?? pose.Team;
-                        pose.ModelIndex = state.ModelIndex ?? pose.ModelIndex;
-                        pose.Skin = state.Skin ?? pose.Skin;
-                        pose.Body = state.Body ?? pose.Body;
-                    });
+                {
+                    var pose = stateTrack.At(state.T);
+                    pose.Health = state.Health ?? pose.Health;
+                    pose.LifeState = state.LifeState ?? pose.LifeState;
+                    pose.Flags = state.Flags ?? pose.Flags;
+                    pose.Team = state.Team ?? pose.Team;
+                    pose.ModelIndex = state.ModelIndex ?? pose.ModelIndex;
+                    pose.Skin = state.Skin ?? pose.Skin;
+                    pose.Body = state.Body ?? pose.Body;
                     break;
+                }
 
                 case PlayerVehicleEvent vehicle
                     when IsBody(vehicle, entityToPlayer, tracks, out var vehicleTrack):
-                    vehicleTrack.Apply(vehicle.T, pose =>
-                    {
-                        pose.VehicleKnown = true;
-                        pose.VehicleChanged = true;
-                        pose.Vehicle = vehicle.Vehicle;
-                        pose.Parent = vehicle.Parent;
-                    });
+                {
+                    var pose = vehicleTrack.At(vehicle.T);
+                    pose.VehicleKnown = true;
+                    pose.VehicleChanged = true;
+                    pose.Vehicle = vehicle.Vehicle;
+                    pose.Parent = vehicle.Parent;
                     break;
+                }
 
                 case AnimEvent anim when IsBody(anim, entityToPlayer, tracks, out var animTrack):
-                    animTrack.Apply(anim.T, pose =>
-                    {
-                        pose.Sequence = anim.Sequence ?? pose.Sequence;
-                        pose.Cycle = anim.Cycle ?? pose.Cycle;
-                        pose.PlaybackRate = anim.PlaybackRate ?? pose.PlaybackRate;
-                    });
+                {
+                    var pose = animTrack.At(anim.T);
+                    pose.Sequence = anim.Sequence ?? pose.Sequence;
+                    pose.Cycle = anim.Cycle ?? pose.Cycle;
+                    pose.PlaybackRate = anim.PlaybackRate ?? pose.PlaybackRate;
                     break;
+                }
 
                 case WeaponEvent weapon when IsBody(weapon, entityToPlayer, tracks, out var weaponTrack):
-                    weaponTrack.Apply(weapon.T, pose => pose.Weapon = weapon.Name ?? pose.Weapon);
+                {
+                    var pose = weaponTrack.At(weapon.T);
+                    pose.Weapon = weapon.Name ?? pose.Weapon;
                     break;
+                }
 
                 case SpawnEvent spawn when spawn.IsPlayer && IsBody(spawn, entityToPlayer, tracks, out var spawnTrack):
-                    spawnTrack.Apply(spawn.T, pose =>
-                    {
-                        pose.Spawned = true;
-                        pose.Origin = spawn.Origin ?? pose.Origin;
-                        pose.ModelIndex = spawn.ModelIndex ?? pose.ModelIndex;
-                        pose.Health = spawn.Health ?? pose.Health;
-                        pose.Weapon = spawn.HeldWeapon ?? pose.Weapon;
-                    });
+                {
+                    var pose = spawnTrack.At(spawn.T);
+                    pose.Spawned = true;
+                    pose.Origin = spawn.Origin ?? pose.Origin;
+                    pose.ModelIndex = spawn.ModelIndex ?? pose.ModelIndex;
+                    pose.Health = spawn.Health ?? pose.Health;
+                    pose.Weapon = spawn.HeldWeapon ?? pose.Weapon;
                     break;
+                }
 
                 case RemoveEvent remove when IsBody(remove, entityToPlayer, tracks, out var removeTrack):
-                    removeTrack.Apply(remove.T, pose => pose.Gone = true);
+                    removeTrack.At(remove.T).Gone = true;
                     break;
 
                 case SpawnEvent spawn:
@@ -168,7 +172,7 @@ public sealed class PlaybackDocument
                     if (spawn.IsWeapon && spawn.Name is { Length: > 0 } && spawn.P is { } holderId
                         && tracks.TryGetValue(holderId, out var holder))
                     {
-                        holder.Apply(spawn.T, pose => pose.Weapon ??= spawn.Name);
+                        holder.At(spawn.T).Weapon ??= spawn.Name;
                     }
 
                     var row = ObjectRow.FromSpawn(spawn);
@@ -303,26 +307,184 @@ public sealed class PlaybackDocument
         return new PlaybackDocument(ordered, objects, tickRate, precache);
     }
 
-    public void Write(Utf8JsonWriter writer)
+    /// <summary>Gives each player its voice clips, for a document built before they were decoded.</summary>
+    public void AttachVoice(IReadOnlyList<VoiceClip> clips)
     {
-        writer.WriteStartArray("players");
         foreach (var track in _tracks)
         {
-            WritePlayer(writer, track);
+            track.AttachVoice(clips);
+        }
+    }
+
+    public void Write(Utf8JsonWriter writer) => Write(writer, null);
+
+    /// <summary>
+    /// Writes the players and objects. Given the stream the writer writes to, compact output is
+    /// written in pieces rendered on every core (see <see cref="OrderedPieces"/>): each player's
+    /// opening, runs of its ticks and its closing, and runs of objects.
+    /// </summary>
+    public void Write(Utf8JsonWriter writer, Stream? output)
+    {
+        if (output is null || writer.Options.Indented)
+        {
+            writer.WriteStartArray("players");
+            WriteItems(writer, _tracks, 1, WritePlayer);
+            writer.WriteEndArray();
+
+            writer.WriteStartArray("objects");
+            WriteItems(writer, _objects, 256, WriteObject);
+            writer.WriteEndArray();
+            return;
         }
 
+        const int TicksPerPiece = 2048;
+        const int ObjectsPerPiece = 256;
+        var pieces = new List<Action<ArrayBufferWriter<byte>>>();
+        for (var p = 0; p < _tracks.Count; p++)
+        {
+            var track = _tracks[p];
+            var first = p == 0;
+            pieces.Add(buffer =>
+            {
+                if (!first)
+                {
+                    OrderedPieces.Raw(buffer, ',');
+                }
+
+                JsonSection.Render(chunk => WritePlayerHead(chunk, track), buffer);
+            });
+            for (var from = 0; from < track.Ticks.Count; from += TicksPerPiece)
+            {
+                var start = from;
+                var end = Math.Min(track.Ticks.Count, from + TicksPerPiece);
+                pieces.Add(buffer =>
+                {
+                    if (start > 0)
+                    {
+                        OrderedPieces.Raw(buffer, ',');
+                    }
+
+                    JsonSection.Render(chunk =>
+                    {
+                        for (var k = start; k < end; k++)
+                        {
+                            WritePose(chunk, track.Ticks[k]);
+                        }
+                    }, buffer);
+                });
+            }
+
+            pieces.Add(buffer =>
+            {
+                OrderedPieces.Raw(buffer, ']');
+                if (track.Chat.Count > 0)
+                {
+                    OrderedPieces.Raw(buffer, ',');
+                    JsonSection.Render(chunk => WritePlayerChat(chunk, track), buffer);
+                }
+
+                OrderedPieces.Raw(buffer, '}');
+            });
+        }
+
+        writer.WriteStartArray("players");
+        writer.Flush();
+        OrderedPieces.Write(output, pieces);
         writer.WriteEndArray();
 
-        writer.WriteStartArray("objects");
-        foreach (var row in _objects)
+        pieces.Clear();
+        for (var from = 0; from < _objects.Count; from += ObjectsPerPiece)
         {
-            WriteObject(writer, row);
+            var start = from;
+            var end = Math.Min(_objects.Count, from + ObjectsPerPiece);
+            pieces.Add(buffer =>
+            {
+                if (start > 0)
+                {
+                    OrderedPieces.Raw(buffer, ',');
+                }
+
+                JsonSection.Render(chunk =>
+                {
+                    for (var k = start; k < end; k++)
+                    {
+                        WriteObject(chunk, _objects[k]);
+                    }
+                }, buffer);
+            });
         }
 
+        writer.WriteStartArray("objects");
+        writer.Flush();
+        OrderedPieces.Write(output, pieces);
         writer.WriteEndArray();
     }
 
+    /// <summary>
+    /// Writes array elements in order. In compact output they are written in chunks on every
+    /// core, a window of chunks at a time, each into a buffer of its own copied in as raw JSON.
+    /// </summary>
+    private static void WriteItems<T>(
+        Utf8JsonWriter writer,
+        IReadOnlyList<T> items,
+        int chunkSize,
+        Action<Utf8JsonWriter, T> write)
+    {
+        if (writer.Options.Indented)
+        {
+            foreach (var item in items)
+            {
+                write(writer, item);
+                JsonExporter.FlushIfFull(writer);
+            }
+
+            return;
+        }
+
+        const int Window = 64;
+        var chunks = (items.Count + chunkSize - 1) / chunkSize;
+        var buffers = new ArrayBufferWriter<byte>?[Math.Min(Window, chunks)];
+        for (var first = 0; first < chunks; first += Window)
+        {
+            var count = Math.Min(Window, chunks - first);
+            Parallel.For(0, count, i =>
+            {
+                var from = (first + i) * chunkSize;
+                var to = Math.Min(items.Count, from + chunkSize);
+                var buffer = buffers[i] ??= new ArrayBufferWriter<byte>(1 << 16);
+                buffer.ResetWrittenCount();
+                JsonSection.Render(chunk =>
+                {
+                    for (var k = from; k < to; k++)
+                    {
+                        write(chunk, items[k]);
+                    }
+                }, buffer);
+            });
+            for (var i = 0; i < count; i++)
+            {
+                writer.WriteRawValue(buffers[i]!.WrittenSpan, skipInputValidation: true);
+                JsonExporter.FlushIfFull(writer);
+            }
+        }
+    }
+
     private void WritePlayer(Utf8JsonWriter writer, PlayerTrack track)
+    {
+        WritePlayerHead(writer, track);
+        foreach (var pose in track.Ticks)
+        {
+            JsonExporter.FlushIfFull(writer);
+            WritePose(writer, pose);
+        }
+
+        writer.WriteEndArray();
+        WritePlayerChat(writer, track);
+        writer.WriteEndObject();
+    }
+
+    /// <summary>A player's object up to the opening of its ticks array.</summary>
+    private void WritePlayerHead(Utf8JsonWriter writer, PlayerTrack track)
     {
         var player = track.Player;
         writer.WriteStartObject();
@@ -386,57 +548,59 @@ public sealed class PlaybackDocument
         }
 
         writer.WriteStartArray("ticks");
-        foreach (var pose in track.Ticks)
+    }
+
+    private void WritePose(Utf8JsonWriter writer, PlayerPose pose)
+    {
+        writer.WriteStartObject();
+        writer.WriteNumber("t", pose.T);
+        writer.WriteNumber("time", Time(pose.T));
+        WriteVec(writer, pose.Origin);
+        WriteAngles(writer, pose.Angles);
+        if (pose.Weapon is { Length: > 0 })
         {
-            writer.WriteStartObject();
-            writer.WriteNumber("t", pose.T);
-            writer.WriteNumber("time", Time(pose.T));
-            WriteVec(writer, pose.Origin);
-            WriteAngles(writer, pose.Angles);
-            if (pose.Weapon is { Length: > 0 })
-            {
-                writer.WriteString("weapon", pose.Weapon);
-            }
-
-            WriteOptionalInt(writer, "health", pose.Health);
-            WriteOptionalInt(writer, "lifeState", pose.LifeState);
-            WriteOptionalInt(writer, "flags", pose.Flags);
-            WriteOptionalInt(writer, "team", pose.Team);
-            WriteModel(writer, pose.ModelIndex);
-            WriteOptionalInt(writer, "skin", pose.Skin);
-            WriteOptionalInt(writer, "body", pose.Body);
-            WriteOptionalInt(writer, "sequence", pose.Sequence);
-            if (pose.Cycle is { } cycle)
-            {
-                writer.WriteNumber("cycle", cycle);
-            }
-
-            if (pose.PlaybackRate is { } rate)
-            {
-                writer.WriteNumber("playbackRate", rate);
-            }
-
-            if (pose.VehicleChanged)
-            {
-                writer.WriteNumber("vehicle", pose.Vehicle ?? -1);
-                writer.WriteNumber("parent", pose.Parent ?? -1);
-            }
-
-            if (pose.Spawned)
-            {
-                writer.WriteBoolean("spawn", true);
-            }
-
-            if (pose.Gone)
-            {
-                writer.WriteBoolean("gone", true);
-            }
-
-            writer.WriteEndObject();
+            writer.WriteString("weapon", pose.Weapon);
         }
 
-        writer.WriteEndArray();
+        WriteOptionalInt(writer, "health", pose.Health);
+        WriteOptionalInt(writer, "lifeState", pose.LifeState);
+        WriteOptionalInt(writer, "flags", pose.Flags);
+        WriteOptionalInt(writer, "team", pose.Team);
+        WriteModel(writer, pose.ModelIndex);
+        WriteOptionalInt(writer, "skin", pose.Skin);
+        WriteOptionalInt(writer, "body", pose.Body);
+        WriteOptionalInt(writer, "sequence", pose.Sequence);
+        if (pose.Cycle is { } cycle)
+        {
+            writer.WriteNumber("cycle", cycle);
+        }
 
+        if (pose.PlaybackRate is { } rate)
+        {
+            writer.WriteNumber("playbackRate", rate);
+        }
+
+        if (pose.VehicleChanged)
+        {
+            writer.WriteNumber("vehicle", pose.Vehicle ?? -1);
+            writer.WriteNumber("parent", pose.Parent ?? -1);
+        }
+
+        if (pose.Spawned)
+        {
+            writer.WriteBoolean("spawn", true);
+        }
+
+        if (pose.Gone)
+        {
+            writer.WriteBoolean("gone", true);
+        }
+
+        writer.WriteEndObject();
+    }
+
+    private void WritePlayerChat(Utf8JsonWriter writer, PlayerTrack track)
+    {
         if (track.Chat.Count > 0)
         {
             writer.WriteStartArray("chat");
@@ -456,8 +620,6 @@ public sealed class PlaybackDocument
 
             writer.WriteEndArray();
         }
-
-        writer.WriteEndObject();
     }
 
     private void WriteObject(Utf8JsonWriter writer, ObjectRow row)
@@ -639,6 +801,19 @@ public sealed class PlaybackDocument
         }
     }
 
+    private static bool HasChat(List<ChatRow> chat, int tick, string text)
+    {
+        foreach (var row in chat)
+        {
+            if (row.T == tick && row.Text == text)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool InWindow(int tick, int? fromTick, int? toTick) =>
         (fromTick is null || tick >= fromTick) && (toTick is null || tick <= toTick);
 
@@ -694,6 +869,7 @@ public sealed class PlaybackDocument
         public PlayerTrack(DemoPlayer player, IReadOnlyList<VoiceClip> voice, int? fromTick, int? toTick)
         {
             Player = player;
+            _voicePlayer = player;
             Voice = voice;
             _fromTick = fromTick;
             _toTick = toTick;
@@ -701,7 +877,13 @@ public sealed class PlaybackDocument
 
         public DemoPlayer Player { get; private set; }
 
-        public IReadOnlyList<VoiceClip> Voice { get; }
+        public IReadOnlyList<VoiceClip> Voice { get; private set; }
+
+        // Clips are matched to the player the track was made for, not one bound to it later.
+        private readonly DemoPlayer _voicePlayer;
+
+        public void AttachVoice(IReadOnlyList<VoiceClip> clips) =>
+            Voice = ClipsFor(clips, _voicePlayer, _fromTick, _toTick);
 
         public List<PlayerPose> Ticks { get; } = [];
 
@@ -714,7 +896,8 @@ public sealed class PlaybackDocument
         private readonly int? _toTick;
         private int? _openTick;
 
-        public void Apply(int tick, Action<PlayerPose> update)
+        /// <summary>The pose being built for a tick, the previous tick's pose written first.</summary>
+        public PlayerPose At(int tick)
         {
             if (_openTick is { } open && open != tick)
             {
@@ -722,7 +905,7 @@ public sealed class PlaybackDocument
             }
 
             _openTick = tick;
-            update(_state);
+            return _state;
         }
 
         public void Flush()

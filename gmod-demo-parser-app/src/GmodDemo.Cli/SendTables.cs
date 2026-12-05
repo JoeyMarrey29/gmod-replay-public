@@ -65,6 +65,35 @@ public sealed record FlattenedProp(int Index, string Table, string Name, SendPro
 {
     /// <summary>Which of the properties the entity world follows this is, if any.</summary>
     public PropKind Kind { get; } = PropKinds.Of(Name);
+
+    /// <summary>What a weapon's update of this property is logged as, if anything.</summary>
+    public WeaponPropTag WeaponTag { get; } = PropKinds.WeaponTagOf(Table, Name);
+
+    /// <summary>Which view model field this property is, if any.</summary>
+    public ViewModelPropTag ViewModelTag { get; } = PropKinds.ViewModelTagOf(Name);
+
+    /// <summary>The bone of an <c>m_ragPos</c> or <c>m_ragAngles</c> element; null for anything else.</summary>
+    public int? RagdollBone { get; } = PropKinds.RagdollBoneOf(Name);
+
+    /// <summary>Whether a ragdoll bone property is a position (otherwise an angle).</summary>
+    public bool RagdollPosition { get; } = Name.StartsWith("m_ragPos", StringComparison.Ordinal);
+
+    /// <summary>The pose parameter an <c>m_flPoseParameter</c> element sets, or -1.</summary>
+    public int PoseIndex { get; } = Table == "m_flPoseParameter" && int.TryParse(Name, out var pose) ? pose : -1;
+
+    /// <summary>The player slot an <c>m_iTeam</c> element of the scoreboard entity is for.</summary>
+    public int? TeamSlot { get; } = Table == "m_iTeam" && int.TryParse(Name, out var slot) ? slot : null;
+}
+
+/// <summary>Weapon properties that are logged, matched by table and name in this order.</summary>
+public enum WeaponPropTag : byte
+{
+    None, HoldType, MuzzleFlashParity, Owner, Attachments, GrenadeState, Aim, Passive, Reload,
+}
+
+public enum ViewModelPropTag : byte
+{
+    None, ModelIndex, Sequence, ViewModelIndex, NewSequenceParity, AnimationParity, Weapon, Owner, Effects, PlaybackRate,
 }
 
 /// <summary>
@@ -86,6 +115,51 @@ public enum PropKind : byte
 
 public static class PropKinds
 {
+    public static WeaponPropTag WeaponTagOf(string table, string name)
+    {
+        if (table == "DT_WeaponSWEP" && name == "m_strHoldType") return WeaponPropTag.HoldType;
+        if (name == "m_nMuzzleFlashParity") return WeaponPropTag.MuzzleFlashParity;
+        if (name == "m_hOwner" && table == "DT_BaseCombatWeapon") return WeaponPropTag.Owner;
+        if (name == "m_GMOD_String0") return WeaponPropTag.Attachments;
+        if (table == "m_GMOD_int" && name == "001") return WeaponPropTag.GrenadeState;
+        return (table, name) switch
+        {
+            ("m_GMOD_float", "004") => WeaponPropTag.Aim,
+            ("m_GMOD_bool", "000") => WeaponPropTag.Passive,
+            ("m_GMOD_bool", "001") => WeaponPropTag.Reload,
+            _ => WeaponPropTag.None,
+        };
+    }
+
+    public static ViewModelPropTag ViewModelTagOf(string name) => name switch
+    {
+        "m_nModelIndex" => ViewModelPropTag.ModelIndex,
+        "m_nSequence" => ViewModelPropTag.Sequence,
+        "m_nViewModelIndex" => ViewModelPropTag.ViewModelIndex,
+        "m_nNewSequenceParity" => ViewModelPropTag.NewSequenceParity,
+        "m_nAnimationParity" => ViewModelPropTag.AnimationParity,
+        "m_hWeapon" => ViewModelPropTag.Weapon,
+        "m_hOwner" => ViewModelPropTag.Owner,
+        "m_fEffects" => ViewModelPropTag.Effects,
+        "m_flPlaybackRate" => ViewModelPropTag.PlaybackRate,
+        _ => ViewModelPropTag.None,
+    };
+
+    public static int? RagdollBoneOf(string name)
+    {
+        if (!name.StartsWith("m_ragPos", StringComparison.Ordinal)
+            && !name.StartsWith("m_ragAngles", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var open = name.IndexOf('[');
+        var close = name.IndexOf(']');
+        return open < 0 || close <= open
+            || !int.TryParse(name.AsSpan(open + 1, close - open - 1).Trim(), out var bone)
+            ? null : bone;
+    }
+
     public static PropKind Of(string name) => name switch
     {
         "m_vecOrigin" => PropKind.Origin,
@@ -189,6 +263,76 @@ public sealed class ServerClass
 
     private string? _stockName;
     private bool _stockNameResolved;
+
+    /// <summary>
+    /// True when every field the entity world follows is written by one property of this class
+    /// (or only by independent vector components). Then applying a baseline and then a delta
+    /// leaves the same state as applying their index-ordered merge.
+    /// </summary>
+    public bool ApplyOrderFree => _applyOrderFree ??= ComputeApplyOrderFree();
+
+    private bool? _applyOrderFree;
+
+    /// <summary>
+    /// The kinds (one bit each) of the field groups more than one of the class's properties
+    /// write: a whole vector and its components are one group. An update that writes none of
+    /// them leaves the same state applied over its baseline's state as merged with it in order.
+    /// </summary>
+    public ulong ContendedKinds => _contendedKinds ??= ComputeContendedKinds();
+
+    private ulong? _contendedKinds;
+
+    private static int KindGroup(PropKind kind) => kind switch
+    {
+        PropKind.Origin or PropKind.OriginX or PropKind.OriginY or PropKind.OriginZ => (int)PropKind.Origin,
+        PropKind.Rotation or PropKind.RotationX or PropKind.RotationY or PropKind.RotationZ => (int)PropKind.Rotation,
+        PropKind.EyeAngles or PropKind.EyeAnglesX or PropKind.EyeAnglesY or PropKind.EyeAnglesZ => (int)PropKind.EyeAngles,
+        PropKind.ViewOffset or PropKind.ViewOffsetX or PropKind.ViewOffsetY or PropKind.ViewOffsetZ => (int)PropKind.ViewOffset,
+        _ => (int)kind,
+    };
+
+    private ulong ComputeContendedKinds()
+    {
+        var writers = new int[64];
+        foreach (var prop in Flattened)
+        {
+            if (prop.Kind != PropKind.Other)
+            {
+                writers[KindGroup(prop.Kind)]++;
+            }
+        }
+
+        var mask = 0UL;
+        foreach (var kind in Enum.GetValues<PropKind>())
+        {
+            if (kind != PropKind.Other && writers[KindGroup(kind)] > 1)
+            {
+                mask |= 1UL << (int)kind;
+            }
+        }
+
+        return mask;
+    }
+
+    private bool ComputeApplyOrderFree()
+    {
+        var seen = new HashSet<PropKind>();
+        foreach (var prop in Flattened)
+        {
+            if (prop.Kind != PropKind.Other && !seen.Add(prop.Kind))
+            {
+                return false;
+            }
+        }
+
+        static bool Both(HashSet<PropKind> kinds, PropKind whole, PropKind x, PropKind y, PropKind z) =>
+            kinds.Contains(whole) && (kinds.Contains(x) || kinds.Contains(y) || kinds.Contains(z));
+
+        return !Both(seen, PropKind.Origin, PropKind.OriginX, PropKind.OriginY, PropKind.OriginZ)
+            && !Both(seen, PropKind.Rotation, PropKind.RotationX, PropKind.RotationY, PropKind.RotationZ)
+            && !Both(seen, PropKind.EyeAngles, PropKind.EyeAnglesX, PropKind.EyeAnglesY, PropKind.EyeAnglesZ)
+            && !Both(seen, PropKind.ViewOffset, PropKind.ViewOffsetX, PropKind.ViewOffsetY, PropKind.ViewOffsetZ);
+    }
 }
 
 /// <summary>
