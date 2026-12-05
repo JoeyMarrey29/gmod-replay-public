@@ -100,6 +100,14 @@ void NameTags::paint(HDC dc, int width, int height, const std::vector<NameTag>& 
             GetTextMetricsW(dc, &metrics);
             bottom -= metrics.tmHeight - 1;
         }
+        if (!tag->steam_id.empty()) {
+            SelectObject(dc, job_font);
+            outlined_text(dc, tag->steam_id, center, bottom, RGB(160, 160, 160));
+            widen(tag->steam_id);
+            TEXTMETRICW metrics{};
+            GetTextMetricsW(dc, &metrics);
+            bottom -= metrics.tmHeight - 1;
+        }
         if (tag->hovered) {
             // A frame around the tag marks the player the cursor would select.
             const RECT frame{center - block_width / 2 - 4, bottom - 2, center + block_width / 2 + 5,

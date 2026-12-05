@@ -681,6 +681,11 @@ StaticPropMeshResult StaticPropMeshImporter::read(
     }
     return result;
 }
+std::array<float, 12> plain_prop_pose(const std::filesystem::path& path) {
+    auto pose = idle_pose_transform(read_file(path));
+    if (is_identity_transform(pose)) pose = idle_pose_via_animation(path);
+    return pose;
+}
 std::vector<ModelBodyGroup> read_bodygroups(const std::filesystem::path& path) {
     const auto mdl = read_file(path);
     const auto size = count(value<std::int32_t>(mdl, 232), "MDL bodypart");

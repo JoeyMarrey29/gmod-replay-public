@@ -15,8 +15,9 @@ struct NameTag {
     float depth = 0.0f;
     std::wstring name;
     std::wstring steam;  // Steam profile name, drawn small above the character name
+    std::wstring steam_id;  // SteamID, drawn small above the Steam name
     std::wstring job;  // empty for citizens
-    std::wstring status;  // weapon state: "SCOPED IN", "AIMING", "RELOADING"; empty otherwise
+    std::wstring status;  // comma-separated statuses (restrained, NLR, BOLO, SCOPED IN, ...); empty for none
     bool hovered = false;  // under the cursor (clickable) or open in the player card
     COLORREF color = RGB(0, 255, 0);
     bool scoped = false;

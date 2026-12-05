@@ -619,15 +619,17 @@ public sealed partial class PerpheadsMessageDecoder
                 writer.WritePropertyName("value");
                 WriteValue(writer, item.Value);
             }
-            // FLASHED is a CurTime deadline, not a duration or a demo-relative timestamp.
-            if (string.Equals(item.Key, "flashed", StringComparison.OrdinalIgnoreCase)
+            // FLASHED and NLRTime are CurTime deadlines, not durations or demo-relative timestamps.
+            var deadlineKey = string.Equals(item.Key, "flashed", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(item.Key, "nlrtime", StringComparison.OrdinalIgnoreCase);
+            if (deadlineKey
                 && item.Op == "set" && item.Value is float deadline
                 && float.IsFinite(deadline) && tickRate > 0)
             {
                 if (item.ServerTick is { } serverTick && item.ServerTickRate is { } serverRate)
                     writer.WriteNumber("endTime", ((double)deadline * serverRate - serverTick + item.Tick) / tickRate);
                 else
-                    Console.Error.WriteLine($"FLASH_CLOCK_UNAVAILABLE tick={item.Tick} entity={item.Entity}");
+                    Console.Error.WriteLine($"DEADLINE_CLOCK_UNAVAILABLE key={item.Key} tick={item.Tick} entity={item.Entity}");
             }
 
             writer.WriteEndObject();

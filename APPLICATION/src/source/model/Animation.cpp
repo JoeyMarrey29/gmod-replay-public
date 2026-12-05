@@ -307,6 +307,8 @@ AnimationModel::AnimationModel(const std::filesystem::path& mdl, const std::file
         desc.index = bytes.get<std::int32_t>(base + 56);
         desc.section_index = bytes.get<std::int32_t>(base + 80);
         desc.section_frames = bytes.get<std::int32_t>(base + 84);
+        desc.ik_rules = bytes.get<std::int32_t>(base + 60);
+        desc.local_hierarchy = bytes.get<std::int32_t>(base + 72);
         const auto movements = bytes.get<std::int32_t>(base + 20);
         if (movements > 0 && desc.fps > 0.0f && desc.frames > 1) {
             const auto movement_offset = bytes.get<std::int32_t>(base + 24);
@@ -625,6 +627,32 @@ void AnimationModel::apply_gesture(std::vector<BonePose>& pose, int sequence,
             blend_poses_weighted(pose, layer_pose, amount, layer_weights);
         }
     }
+}
+
+bool AnimationModel::has_ik(int sequence) const {
+    if (sequence < 0 || static_cast<std::size_t>(sequence) >= sequences_.size()) return false;
+    const auto& anims = sequences_[static_cast<std::size_t>(sequence)].anims;
+    return std::any_of(anims.begin(), anims.end(), [&](int anim) {
+        return anim >= 0 && static_cast<std::size_t>(anim) < anims_.size() && anims_[anim].ik_rules > 0;
+    });
+}
+
+std::string AnimationModel::describe_sequence(int sequence) const {
+    if (sequence < 0 || static_cast<std::size_t>(sequence) >= sequences_.size()) return "none";
+    const auto& entry = sequences_[static_cast<std::size_t>(sequence)];
+    std::string text = entry.name + " act=" + entry.activity + " flags=" + std::to_string(entry.flags)
+        + " delta=" + std::to_string(is_delta(sequence)) + " bones:";
+    for (std::size_t bone = 0; bone < bones_.size(); ++bone) {
+        const float weight = bone < entry.weights.size() ? entry.weights[bone] : 1.0f;
+        if (weight > 0.0f) text += " " + bones_[bone].name + "=" + std::to_string(weight).substr(0, 4);
+    }
+    for (const int anim : entry.anims) {
+        if (anim < 0 || static_cast<std::size_t>(anim) >= anims_.size()) continue;
+        text += " | anim " + std::to_string(anim) + " ik=" + std::to_string(anims_[anim].ik_rules)
+            + " hierarchy=" + std::to_string(anims_[anim].local_hierarchy);
+    }
+    for (const auto& layer : entry.layers) text += " | layer " + describe_sequence(layer.sequence);
+    return text;
 }
 
 void blend_poses_weighted(std::vector<BonePose>& a, const std::vector<BonePose>& b, float t,

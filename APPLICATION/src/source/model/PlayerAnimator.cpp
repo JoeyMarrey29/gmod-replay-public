@@ -15,6 +15,98 @@ float smoothstep(float low, float high, float value) {
     return t * t * (3.0f - 2.0f * t);
 }
 
+// Rigid transforms as (quaternion x, y, z, w; position) for the IK below.
+struct Rigid {
+    float q[4]{0.0f, 0.0f, 0.0f, 1.0f};
+    float p[3]{};
+};
+
+void quat_multiply(const float a[4], const float b[4], float out[4]) {
+    const float x = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    const float y = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    const float z = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    const float w = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+    out[0] = x; out[1] = y; out[2] = z; out[3] = w;
+}
+
+void quat_conjugate(const float a[4], float out[4]) {
+    out[0] = -a[0]; out[1] = -a[1]; out[2] = -a[2]; out[3] = a[3];
+}
+
+void quat_rotate(const float q[4], const float v[3], float out[3]) {
+    const float t[3]{2.0f * (q[1] * v[2] - q[2] * v[1]), 2.0f * (q[2] * v[0] - q[0] * v[2]),
+                     2.0f * (q[0] * v[1] - q[1] * v[0])};
+    out[0] = v[0] + q[3] * t[0] + (q[1] * t[2] - q[2] * t[1]);
+    out[1] = v[1] + q[3] * t[1] + (q[2] * t[0] - q[0] * t[2]);
+    out[2] = v[2] + q[3] * t[2] + (q[0] * t[1] - q[1] * t[0]);
+}
+
+Rigid compose(const Rigid& a, const Rigid& b) {
+    Rigid out;
+    quat_multiply(a.q, b.q, out.q);
+    quat_rotate(a.q, b.p, out.p);
+    for (int axis = 0; axis < 3; ++axis) out.p[axis] += a.p[axis];
+    return out;
+}
+
+Rigid inverse(const Rigid& a) {
+    Rigid out;
+    quat_conjugate(a.q, out.q);
+    quat_rotate(out.q, a.p, out.p);
+    for (float& value : out.p) value = -value;
+    return out;
+}
+
+// Model-space transform of every bone (parents come before their children).
+std::vector<Rigid> model_space(const std::vector<Bone>& bones, const std::vector<BonePose>& pose) {
+    std::vector<Rigid> world(bones.size());
+    for (std::size_t index = 0; index < bones.size() && index < pose.size(); ++index) {
+        Rigid local;
+        std::copy(pose[index].quat, pose[index].quat + 4, local.q);
+        std::copy(pose[index].pos, pose[index].pos + 3, local.p);
+        const int parent = bones[index].parent;
+        world[index] = parent >= 0 && static_cast<std::size_t>(parent) < index
+            ? compose(world[static_cast<std::size_t>(parent)], local) : local;
+    }
+    return world;
+}
+
+float length3(const float v[3]) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+
+// The shortest rotation turning direction `from` onto `to`.
+void rotation_between(const float from[3], const float to[3], float out[4]) {
+    const float a = length3(from), b = length3(to);
+    out[0] = out[1] = out[2] = 0.0f; out[3] = 1.0f;
+    if (a < 1e-5f || b < 1e-5f) return;
+    const float f[3]{from[0] / a, from[1] / a, from[2] / a};
+    const float t[3]{to[0] / b, to[1] / b, to[2] / b};
+    const float dot = f[0] * t[0] + f[1] * t[1] + f[2] * t[2];
+    if (dot < -0.9999f) return;  // opposite: leave it rather than pick an arbitrary axis
+    out[0] = f[1] * t[2] - f[2] * t[1];
+    out[1] = f[2] * t[0] - f[0] * t[2];
+    out[2] = f[0] * t[1] - f[1] * t[0];
+    out[3] = 1.0f + dot;
+    const float n = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]);
+    for (int i = 0; i < 4; ++i) out[i] /= n;
+}
+
+void quat_slerp(const float a[4], const float b[4], float t, float out[4]) {
+    float dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    float sign = 1.0f;
+    if (dot < 0.0f) { dot = -dot; sign = -1.0f; }
+    float wa = 1.0f - t, wb = t;
+    if (dot < 0.9995f) {
+        const float angle = std::acos(std::clamp(dot, -1.0f, 1.0f));
+        const float s = std::sin(angle);
+        wa = std::sin((1.0f - t) * angle) / s;
+        wb = std::sin(t * angle) / s;
+    }
+    float n = 0.0f;
+    for (int i = 0; i < 4; ++i) { out[i] = wa * a[i] + wb * sign * b[i]; n += out[i] * out[i]; }
+    n = std::sqrt(n);
+    for (int i = 0; i < 4; ++i) out[i] /= n;
+}
+
 } // namespace
 
 PlayerAnimator::PlayerAnimator(const std::filesystem::path& animation_mdl,
@@ -62,6 +154,22 @@ PlayerAnimator::PlayerAnimator(const std::filesystem::path& animation_mdl,
             if (set.run < 0) set.run = run_;
             if (set.crouch_walk < 0) set.crouch_walk = crouch_walk_;
             holds_.emplace(hold, set);
+        }
+    }
+    {
+        const auto& bones = animation_.bones();
+        const auto find = [&](std::string_view name) {
+            for (std::size_t index = 0; index < bones.size(); ++index)
+                if (bones[index].name == name) return static_cast<int>(index);
+            return -1;
+        };
+        head_bone_ = find("valvebiped.bip01_head1");
+        const char* sides[2]{"l", "r"};
+        for (int side = 0; side < 2; ++side) {
+            const std::string prefix = std::string("valvebiped.bip01_") + sides[side] + "_";
+            arm_bones_[side][0] = find(prefix + "upperarm");
+            arm_bones_[side][1] = find(prefix + "forearm");
+            arm_bones_[side][2] = find(prefix + "hand");
         }
     }
     for (const auto& name : names_) {
@@ -167,6 +275,8 @@ void PlayerAnimator::update(State& state, const Input& input, float dt,
         animation_.apply_gesture(pose_a, sequence, actual, cycle, std::min(weight, 1.0f));
     };
     layer_gesture(input.hold_gesture, 0.0f, input.hold_weight);
+    if (input.hold_weight > 0.0f && animation_.has_ik(input.hold_gesture))
+        reach_with_hand(pose_a, input.hold_gesture, actual, std::min(input.hold_weight, 1.0f));
     if (input.act >= 0) {
         const float length = std::max(animation_.duration(input.act, actual), 0.05f);
         float cycle = input.act_elapsed / length;
@@ -214,6 +324,98 @@ void PlayerAnimator::update(State& state, const Input& input, float dt,
         }
     }
     poser_.palette(pose_a, palette);
+}
+
+void PlayerAnimator::reach_with_hand(std::vector<BonePose>& pose, int gesture,
+                                     const std::vector<float>& parameters, float weight) const {
+    const auto& bones = animation_.bones();
+    if (head_bone_ < 0 || pose.size() < bones.size()) return;
+    // The arm the gesture weights (ph_phone and ph_radio hold the left hand up).
+    const auto& weights = animation_.bone_weights(gesture);
+    int side = -1;
+    for (int candidate = 0; candidate < 2 && side < 0; ++candidate) {
+        const int hand = arm_bones_[candidate][2];
+        if (hand >= 0 && (weights.empty() || (static_cast<std::size_t>(hand) < weights.size() && weights[hand] > 0.0f)))
+            side = candidate;
+    }
+    if (side < 0) return;
+    const int upper = arm_bones_[side][0], fore = arm_bones_[side][1], hand = arm_bones_[side][2];
+    if (upper < 0 || fore < 0 || hand < 0 || bones[fore].parent != upper || bones[hand].parent != fore) return;
+
+    // Where the gesture alone puts the hand, relative to the head.
+    std::vector<BonePose> alone;
+    animation_.sample(gesture, parameters, 0.0f, alone);
+    const auto authored = model_space(bones, alone);
+    const Rigid relative = compose(inverse(authored[head_bone_]), authored[hand]);
+
+    const auto world = model_space(bones, pose);
+    const Rigid target = compose(world[head_bone_], relative);
+    const float* u = world[upper].p;
+    const float* f = world[fore].p;
+    const float* h = world[hand].p;
+    float goal[3];
+    for (int axis = 0; axis < 3; ++axis) goal[axis] = h[axis] + (target.p[axis] - h[axis]) * weight;
+
+    // Two-bone reach: keep the bone lengths and the elbow on the side it already bends to.
+    const float upper_vec[3]{f[0] - u[0], f[1] - u[1], f[2] - u[2]};
+    const float fore_vec[3]{h[0] - f[0], h[1] - f[1], h[2] - f[2]};
+    const float a = length3(upper_vec), b = length3(fore_vec);
+    float to_goal[3]{goal[0] - u[0], goal[1] - u[1], goal[2] - u[2]};
+    float d = length3(to_goal);
+    if (a < 1e-3f || b < 1e-3f || d < 1e-3f) return;
+    const float dir[3]{to_goal[0] / d, to_goal[1] / d, to_goal[2] / d};
+    d = std::clamp(d, std::fabs(a - b) + 0.01f, a + b - 0.01f);
+    const float along = upper_vec[0] * dir[0] + upper_vec[1] * dir[1] + upper_vec[2] * dir[2];
+    float pole[3]{upper_vec[0] - dir[0] * along, upper_vec[1] - dir[1] * along, upper_vec[2] - dir[2] * along};
+    if (length3(pole) < 1e-3f) { pole[0] = 0.0f; pole[1] = 0.0f; pole[2] = -1.0f; }
+    {
+        const float p_along = pole[0] * dir[0] + pole[1] * dir[1] + pole[2] * dir[2];
+        for (int axis = 0; axis < 3; ++axis) pole[axis] -= dir[axis] * p_along;
+        const float n = std::max(length3(pole), 1e-5f);
+        for (float& value : pole) value /= n;
+    }
+    const float x = (a * a - b * b + d * d) / (2.0f * d);
+    const float y = std::sqrt(std::max(a * a - x * x, 0.0f));
+    const float elbow[3]{u[0] + dir[0] * x + pole[0] * y, u[1] + dir[1] * x + pole[1] * y,
+                         u[2] + dir[2] * x + pole[2] * y};
+    const float reach_end[3]{u[0] + dir[0] * d, u[1] + dir[1] * d, u[2] + dir[2] * d};
+
+    // Upper arm: turn it so the elbow lands on the solved point.
+    float turn_upper[4];
+    const float new_upper_vec[3]{elbow[0] - u[0], elbow[1] - u[1], elbow[2] - u[2]};
+    rotation_between(upper_vec, new_upper_vec, turn_upper);
+    float upper_world[4];
+    quat_multiply(turn_upper, world[upper].q, upper_world);
+    // Forearm: carried by the upper arm, then turned so the hand lands on the goal.
+    float fore_carried[4];
+    quat_multiply(turn_upper, world[fore].q, fore_carried);
+    float carried_fore_vec[3];
+    quat_rotate(turn_upper, fore_vec, carried_fore_vec);
+    const float new_fore_vec[3]{reach_end[0] - elbow[0], reach_end[1] - elbow[1], reach_end[2] - elbow[2]};
+    float turn_fore[4];
+    rotation_between(carried_fore_vec, new_fore_vec, turn_fore);
+    float fore_world[4];
+    quat_multiply(turn_fore, fore_carried, fore_world);
+    // Hand: the gesture's orientation relative to the head, eased in with the gesture.
+    float hand_carried[4], hand_temp[4];
+    quat_multiply(turn_upper, world[hand].q, hand_temp);
+    quat_multiply(turn_fore, hand_temp, hand_carried);
+    float hand_world[4];
+    quat_slerp(hand_carried, target.q, weight, hand_world);
+
+    // Back to parent-relative rotations.
+    const int shoulder = bones[upper].parent;
+    float parent_inverse[4];
+    if (shoulder >= 0) {
+        quat_conjugate(world[shoulder].q, parent_inverse);
+        quat_multiply(parent_inverse, upper_world, pose[upper].quat);
+    } else {
+        std::copy(upper_world, upper_world + 4, pose[upper].quat);
+    }
+    quat_conjugate(upper_world, parent_inverse);
+    quat_multiply(parent_inverse, fore_world, pose[fore].quat);
+    quat_conjugate(fore_world, parent_inverse);
+    quat_multiply(parent_inverse, hand_world, pose[hand].quat);
 }
 
 float PlayerAnimator::sequence_seconds(int sequence) const {

@@ -131,6 +131,12 @@ struct DemoPlayer {
     std::vector<TimedInt> phone_open;
     std::vector<TimedInt> phone_call;
     std::vector<TimedFloat> flashed; // FLASHED deadline converted from server CurTime to demo time
+    std::vector<TimedInt> teamspeak;    // TeamSpeak NWBool
+    std::vector<TimedFloat> nlr_time;   // NLRTime: a CurTime() deadline, same shape as `flashed`
+    std::vector<TimedInt> robber;       // robber NWBool
+    std::vector<TimedInt> warrant;      // warrant NWBool (PLAYER:IsWarranted)
+    std::vector<TimedInt> bolo;         // bolo NWBool (PLAYER:HasBolo)
+    std::vector<TimedInt> warranted_properties_count;  // PLAYER:HasSearchWarrant is this > 0
     std::vector<EmoteKey> emotes;      // ph_playanim / ph_stopanim broadcasts, in time order
     std::vector<ActiveWeaponKey> active_weapon;
     std::vector<float> shots;           // muzzle-flash parity changes of the active weapon
@@ -143,6 +149,8 @@ const PlayerInfoKey* player_info_at(const DemoPlayer& player, float time);
 bool player_incapacitated(const DemoPlayer& player, float time);
 const TimedInt* player_attack_at(const DemoPlayer& player, float time);
 const TimedInt* player_reload_at(const DemoPlayer& player, float time);
+// Seconds remaining under NLR at `time` (0 or negative when not under NLR / expired).
+float nlr_remaining_at(const DemoPlayer& player, float time);
 
 struct PropKey {
     float time = 0.0f;
@@ -531,7 +539,15 @@ struct WeaponFlags {
     bool reloading = false;
     float aiming_since = -1.0f;  // time the sights went up (aiming only)
     float reloading_since = -1.0f;  // time the reload began (reloading only)
+    // 0..1 view model blends: each eases toward its networked state over WeaponBlendSeconds,
+    // so the sights and the passive pose both go up and come back down smoothly.
+    float aim_weight = 0.0f;
+    float passive_weight = 0.0f;
 };
+inline constexpr float WeaponBlendSeconds = 0.3f;
+// A 0..1 weight easing toward each key's on (non-zero) / off state over `duration` seconds,
+// worked out from the keys alone so seeking gives the same value as playing through.
+float eased_state_at(const std::vector<TimedInt>& keys, float time, float duration);
 WeaponFlags weapon_flags_at(const DemoData& demo, int handle, float time);
 const TimedInt* grenade_state_at(const DemoData& demo, int handle, float time);
 // Gun attachment ids fitted to the weapon at `time`; `known` is false when the demo never

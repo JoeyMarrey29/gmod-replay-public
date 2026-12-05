@@ -90,28 +90,28 @@ int main(int argc, char** argv) {
             capture("settings.bmp");
             click(window, 200, 110); // Display submenu.
             capture("display-none.bmp");
-            click(window, 200, 209);
+            click(window, 200, 159);
             require(settings.outline_all_players && !settings.esp_through_walls(), "ESP Outline selection.");
-            click(window, 200, 209);
+            click(window, 200, 159);
             require(settings.outline_all_players && !settings.esp_through_walls(), "Selected ESP option must remain selected.");
             capture("display-outline.bmp");
-            click(window, 200, 234);
+            click(window, 200, 184);
             require(settings.esp_through_walls(), "ESP through-walls selection.");
             capture("display-through-walls.bmp");
-            click(window, 200, 184);
+            click(window, 200, 134);
             require(!settings.outline_all_players && !settings.esp_through_walls(), "ESP None selection.");
-            click(window, 200, 234);
-            require(settings.esp_through_walls(), "ESP mode must support direct selection from None.");
             click(window, 200, 184);
+            require(settings.esp_through_walls(), "ESP mode must support direct selection from None.");
+            click(window, 200, 134);
             require(!settings.aim_lines, "Aim lines must default to off.");
-            click(window, 200, 286); // Aim lines.
+            click(window, 200, 236); // Aim lines.
             require(settings.aim_lines, "Display aim-lines toggle did not enable aim lines.");
             {
                 gmod::ui::ViewerSettings aim_restored;
                 aim_restored.load();
                 require(aim_restored.aim_lines, "Enabled aim lines did not persist.");
             }
-            click(window, 200, 286);
+            click(window, 200, 236);
             require(!settings.aim_lines, "Display aim-lines toggle did not disable aim lines.");
             settings.crosshair = 2;
             require(settings.save(), "Cannot save crosshair mode.");
@@ -121,17 +121,17 @@ int main(int argc, char** argv) {
                 require(crosshair_restored.crosshair == 2, "Crosshair mode did not persist.");
             }
             settings.crosshair = 0;
-            click(window, 200, 311); // Flashbang white-screen effect.
+            click(window, 200, 261); // Flashbang white-screen effect.
             require(!settings.flashbang_screen, "Display flashbang toggle did not disable the white screen.");
             gmod::ui::ViewerSettings flash_restored;
             flash_restored.load();
             require(!flash_restored.flashbang_screen, "Disabled flashbang screen did not persist.");
             capture("display-flash-disabled.bmp");
-            click(window, 200, 311);
+            click(window, 200, 261);
             require(settings.flashbang_screen, "Display flashbang toggle did not re-enable the white screen.");
             flash_restored.load();
             require(flash_restored.flashbang_screen, "Enabled flashbang screen did not persist.");
-            click(window, 200, 350); // Back.
+            click(window, 200, 300); // Back.
             click(window, 200, 230); // Audio submenu.
             RECT rect{};
             GetClientRect(window, &rect);
@@ -177,16 +177,50 @@ int main(int argc, char** argv) {
             click(window,200,228);
             require(settings.reflections && !settings.lighting,"Graphics toggles failed.");
             require(settings.bank_raid_lighting,"Bank lighting toggle failed.");
+            click(window,200,289);
+            require(settings.borderless,"Borderless toggle failed.");
             capture("graphics.bmp");
             restored.load();
             require(restored.reflections && !restored.lighting,"Graphics settings did not persist.");
             require(restored.bank_raid_lighting,"Bank lighting setting did not persist.");
-            click(window,200,295); // Back to settings.
+            require(restored.borderless,"Borderless setting did not persist.");
+            click(window,200,320); // Back to settings.
             click(window,200,270);
             click(window,200,106);
             click(window,200,167);
             click(window,200,228);
-            require(!settings.reflections && settings.lighting && !settings.bank_raid_lighting,"Graphics toggles could not be restored.");
+            click(window,200,289);
+            require(!settings.reflections && settings.lighting && !settings.bank_raid_lighting && !settings.borderless,"Graphics toggles could not be restored.");
+            menu.set_visible(false);
+            menu.set_visible(true);
+            require(settings.names && settings.steam_names && !settings.steam_ids, "Name defaults are incorrect.");
+            require(settings.tag_restrained && settings.tag_surrendering && settings.tag_teamspeak && settings.tag_phone
+                && settings.tag_robber && settings.tag_warrant && settings.tag_bolo && settings.tag_search_warrant
+                && settings.tag_nlr && settings.tag_reloading && settings.tag_scoped, "Status defaults must be on.");
+            require(!settings.tag_aiming, "Aiming down sights must default to off.");
+            click(window,200,310); // Player information submenu.
+            {
+                RECT info_rect{};
+                GetClientRect(window, &info_rect);
+                require(info_rect.bottom <= 644, "Player information menu exceeds a 660px client area.");
+            }
+            click(window,200,156); // SteamIDs.
+            click(window,200,409); // NLR countdown.
+            click(window,200,484); // Aiming down sights.
+            require(settings.steam_ids && !settings.tag_nlr && settings.tag_aiming, "Player information toggles failed.");
+            capture("player-information.bmp");
+            restored.load();
+            require(restored.steam_ids && !restored.tag_nlr && restored.tag_aiming, "Player information did not persist.");
+            click(window,200,156);
+            click(window,200,409);
+            click(window,200,484);
+            require(!settings.steam_ids && settings.tag_nlr && !settings.tag_aiming, "Player information toggles could not be restored.");
+            click(window,200,523); // Back to settings.
+            click(window,200,310);
+            click(window,200,106); // Names above players.
+            require(!settings.names, "Names toggle moved to Player information failed.");
+            click(window,200,106);
+            require(settings.names, "Names toggle could not be restored.");
             menu.set_visible(false);
         }
         DestroyWindow(owner);

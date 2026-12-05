@@ -711,6 +711,16 @@ private:
             data_.players[player].flashed.push_back({time, unset ? 0 : *end_time});
             return;
         }
+        if (key_name == "nlrtime") {
+            const auto player = player_for_entity(entity, time);
+            if (player == NoPlayer) return;
+            if (!unset && (!end_time || !std::isfinite(*end_time))) {
+                std::cerr << "NLR_CLOCK_UNAVAILABLE time=" << time << " entity=" << entity << "\n";
+                return;
+            }
+            data_.players[player].nlr_time.push_back({time, unset ? 0 : *end_time});
+            return;
+        }
         if (key_name == "registration" || key_name == "licenseplateskin" || key_name == "id") {
             if (auto* prop = track_at(entity, time); prop && prop->vehicle) {
                 auto& keys = key_name == "id" ? prop->vehicle_id
@@ -742,7 +752,9 @@ private:
         const bool rank_key = key_name == "policerank" || key_name == "medicrank"
             || key_name == "firefighterrank";
         if (key_name == "ragdoll" || key_name == "governmentradiotransmittingchannel"
-            || key_name == "restrained" || key_name == "phoneopen" || key_name == "phonecall") {
+            || key_name == "restrained" || key_name == "phoneopen" || key_name == "phonecall"
+            || key_name == "teamspeak" || key_name == "robber" || key_name == "warrant"
+            || key_name == "bolo" || key_name == "warranted_properties_count") {
             const auto player = player_for_entity(entity, time);
             if (player != NoPlayer) {
                 auto& target = data_.players[player];
@@ -750,7 +762,12 @@ private:
                     : key_name == "restrained" ? target.restrained
                     : key_name == "phoneopen" ? target.phone_open
                     : key_name == "phonecall" ? target.phone_call
-                                              : target.radio_channel;
+                    : key_name == "teamspeak" ? target.teamspeak
+                    : key_name == "robber" ? target.robber
+                    : key_name == "warrant" ? target.warrant
+                    : key_name == "bolo" ? target.bolo
+                    : key_name == "warranted_properties_count" ? target.warranted_properties_count
+                                           : target.radio_channel;
                 push_changed(keys, TimedInt{time, unset || !has_number ? 0 : static_cast<int>(number)});
             }
             return;
@@ -1783,12 +1800,27 @@ private:
         for (auto& player : data_.players) {
             std::stable_sort(player.flashed.begin(),player.flashed.end(),
                 [](const TimedFloat& a,const TimedFloat& b) { return a.time < b.time; });
+            std::stable_sort(player.nlr_time.begin(),player.nlr_time.end(),
+                [](const TimedFloat& a,const TimedFloat& b) { return a.time < b.time; });
             std::stable_sort(player.attacks.begin(),player.attacks.end(),
                 [](const TimedInt& a,const TimedInt& b) { return a.time < b.time; });
             std::stable_sort(player.reloads.begin(),player.reloads.end(),
                 [](const TimedInt& a,const TimedInt& b) { return a.time < b.time; });
             std::stable_sort(player.vehicle_links.begin(), player.vehicle_links.end(),
                 [](const PlayerVehicleKey& a, const PlayerVehicleKey& b) { return a.time < b.time; });
+            // key_at()/timed_int_at() binary-search these by time, so they must stay sorted the
+            // same way flashed does: a NWVars full resync can land after incremental updates were
+            // already appended, leaving the vector briefly out of order.
+            std::stable_sort(player.teamspeak.begin(), player.teamspeak.end(),
+                [](const TimedInt& a,const TimedInt& b) { return a.time < b.time; });
+            std::stable_sort(player.robber.begin(), player.robber.end(),
+                [](const TimedInt& a,const TimedInt& b) { return a.time < b.time; });
+            std::stable_sort(player.warrant.begin(), player.warrant.end(),
+                [](const TimedInt& a,const TimedInt& b) { return a.time < b.time; });
+            std::stable_sort(player.bolo.begin(), player.bolo.end(),
+                [](const TimedInt& a,const TimedInt& b) { return a.time < b.time; });
+            std::stable_sort(player.warranted_properties_count.begin(), player.warranted_properties_count.end(),
+                [](const TimedInt& a,const TimedInt& b) { return a.time < b.time; });
         }
         for (const auto& ragdoll : data_.ragdolls) {
             const auto path = data_.model_paths_by_index.find(ragdoll.model);
@@ -2070,9 +2102,11 @@ void rescale_times(DemoData& data, float scale) {
         for (auto* keys : {&player.job_team, &player.police_rank, &player.medic_rank,
                            &player.firefighter_rank, &player.outfit, &player.ragdoll,
                            &player.radio_channel, &player.restrained, &player.phone_open,
-                           &player.phone_call}) {
+                           &player.phone_call, &player.teamspeak, &player.robber,
+                           &player.warrant, &player.bolo, &player.warranted_properties_count}) {
             for (auto& key : *keys) key.time *= scale;
         }
+        for (auto& key : player.nlr_time) { key.time *= scale; key.value *= scale; }
         for (auto& key : player.emotes) key.time *= scale;
         for (auto& key : player.flashed) { key.time *= scale; key.value *= scale; }
         for (auto& key : player.active_weapon) key.time *= scale;
@@ -2726,6 +2760,27 @@ const TimedInt* grenade_state_at(const DemoData& demo, int handle, float time) {
     return key_at(found->second.grenade, time);
 }
 
+// Where a 0..1 blend that eases toward each key's on/off state at 1/duration per second
+// stands at `time`. Worked out from the keys alone (no per-frame state), so seeking and
+// rewinding give the same pose as playing through.
+float eased_state_at(const std::vector<TimedInt>& keys, float time, float duration) {
+    const auto it = std::upper_bound(keys.begin(), keys.end(), time,
+        [](float value, const TimedInt& key) { return value < key.time; });
+    if (it == keys.begin()) return 0.0f;
+    const std::size_t last = static_cast<std::size_t>(it - keys.begin()) - 1;
+    // Back up to a key the blend reached settled (a full duration after the one before it).
+    std::size_t first = last;
+    while (first > 0 && last - first < 32 && keys[first].time - keys[first - 1].time < duration) --first;
+    float weight = first > 0 && keys[first - 1].value != 0 ? 1.0f : 0.0f;
+    for (std::size_t index = first; index <= last; ++index) {
+        const float target = keys[index].value != 0 ? 1.0f : 0.0f;
+        const float until = index < last ? keys[index + 1].time : time;
+        const float step = std::max(until - keys[index].time, 0.0f) / duration;
+        weight = target > weight ? std::min(target, weight + step) : std::max(target, weight - step);
+    }
+    return weight;
+}
+
 WeaponFlags weapon_flags_at(const DemoData& demo, int handle, float time) {
     WeaponFlags flags;
     const auto found = demo.weapons.find(handle);
@@ -2745,6 +2800,8 @@ WeaponFlags weapon_flags_at(const DemoData& demo, int handle, float time) {
         flags.reloading = true;
         flags.reloading_since = key->time;
     }
+    flags.aim_weight = eased_state_at(state.aiming, time, WeaponBlendSeconds);
+    flags.passive_weight = eased_state_at(state.passive, time, WeaponBlendSeconds);
     return flags;
 }
 
@@ -2801,6 +2858,15 @@ bool player_incapacitated(const DemoPlayer& player, float time) {
     const int ragdoll = timed_int_at(player.ragdoll,time,0);
     const auto* info = player_info_at(player,time);
     return (ragdoll > 0 && ragdoll < 8191) || (info && info->life_state > 0);
+}
+
+float nlr_remaining_at(const DemoPlayer& player, float time) {
+    const auto it = std::upper_bound(
+        player.nlr_time.begin(), player.nlr_time.end(), time,
+        [](float value, const TimedFloat& key) { return value < key.time; });
+    if (it == player.nlr_time.begin()) return 0.0f;
+    const auto& key = *(it - 1);
+    return key.value - time;
 }
 
 const TimedInt* player_attack_at(const DemoPlayer& player, float time) {

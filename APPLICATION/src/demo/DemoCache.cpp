@@ -16,7 +16,7 @@ namespace gmod::demo {
 namespace {
 
 // Bump whenever parser interpretation, serialized fields or native layout changes.
-constexpr char kSchema[] = "GModReplay-DemoData-x64-v1";
+constexpr char kSchema[] = "GModReplay-DemoData-x64-v2";
 
 void check_cancel(const std::atomic<bool>& cancel) {
     if (cancel.load()) throw std::runtime_error("Demo cache operation cancelled.");
@@ -216,7 +216,9 @@ template<class A> void fields(A& a, DemoPlayer& v) {
       v.connected_at, v.disconnected_at, v.voice_clips, v.samples, v.look, v.presence, v.seated,
       v.vehicle_links, v.info, v.first_name, v.last_name, v.job_team, v.police_rank,
       v.medic_rank, v.firefighter_rank, v.outfit, v.ragdoll, v.radio_channel,
-      v.restrained, v.phone_open, v.phone_call, v.flashed, v.emotes, v.active_weapon, v.shots, v.attacks, v.reloads);
+      v.restrained, v.phone_open, v.phone_call, v.flashed, v.teamspeak, v.nlr_time, v.robber,
+      v.warrant, v.bolo, v.warranted_properties_count,
+      v.emotes, v.active_weapon, v.shots, v.attacks, v.reloads);
 }
 template<class A> void fields(A& a, DemoProp::Animation& v) { a(v.time,v.sequence,v.cycle,v.rate); }
 template<class A> void fields(A& a, DemoProp& v) {

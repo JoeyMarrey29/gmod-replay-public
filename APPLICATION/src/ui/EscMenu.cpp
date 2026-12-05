@@ -29,7 +29,7 @@ HFONT make_font(int height, int weight) {
 
 enum class ItemKind { Heading, Note, Control, Page, Back, Esp, Toggle, VolumeDown, VolumeUp, VolumeTrack, Resume, MainMenu, ConfirmUnload, CancelUnload, Quit };
 
-constexpr int HelpPage = 6;
+constexpr int HelpPage = 7;
 
 static int menu_width(int page) { return page == HelpPage ? HelpWidth : MenuWidth; }
 
@@ -43,6 +43,7 @@ constexpr ControlLine Controls[]{
     {L"Camera", nullptr},
     {L"F", L"Switch between following a player and free view"},
     {L"R", L"Switch first / third person (free look in vehicles)"},
+    {L"Mouse wheel", L"Third person: camera closer / further"},
     {L"W A S D", L"Move the free view camera (W / S fly where you look)"},
     {L"Space / Ctrl", L"Move the free view camera up / down (C also lowers)"},
     {L"Hold Shift", L"Fly faster in free view"},
@@ -63,6 +64,7 @@ constexpr ControlLine Controls[]{
     {L"O", L"Copy the camera position"},
     {L"Key left of 1", L"Open / close the console"},
     {L"F1", L"This help"},
+    {L"F11", L"Windowed borderless on / off"},
     {L"Esc", L"Options menu (also closes the console)"},
 };
 
@@ -138,8 +140,8 @@ std::vector<EscMenu::Item> EscMenu::layout(int width, int& height) const {
     };
     if (page_ == 0) {
         add(ItemKind::Heading, L"Settings", nullptr, HeadingHeight);
-        const wchar_t* labels[]{L"Display", L"HUD", L"Effects", L"Audio", L"Graphics"};
-        for (int page = 1; page <= 5; ++page) {
+        const wchar_t* labels[]{L"Display", L"HUD", L"Effects", L"Audio", L"Graphics", L"Player information"};
+        for (int page = 1; page <= 6; ++page) {
             add(ItemKind::Page, labels[page - 1], nullptr, ButtonHeight);
             items.back().page = page;
             y += 6;
@@ -162,11 +164,9 @@ std::vector<EscMenu::Item> EscMenu::layout(int width, int& height) const {
         add(ItemKind::Back, L"Back to options", nullptr, ButtonHeight);
         y += 6;
     } else {
-        const wchar_t* headings[]{L"", L"Display", L"HUD", L"Effects", L"Audio", L"Graphics"};
+        const wchar_t* headings[]{L"", L"Display", L"HUD", L"Effects", L"Audio", L"Graphics", L"Player information"};
         add(ItemKind::Heading, headings[page_], nullptr, HeadingHeight);
         if (page_ == 1) {
-            add(ItemKind::Toggle, L"Names above players", &options.names, RowHeight);
-            add(ItemKind::Toggle, L"Steam names on name tags", &options.steam_names, RowHeight);
             add(ItemKind::Heading, L"ESP", nullptr, HeadingHeight);
             const wchar_t* modes[]{L"None", L"Outline", L"Outline through walls"};
             for (int mode = 0; mode < 3; ++mode) {
@@ -177,7 +177,7 @@ std::vector<EscMenu::Item> EscMenu::layout(int width, int& height) const {
             add(ItemKind::Toggle, L"Aim lines (where each player looks)", &options.aim_lines, RowHeight);
             add(ItemKind::Toggle, L"Flashbang white-screen effect", &options.flashbang_screen, RowHeight);
         } else if (page_ == 2) {
-            add(ItemKind::Toggle, L"Car speed", &options.car_speed, RowHeight);
+            add(ItemKind::Toggle, L"Car speed (HUD and above cars)", &options.car_speed, RowHeight);
             add(ItemKind::Toggle, L"Speed in mph (off: km/h)", &options.speed_mph, RowHeight);
             add(ItemKind::Toggle, L"Kill and death feed", &options.kill_feed, RowHeight);
             add(ItemKind::Toggle, L"Radio display", &options.radio_hud, RowHeight);
@@ -202,6 +202,24 @@ std::vector<EscMenu::Item> EscMenu::layout(int width, int& height) const {
             note(L"Off: unlit world and players.\nSkips shading for better FPS.");
             add(ItemKind::Toggle, L"Bank raid lighting", &options.bank_raid_lighting, RowHeight);
             note(L"Requires Lighting. Updates when the bank\nswitches between normal and raid states.");
+            add(ItemKind::Toggle, L"Windowed borderless  (F11)", &options.borderless, RowHeight);
+        } else if (page_ == 6) {
+            add(ItemKind::Toggle, L"Names above players", &options.names, RowHeight);
+            add(ItemKind::Toggle, L"Steam names", &options.steam_names, RowHeight);
+            add(ItemKind::Toggle, L"SteamIDs", &options.steam_ids, RowHeight);
+            add(ItemKind::Heading, L"Status under the name", nullptr, HeadingHeight);
+            add(ItemKind::Toggle, L"Handcuffed / zip-tied", &options.tag_restrained, RowHeight);
+            add(ItemKind::Toggle, L"Surrendering", &options.tag_surrendering, RowHeight);
+            add(ItemKind::Toggle, L"On TeamSpeak", &options.tag_teamspeak, RowHeight);
+            add(ItemKind::Toggle, L"On phone", &options.tag_phone, RowHeight);
+            add(ItemKind::Toggle, L"Robber", &options.tag_robber, RowHeight);
+            add(ItemKind::Toggle, L"Warranted", &options.tag_warrant, RowHeight);
+            add(ItemKind::Toggle, L"BOLO", &options.tag_bolo, RowHeight);
+            add(ItemKind::Toggle, L"Search warrant", &options.tag_search_warrant, RowHeight);
+            add(ItemKind::Toggle, L"NLR countdown", &options.tag_nlr, RowHeight);
+            add(ItemKind::Toggle, L"Reloading", &options.tag_reloading, RowHeight);
+            add(ItemKind::Toggle, L"Scoped in (sniper rifles)", &options.tag_scoped, RowHeight);
+            add(ItemKind::Toggle, L"Aiming down sights", &options.tag_aiming, RowHeight);
         }
         y += 6;
         add(ItemKind::Back, L"Back to settings", nullptr, ButtonHeight);

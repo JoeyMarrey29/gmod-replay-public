@@ -38,6 +38,19 @@ void ViewerSettings::load() {
         else if (key == "aim_lines") aim_lines = flag;
         else if (key == "crosshair") crosshair = std::clamp(value, 0, 2);
         else if (key == "steam_names") steam_names = flag;
+        else if (key == "steam_ids") steam_ids = flag;
+        else if (key == "tag_restrained") tag_restrained = flag;
+        else if (key == "tag_surrendering") tag_surrendering = flag;
+        else if (key == "tag_teamspeak") tag_teamspeak = flag;
+        else if (key == "tag_phone") tag_phone = flag;
+        else if (key == "tag_robber") tag_robber = flag;
+        else if (key == "tag_warrant") tag_warrant = flag;
+        else if (key == "tag_bolo") tag_bolo = flag;
+        else if (key == "tag_search_warrant") tag_search_warrant = flag;
+        else if (key == "tag_nlr") tag_nlr = flag;
+        else if (key == "tag_reloading") tag_reloading = flag;
+        else if (key == "tag_scoped") tag_scoped = flag;
+        else if (key == "tag_aiming") tag_aiming = flag;
         else if (key == "car_speed") car_speed = flag;
         else if (key == "speed_mph") speed_mph = flag;
         else if (key == "kill_feed") kill_feed = flag;
@@ -49,6 +62,8 @@ void ViewerSettings::load() {
         else if (key == "reflections") reflections = flag;
         else if (key == "lighting") lighting = flag;
         else if (key == "bank_raid_lighting") bank_raid_lighting = flag;
+        else if (key == "borderless") borderless = flag;
+        else if (key == "chase_distance") chase_distance = std::clamp(value, min_chase_distance, max_chase_distance);
         else if (key == "volume") volume = std::clamp(value, 0, 100);
         else if (key == "cars_volume") cars_volume = std::clamp(value, 0, 100);
         else if (key == "voices_volume") voices_volume = std::clamp(value, 0, 100);
@@ -89,13 +104,21 @@ bool ViewerSettings::save() const {
     output << "names=" << names << "\nnames_through_walls=" << names_through_walls
            << "\noutline_all_players=" << outline_all_players
            << "\naim_lines=" << aim_lines << "\ncrosshair=" << crosshair
-           << "\nsteam_names=" << steam_names << "\ncar_speed=" << car_speed
+           << "\nsteam_names=" << steam_names << "\nsteam_ids=" << steam_ids
+           << "\ntag_restrained=" << tag_restrained << "\ntag_surrendering=" << tag_surrendering
+           << "\ntag_teamspeak=" << tag_teamspeak << "\ntag_phone=" << tag_phone
+           << "\ntag_robber=" << tag_robber << "\ntag_warrant=" << tag_warrant
+           << "\ntag_bolo=" << tag_bolo << "\ntag_search_warrant=" << tag_search_warrant
+           << "\ntag_nlr=" << tag_nlr << "\ntag_reloading=" << tag_reloading
+           << "\ntag_scoped=" << tag_scoped << "\ntag_aiming=" << tag_aiming
+           << "\ncar_speed=" << car_speed
            << "\nspeed_mph=" << speed_mph << "\nkill_feed=" << kill_feed
            << "\nradio_hud=" << radio_hud << "\ndialogs=" << dialogs
            << "\ndecals=" << decals << "\nmuzzle_flash=" << muzzle_flash
            << "\nflashbang_screen=" << flashbang_screen
            << "\nreflections=" << reflections << "\nlighting=" << lighting
            << "\nbank_raid_lighting=" << bank_raid_lighting
+           << "\nborderless=" << borderless << "\nchase_distance=" << chase_distance
            << "\nvolume=" << volume
            << "\ncars_volume=" << cars_volume
            << "\nvoices_volume=" << voices_volume

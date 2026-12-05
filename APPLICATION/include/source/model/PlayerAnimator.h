@@ -60,6 +60,7 @@ public:
     int activity_sequence(std::string_view activity) const { return animation_.find_activity(activity); }
     std::size_t sequence_count() const noexcept { return animation_.sequence_count(); }
     const std::string& sequence_name(int sequence) const { return animation_.sequence_name(sequence); }
+    std::string describe_sequence(int sequence) const { return animation_.describe_sequence(sequence); }
     float sequence_seconds(int sequence) const;
 
     // Advances `state` by `dt` seconds of demo time and writes the skinning palette.
@@ -82,6 +83,10 @@ private:
     };
 
     std::vector<float> parameters(float forward, float right, float magnitude, float pitch) const;
+    // The engine's IK for a gesture that locks a hand to the head (ph_phone): the hand goes
+    // where the gesture alone puts it relative to the head, reached by bending that arm.
+    void reach_with_hand(std::vector<BonePose>& pose, int gesture, const std::vector<float>& parameters,
+                         float weight) const;
 
     AnimationModel animation_;
     SkeletonPoser poser_;
@@ -99,6 +104,8 @@ private:
     int move_x_ = -1;
     int move_y_ = -1;
     int aim_pitch_ = -1;
+    int head_bone_ = -1;                 // animation bones used by reach_with_hand
+    int arm_bones_[2][3]{{-1, -1, -1}, {-1, -1, -1}};  // [left/right][upper arm, forearm, hand]
     int head_pitch_ = -1;
 };
 

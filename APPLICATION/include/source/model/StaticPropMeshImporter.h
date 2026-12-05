@@ -74,6 +74,9 @@ struct ModelBodyGroup {
 };
 
 std::vector<ModelBodyGroup> read_bodygroups(const std::filesystem::path& mdl);
+// The pose a plain (unskinned) prop mesh is baked with: its idle root transform. Things
+// bonemerged onto such a prop need the same transform to line up with it.
+std::array<float, 12> plain_prop_pose(const std::filesystem::path& mdl);
 
 class StaticPropMeshImporter {
 public:

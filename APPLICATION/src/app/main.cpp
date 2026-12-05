@@ -112,6 +112,8 @@ bool g_dragging = false;
 POINT g_drag_last{};
 float g_drag_dx = 0.0f;
 float g_drag_dy = 0.0f;
+// Mouse wheel notches (120 each) not yet applied to the third-person camera distance.
+int g_chase_wheel = 0;
 gmod::ui::PlayerListPanel* g_player_list = nullptr;
 // The developer console (opened with the key left of 1). While it is open it receives the
 // keyboard, and the viewer's own key shortcuts stand down.
@@ -263,6 +265,29 @@ bool g_disable_smoke = false;
 bool g_resize_pending = false;
 UINT g_resize_width = 0;
 UINT g_resize_height = 0;
+// Windowed borderless: a captionless popup that covers the monitor the window is on.
+// The normal window placement is kept so turning it off puts the window back where it was.
+bool g_borderless_applied = false;
+WINDOWPLACEMENT g_windowed_placement{sizeof(WINDOWPLACEMENT)};
+void apply_borderless(HWND window, bool borderless) {
+    if (!window || borderless == g_borderless_applied) return;
+    g_borderless_applied = borderless;
+    const LONG_PTR visible = GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE;
+    if (borderless) {
+        GetWindowPlacement(window, &g_windowed_placement);
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
+        SetWindowLongPtrW(window, GWL_STYLE, WS_POPUP | WS_CLIPCHILDREN | visible);
+        const RECT& area = monitor.rcMonitor;
+        SetWindowPos(window, HWND_TOP, area.left, area.top, area.right - area.left, area.bottom - area.top,
+                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+    } else {
+        SetWindowLongPtrW(window, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | visible);
+        SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+        SetWindowPlacement(window, &g_windowed_placement);
+    }
+}
 // A press that did not move is a click on the scene (it selects the player under it).
 float g_press_moved = 0.0f;
 bool g_click_pending = false;
@@ -895,11 +920,13 @@ std::array<float, 12> rigid_compose(const std::array<float, 12>& a, const std::a
 // A bonemerged world model keeps its own hand bind pose, but it is skinned with the
 // player's palette. Pre-transforming its vertices by (player bind * weapon inverse bind)
 // puts the weapon where the engine's bonemerge would.
+constexpr const char* PhoneModel = "models/perpheads/weapons/w_phone.mdl";
+
 std::optional<std::array<float, 12>> weapon_hand_correction(
     const gmod::source::model::PlayerAnimator& animator, const std::filesystem::path& weapon_mdl,
-    const std::optional<std::array<float, 12>>& hand_attachment = std::nullopt) {
-    constexpr const char* HandBone = "valvebiped.bip01_r_hand";
-    const auto find = [](const std::vector<gmod::source::model::Bone>& bones)
+    const std::optional<std::array<float, 12>>& hand_attachment = std::nullopt,
+    std::string_view HandBone = "valvebiped.bip01_r_hand") {
+    const auto find = [&](const std::vector<gmod::source::model::Bone>& bones)
         -> const gmod::source::model::Bone* {
         for (const auto& bone : bones) {
             if (bone.name == HandBone) return &bone;
@@ -1210,6 +1237,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     if (message == WM_MOUSEWHEEL && g_player_list && g_player_list->visible()) {
         g_player_list->scroll_by(GET_WHEEL_DELTA_WPARAM(wparam));
+        return 0;
+    }
+    if (message == WM_MOUSEWHEEL && !g_menu && !g_loading) {
+        g_chase_wheel += GET_WHEEL_DELTA_WPARAM(wparam);
         return 0;
     }
     if (message == WM_KEYDOWN && wparam == VK_ESCAPE) {
@@ -2708,6 +2739,9 @@ private:
 
     float chase_fraction(const std::array<float,3>& start, const std::array<float,3>& end) const {
         constexpr float radius = 8.0f;
+        float length = 0.0f;
+        for (int axis = 0; axis < 3; ++axis) length += (end[axis]-start[axis])*(end[axis]-start[axis]);
+        length = std::max(std::sqrt(length), 1.0f);
         const float source_start[3]{-start[0],-start[2],start[1]};
         const float source_end[3]{-end[0],-end[2],end[1]};
         float fraction = camera_world_->sweep_sphere(source_start,source_end,radius);
@@ -2729,7 +2763,7 @@ private:
                 float distance2 = 0.0f;
                 for (int axis = 0; axis < 3; ++axis)
                     distance2 += (center[axis]-start[axis])*(center[axis]-start[axis]);
-                if (distance2 > std::pow(instance.radius+220.0f+radius,2.0f)) continue;
+                if (distance2 > std::pow(instance.radius+length+radius,2.0f)) continue;
                 const auto local = [&](const std::array<float,3>& point) {
                     std::array<float,3> result{};
                     for (int axis = 0; axis < 3; ++axis)
@@ -2740,13 +2774,16 @@ private:
                 };
                 const auto a = local(start), b = local(end);
                 const float contact = variant.camera_trace->sweep_sphere(a.data(),b.data(),radius);
+                // A prop the followed head is already inside (a door it stands in, a car roof)
+                // cannot be backed out of; ignoring it beats pinning the camera inside the head.
+                if (contact <= 0.0f) continue;
                 if (g_headless && contact < fraction) std::cout << "CHASE_OBSTACLE dynamic="
                     << instance.dynamic << " fraction=" << contact << "\n";
                 fraction = std::min(fraction,contact);
             }
         }
         // Stay a little off the contact plane to avoid floating-point flicker.
-        return fraction < 1.0f ? std::max(0.0f,fraction-0.5f/220.0f) : 1.0f;
+        return fraction < 1.0f ? std::max(0.0f,fraction-0.5f/length) : 1.0f;
     }
     std::optional<FirstPersonView> first_person_;
     std::unique_ptr<gmod::audio::AudioSystem> audio_;
@@ -2888,7 +2925,9 @@ private:
             camera_z_ = -first_person_->y;
             camera_yaw_ = std::atan2(-std::cos(yaw), -std::sin(yaw));
             camera_pitch_ = std::clamp(-pitch * degrees_to_radians, -1.45f, 1.45f);
-        } else if (follow_) {
+        }
+        if (first_person_ || !follow_) g_chase_wheel = 0;  // the wheel only zooms the chase camera
+        if (!first_person_ && follow_) {
             if (follow_look_) {
                 constexpr float radians = 0.01745329251994329577f;
                 const float yaw = (*follow_look_)[1]*radians;
@@ -2896,8 +2935,21 @@ private:
                 camera_yaw_ = std::atan2(-std::cos(yaw),-std::sin(yaw));
                 camera_pitch_ = std::clamp(-pitch*radians,-1.45f,1.45f);
             }
-            // Chase camera: orbit behind the followed point using the mouse look.
-            constexpr float follow_distance = 220.0f;
+            // Chase camera: orbit behind the followed point using the mouse look. The wheel
+            // moves it in (up) or out (down), kept between runs.
+            auto& options = gmod::ui::settings();
+            if (g_chase_wheel != 0) {
+                const float notches = static_cast<float>(g_chase_wheel) / WHEEL_DELTA;
+                g_chase_wheel = 0;
+                const float scaled = static_cast<float>(options.chase_distance) * std::pow(0.85f, notches);
+                const int distance = std::clamp(static_cast<int>(std::lround(scaled)),
+                    gmod::ui::ViewerSettings::min_chase_distance, gmod::ui::ViewerSettings::max_chase_distance);
+                if (distance != options.chase_distance) {
+                    options.chase_distance = distance;
+                    options.save();
+                }
+            }
+            const float follow_distance = static_cast<float>(options.chase_distance);
             const float cp = std::cos(camera_pitch_);
             const float fx = cp * std::sin(camera_yaw_);
             const float fy = std::sin(camera_pitch_);
@@ -4869,6 +4921,8 @@ public:
           ragdolled_(demo_.players.size(), 0),
           ragdoll_origin_(demo_.players.size()),
           ragdoll_model_(demo_.players.size()) {
+        for (const auto& actor : actors_)
+            if (actor.kind == 4 && actor.model >= 0) wearer_copies_.insert({actor.index, actor.entry, actor.model});
         for (const auto& clip : demo_.voice) {
             max_voice_duration_ = std::max(max_voice_duration_, clip.duration);
         }
@@ -5572,6 +5626,11 @@ public:
             const auto tags=build_view_tags(renderer,width,height);
             if (g_headless && !tags.empty()) std::cout << "FRAME_ESP labels=" << tags.size() << '\n';
             gmod::ui::NameTags::paint(dc,width,height,tags,renderer.scope_overlay());
+        }
+        if (gmod::ui::settings().car_speed) {
+            const auto cars=build_car_speed_tags(renderer.view_projection(),width,height);
+            if (g_headless && !cars.empty()) std::cout << "FRAME_CAR_SPEED labels=" << cars.size() << '\n';
+            gmod::ui::NameTags::paint(dc,width,height,cars);
         }
         paint_crosshair(dc,width,height,renderer.view_projection());
         gmod::ui::Hud::paint(dc, width, height, build_hud_state());
@@ -6967,13 +7026,8 @@ public:
                 gmod::demo::job_color_at(outfit_->registry, player, time_, rgb);
                 tag.color = RGB(rgb[0], rgb[1], rgb[2]);
             }
-            tag.status = condition_status(player);
-            if (tag.status.empty()) tag.status = weapon_status(player);
-            if (tag.status.empty() && options.car_speed) {
-                if (const auto speed = vehicle_speed(static_cast<std::size_t>(candidate.player))) {
-                    tag.status = std::to_wstring(display_speed(*speed)) + L' ' + speed_unit();
-                }
-            }
+            if (options.steam_ids && !player.steam_id.empty()) tag.steam_id = to_wide(player.steam_id);
+            tag.status = player_status_text(player);
             tag.hovered = candidate.player == hovered_ || candidate.player == card_player_;
             tags.push_back(std::move(tag));
         }
@@ -6982,16 +7036,19 @@ public:
 
 private:
     // Firearm state shown under the name: the gun base's networked IronSights, Passive and
-    // Reloading. Sniper-base rifles aim through their scope.
+    // Reloading. Sniper-base rifles aim through their scope. Plain ironsight aiming is off by
+    // default (Settings > Player information).
     std::wstring weapon_status(const gmod::demo::DemoPlayer& player) const {
         const auto held = gmod::demo::held_weapon_at(demo_, player, time_);
         if (held.handle < 0) return {};
         const auto* info = swep_info_for(held.class_name);
         if (!info || !info->gun) return {};
         const auto flags = gmod::demo::weapon_flags_at(demo_, held.handle, time_);
-        if (flags.reloading) return L"RELOADING";
+        const auto& options = gmod::ui::settings();
+        if (flags.reloading) return options.tag_reloading ? L"RELOADING" : L"";
         if (flags.aiming && !flags.passive) {
-            return info->base == "perpheads_sniper_base" ? L"SCOPED IN" : L"AIMING DOWN SIGHTS";
+            if (info->base == "perpheads_sniper_base") return options.tag_scoped ? L"SCOPED IN" : L"";
+            return options.tag_aiming ? L"AIMING DOWN SIGHTS" : L"";
         }
         return {};
     }
@@ -7003,6 +7060,86 @@ private:
     }
 
     // Client pixels and depth of a Source-space point; false when it is behind the camera.
+    // One speed label above each occupied car in tag range, whoever is driving it. The car the
+    // followed player rides is left to the HUD speedometer.
+    std::vector<gmod::ui::NameTag> build_car_speed_tags(const Matrix4& view_projection, int width, int height) const {
+        std::vector<gmod::ui::NameTag> tags;
+        if (width <= 0 || height <= 0) return tags;
+        const auto& options = gmod::ui::settings();
+        const int own_car = follow_ >= 0 && !free_view_ ? car_of(follow_) : NoCar;
+        // Occupants whose car was found come first; one whose seat could not be traced to a
+        // car (passengers, usually) is dropped when a label already sits on the same car.
+        struct Rider { float speed; int car; std::array<float, 3> position; };
+        std::vector<Rider> riders;
+        for (const auto& candidate : tag_candidates_) {
+            const auto speed = vehicle_speed(static_cast<std::size_t>(candidate.player));
+            if (!speed) continue;
+            const int car = car_of(candidate.player);
+            if (car == own_car && own_car != NoCar) continue;
+            Rider rider{*speed, car, {candidate.x, candidate.y, candidate.z}};
+            if (car >= 0) {
+                if (const auto matrix = recorded_prop_matrix(demo_, static_cast<std::size_t>(car), time_))
+                    rider.position = {(*matrix)[3], (*matrix)[7], (*matrix)[11]};
+            }
+            riders.push_back(rider);
+        }
+        std::stable_sort(riders.begin(), riders.end(), [](const Rider& a, const Rider& b) { return a.car >= 0 && b.car < 0; });
+        std::vector<int> done;
+        std::vector<std::array<float, 3>> placed;
+        for (const auto& rider : riders) {
+            const int car = rider.car;
+            if (car != NoCar && std::find(done.begin(), done.end(), car) != done.end()) continue;
+            const bool beside = std::any_of(placed.begin(), placed.end(), [&](const auto& at) {
+                const float dx = at[0] - rider.position[0], dy = at[1] - rider.position[1];
+                return dx * dx + dy * dy < SameCarRadius * SameCarRadius;
+            });
+            if (car < 0 && beside) continue;
+            if (car != NoCar) done.push_back(car);
+            placed.push_back(rider.position);
+            const auto speed = std::optional<float>(rider.speed);
+            float position[3]{rider.position[0], rider.position[1], rider.position[2]};
+            position[2] += CarLabelHeight;
+            if (!options.esp_through_walls() && audio_assets_
+                && audio_assets_->trace.blocked(camera_position_.data(), position)) continue;
+            gmod::ui::NameTag tag;
+            if (!project(view_projection, position[0], position[1], position[2], width, height,
+                         tag.x, tag.y, tag.depth) || tag.depth > TagRange) continue;
+            if (tag.x < -50.0f || tag.y < -50.0f || tag.x > width + 50.0f || tag.y > height + 50.0f) continue;
+            tag.name = std::to_wstring(display_speed(*speed)) + L' ' + speed_unit();
+            tag.color = RGB(255, 255, 255);
+            tags.push_back(std::move(tag));
+        }
+        return tags;
+    }
+
+    static constexpr int NoCar = -1;
+    static constexpr float SameCarRadius = 150.0f;  // occupants this close share one car
+    static constexpr float CarLabelHeight = 30.0f;  // about door height, under the occupants' name tags
+
+    // Index in demo_.props of the car a player sits in (through a seat if need be), NoCar on
+    // foot. A player whose car is not in the recording returns -2 - player so each still
+    // gets its own label.
+    int car_of(int player) const {
+        gmod::demo::PlayerPose pose;
+        const auto& person = demo_.players[static_cast<std::size_t>(player)];
+        if (!gmod::demo::sample_player(person, time_, pose)
+            || (pose.flags & gmod::demo::PlayerFlagSeated) == 0) return NoCar;
+        const auto link = std::upper_bound(person.vehicle_links.begin(), person.vehicle_links.end(), time_,
+            [](float value, const gmod::demo::PlayerVehicleKey& key) { return value < key.time; });
+        if (link != person.vehicle_links.begin()) {
+            for (const int entity : {std::prev(link)->vehicle, std::prev(link)->parent}) {
+                if (entity < 0) continue;
+                for (std::size_t index = 0; index < demo_.props.size(); ++index) {
+                    const auto& prop = demo_.props[index];
+                    gmod::demo::PropPose prop_pose;
+                    if (prop.entity == entity && prop.vehicle && gmod::demo::sample_prop(prop, time_, prop_pose))
+                        return static_cast<int>(index);
+                }
+            }
+        }
+        return -2 - player;
+    }
+
     bool project(const Matrix4& view_projection, float x, float y, float z, int width, int height,
                  float& screen_x, float& screen_y, float& depth) const {
         const float* m = view_projection.values;
@@ -8294,6 +8431,23 @@ public:
     }
 
 private:
+    // The weapon a prop_back_gun stands for: its networked "swep" entity, resolved to the
+    // weapon handle that entity index has while the player owns it. -1 when unknown.
+    int back_gun_weapon_handle(const gmod::demo::DemoProp& gun, int player_index) const {
+        const int entity = gmod::demo::timed_int_at(gun.back_weapon, time_, -1);
+        if (entity < 0 || player_index < 0) return -1;
+        const int owner_entity = demo_.players[static_cast<std::size_t>(player_index)].entity;
+        int fallback = -1;
+        for (const auto& [handle, state] : demo_.weapons) {
+            if ((handle & 8191) != entity || (state.gone >= 0.0f && state.gone <= time_)) continue;
+            const auto owner = std::upper_bound(state.owner.begin(), state.owner.end(), time_,
+                [](float value, const auto& key) { return value < key.time; });
+            if (owner != state.owner.begin() && std::prev(owner)->value == owner_entity) return handle;
+            if (owner != state.owner.begin()) fallback = handle;
+        }
+        return fallback;
+    }
+
     const gmod::demo::WeaponAttachmentDef* fitted_sight(int handle) const {
         bool known = false;
         const gmod::demo::WeaponAttachmentDef* fallback = nullptr;
@@ -8314,8 +8468,9 @@ private:
             const auto held = gmod::demo::held_weapon_at(demo_, player, time_);
             if (const auto* sight = fitted_sight(held.handle)) {
                 const auto flags = gmod::demo::weapon_flags_at(demo_,held.handle,time_);
-                if (flags.aiming && !flags.passive && !flags.reloading
-                    && time_-flags.aiming_since > 0.15f)
+                // The lens takes over halfway through the sights coming up, and hands back
+                // halfway down again.
+                if (!flags.reloading && flags.aim_weight * (1.0f - flags.passive_weight) > 0.5f)
                     magnification = sight->magnification;
             }
         }
@@ -8573,15 +8728,10 @@ private:
     }
 
     // The custom gestures sh_animations.lua plays: acts started by the server, and the ones
-    // held while a state is true (handcuffed, phone call, phone open - first match wins).
+    // held while a state is true (handcuffed, flashed, government radio, phone call or
+    // TeamSpeak, phone open - first match wins).
     void apply_gestures(const gmod::demo::DemoPlayer& player,
                         gmod::source::model::PlayerAnimator::Input& input) {
-        if (deploy_cuffed_ == -2) {
-            deploy_cuffed_ = animator_->activity_sequence("ACT_VM_DEPLOY_7");
-            deploy_flashed_ = animator_->activity_sequence("ACT_VM_DEPLOY_1");
-            deploy_phone_call_ = animator_->activity_sequence("ACT_VM_DEPLOY_4");
-            deploy_phone_open_ = animator_->activity_sequence("ACT_VM_DEPLOY_5");
-        }
         float elapsed = 0.0f;
         bool loop = false;
         int sequence = -1;
@@ -8590,40 +8740,115 @@ private:
             input.act_elapsed = elapsed;
             input.act_loop = loop;
         }
-        struct Held { const std::vector<gmod::demo::TimedInt>* keys; int sequence; };
-        if (state_held(player.restrained) < 0 && deploy_flashed_ >= 0) {
-            if (const auto* flash = gmod::demo::flash_at(player,time_)) {
-                input.hold_gesture = deploy_flashed_;
-                input.hold_weight = std::clamp((time_ - flash->time) * 6.0f,0.0f,1.0f);
-                return;
-            }
-        }
-        for (const Held held : {Held{&player.restrained, deploy_cuffed_},
-                                Held{&player.phone_call, deploy_phone_call_},
-                                Held{&player.phone_open, deploy_phone_open_}}) {
-            const float since = state_held(*held.keys);
-            if (since < 0.0f || held.sequence < 0) continue;
-            input.hold_gesture = held.sequence;
-            input.hold_weight = std::clamp(since * 6.0f, 0.0f, 1.0f);
-            break;
+        const auto gesture = custom_gesture(player);
+        if (gesture.sequence >= 0) {
+            input.hold_gesture = gesture.sequence;
+            input.hold_weight = gesture.weight;
         }
     }
 
+    struct CustomGesture { int sequence = -1; float weight = 0.0f; };
+    // The gesture slot sh_animations.lua fills for a player now (sequence -1 when none).
+    CustomGesture custom_gesture(const gmod::demo::DemoPlayer& player) {
+        if (!animator_) return {};
+        if (deploy_cuffed_ == -2) {
+            deploy_cuffed_ = animator_->activity_sequence("ACT_VM_DEPLOY_7");
+            deploy_flashed_ = animator_->activity_sequence("ACT_VM_DEPLOY_1");
+            deploy_phone_call_ = animator_->activity_sequence("ACT_VM_DEPLOY_4");
+            deploy_phone_open_ = animator_->activity_sequence("ACT_VM_DEPLOY_5");
+            deploy_radio_ = animator_->activity_sequence("ACT_VM_DEPLOY_3");
+            if (anim_debug_) {
+                for (const int gesture : {deploy_phone_call_, deploy_phone_open_, deploy_radio_})
+                    *anim_debug_ << "GESTURE " << animator_->describe_sequence(gesture) << std::endl;
+            }
+        }
+        // HandleCustomGesture: each weight approaches its condition at 6 per second, and one
+        // still fading out keeps the slot, so the first non-zero weight in this order wins.
+        constexpr float Fade = 1.0f / 6.0f;
+        const auto eased = [&](const std::vector<gmod::demo::TimedInt>& keys) {
+            return gmod::demo::eased_state_at(keys, time_, Fade);
+        };
+        const auto index = static_cast<int>(&player - demo_.players.data());
+        const auto radio_weight = [&] {
+            return gmod::demo::timed_int_at(player.radio_channel, time_, 0) > 0 ? talking_weight(index, Fade) : 0.0f;
+        };
+        const auto flash_weight = [&] {
+            const auto* flash = gmod::demo::flash_at(player, time_);
+            return flash ? std::clamp((time_ - flash->time) / Fade, 0.0f, 1.0f) : 0.0f;
+        };
+        const struct { int sequence; float weight; } gestures[]{
+            {deploy_cuffed_, eased(player.restrained)},                                  // handcuffed
+            {deploy_flashed_, flash_weight()},                                            // flashed
+            {deploy_radio_, radio_weight()},                                              // government radio
+            {deploy_phone_call_, std::max(eased(player.phone_call), eased(player.teamspeak))},  // phone / TeamSpeak
+            {deploy_phone_open_, eased(player.phone_open)},                               // phone open
+        };
+        for (const auto& gesture : gestures) {
+            if (gesture.weight <= 0.0f) continue;
+            if (gesture.sequence < 0) return {};
+            return {gesture.sequence, gesture.weight};
+        }
+        return {};
+    }
+
+    // How far a player's talking gesture has eased in (at 1/fade per second) from the start of
+    // the voice clip they are speaking in, or out since the last one ended.
+    float talking_weight(int player, float fade) const {
+        const auto first = std::lower_bound(demo_.voice.begin(), demo_.voice.end(),
+            time_ - max_voice_duration_ - fade,
+            [](const gmod::demo::DemoVoiceClip& clip, float value) { return clip.time < value; });
+        float best = 0.0f;
+        for (auto clip = first; clip != demo_.voice.end() && clip->time <= time_; ++clip) {
+            if (clip->player != player) continue;
+            const float end = clip->time + clip->duration;
+            const float weight = time_ < end
+                ? std::clamp((time_ - clip->time) / fade, 0.0f, 1.0f)
+                : std::min(clip->duration / fade, 1.0f) - (time_ - end) / fade;
+            best = std::max(best, weight);
+        }
+        return std::clamp(best, 0.0f, 1.0f);
+    }
+
     // A condition shown under the name: restrained or surrendering.
-    std::wstring condition_status(const gmod::demo::DemoPlayer& player) const {
-        switch (gmod::demo::timed_int_at(player.restrained, time_, 0)) {
-        case 1: return L"HANDCUFFED";
-        case 2: return L"ZIP-TIED";
-        default: break;
+    // Every applicable status at once, joined like the live ESP's comma-separated line
+    // Each one can be turned off under Settings > Player information.
+    std::wstring player_status_text(const gmod::demo::DemoPlayer& player) const {
+        const auto& options = gmod::ui::settings();
+        std::vector<std::wstring> parts;
+        const auto on = [&](const std::vector<gmod::demo::TimedInt>& keys) {
+            return gmod::demo::timed_int_at(keys, time_, 0) > 0;
+        };
+        if (options.tag_restrained) {
+            switch (gmod::demo::timed_int_at(player.restrained, time_, 0)) {
+            case 1: parts.push_back(L"HANDCUFFED"); break;
+            case 2: parts.push_back(L"ZIP-TIED"); break;
+            default: break;
+            }
+        }
+        if (options.tag_teamspeak && on(player.teamspeak)) parts.push_back(L"ON TEAMSPEAK");
+        if (options.tag_phone && on(player.phone_call)) parts.push_back(L"ON PHONE");
+        if (options.tag_robber && on(player.robber)) parts.push_back(L"ROBBER");
+        if (options.tag_warrant && on(player.warrant)) parts.push_back(L"WARRANTED");
+        if (options.tag_bolo && on(player.bolo)) parts.push_back(L"BOLO");
+        if (options.tag_search_warrant && on(player.warranted_properties_count)) parts.push_back(L"SEARCH WARRANT");
+        if (const float nlr = options.tag_nlr ? gmod::demo::nlr_remaining_at(player, time_) : 0.0f; nlr > 0.0f) {
+            const int seconds = static_cast<int>(nlr);
+            wchar_t text[32];
+            swprintf_s(text, L"NLR: %d:%02d", seconds / 60, seconds % 60);
+            parts.push_back(text);
         }
         float elapsed = 0.0f;
         bool loop = false;
         int sequence = -1;
-        if (current_act(player, sequence, elapsed, loop)
+        if (options.tag_surrendering && current_act(player, sequence, elapsed, loop)
             && animator_->sequence_name(sequence) == "ph_act_surrender") {
-            return L"SURRENDERING";
+            parts.push_back(L"SURRENDERING");
         }
-        return {};
+        if (const auto weapon = weapon_status(player); !weapon.empty()) parts.push_back(weapon);
+        if (parts.empty()) return {};
+        std::wstring joined = parts.front();
+        for (std::size_t i = 1; i < parts.size(); ++i) joined += L", " + parts[i];
+        return joined;
     }
 
     // Script facts of a weapon class (by its first-person model), null when unknown.
@@ -8827,8 +9052,8 @@ private:
         }
         renderer.set_bone_palette(demo_.players.size() + 1, arm_palette_);
 
-        // Placement: the eye, turned and shifted by SWEP:GetViewModelPosition (iron sights or
-        // the passive pose, both blending in over 0.3 s).
+        // Placement: the eye, turned and shifted by SWEP:GetViewModelPosition (iron sights and
+        // the passive pose, each easing in and back out over 0.3 s).
         constexpr float ToRadians = 0.01745329251994329577f;
         const float pitch = view->pitch_degrees * ToRadians;
         const float yaw = view->yaw_degrees * ToRadians;
@@ -8848,17 +9073,13 @@ private:
             const auto flags = gmod::demo::weapon_flags_at(demo_, held.handle, time_);
             static constexpr float RunPos[3]{4.0f, 2.0f, 0.0f};
             static constexpr float RunAng[3]{-35.0f, 50.0f, -35.0f};
-            float amount = 0.0f;
             float optic_pos[3]{};
             float optic_ang[3]{};
             const float* offset_pos = nullptr;
             const float* offset_ang = nullptr;
-            if (flags.passive) {
-                amount = 0.5f;
-                offset_pos = RunPos;
-                offset_ang = RunAng;
-            } else if (flags.aiming) {
-                amount = std::clamp((time_ - flags.aiming_since) / 0.3f, 0.0f, 1.0f);
+            // Passive takes over from the sights, as it did when both were set.
+            const float aim_amount = flags.aim_weight * (1.0f - flags.passive_weight);
+            if (aim_amount > 0.0f) {
                 offset_pos = info->iron_pos;
                 offset_ang = info->iron_ang;
                 if (const auto* sight = fitted_sight(held.handle)) {
@@ -8872,7 +9093,7 @@ private:
                     offset_ang = optic_ang;
                 }
             }
-            if (amount > 0.0f) {
+            const auto apply_offset = [&](const float* pos, const float* ang, float amount) {
                 // Angle:RotateAroundAxis, each step about the already-turned axes.
                 const auto rotate = [](std::array<float, 3>& v, const std::array<float, 3>& axis, float degrees) {
                     const float a = degrees * 0.01745329251994329577f;
@@ -8888,14 +9109,16 @@ private:
                     rotate(right, axis, degrees);
                     rotate(up, axis, degrees);
                 };
-                turn(right, offset_ang[0] * amount);
-                turn(up, offset_ang[1] * amount);
-                turn(forward, offset_ang[2] * amount);
+                turn(right, ang[0] * amount);
+                turn(up, ang[1] * amount);
+                turn(forward, ang[2] * amount);
                 for (int i = 0; i < 3; ++i) {
-                    origin[i] += right[i] * offset_pos[0] * amount + forward[i] * offset_pos[1] * amount
-                        + up[i] * offset_pos[2] * amount;
+                    origin[i] += right[i] * pos[0] * amount + forward[i] * pos[1] * amount
+                        + up[i] * pos[2] * amount;
                 }
-            }
+            };
+            if (aim_amount > 0.0f) apply_offset(offset_pos, offset_ang, aim_amount);
+            if (flags.passive_weight > 0.0f) apply_offset(RunPos, RunAng, 0.5f * flags.passive_weight);
         }
         // The view model is drawn with its own field of view (SWEP.ViewModelFOV, a 4:3
         // horizontal angle); scaling it across the view axis gives the same projection.
@@ -9046,6 +9269,21 @@ private:
             free_view_ ? std::nullopt : first_person_view();
         update_view_model(renderer, view);
         const bool hide_followed = first_person_ && follow_ >= 0 && !free_view_;
+        // Where a recorded prop_back_gun sits this frame (on its player's animated chest), shared
+        // by the gun and the attachments fitted to it. Null when it is not drawn.
+        const auto back_gun_world = [&](const gmod::demo::DemoProp& gun, int& player_index,
+                                        gmod::demo::PlayerPose& player) -> std::optional<gmod::source::model::Matrix3x4> {
+            player_index = gmod::demo::back_gun_player_at(demo_,gun,time_,hide_followed?follow_:-1);
+            if (player_index<0 || !outfit_ || !gmod::demo::sample_player(demo_.players[player_index],time_,player))
+                return std::nullopt;
+            const int model=player.model>=0?player.model:fallback_model_;
+            const auto chest=outfit_->chest_attachments.find(model);
+            if (chest==outfit_->chest_attachments.end()) return std::nullopt;
+            const float origin[3]{player.x,player.y,player.z},angles[3]{0,player.yaw,0};
+            const auto body=gmod::source::model::matrix_from_source_angles(origin,angles);
+            const auto animated=renderer.skinned_transform(static_cast<std::size_t>(player_index),chest->second.bone,chest->second.bind);
+            return gmod::demo::back_gun_transform(rigid_compose(body,animated));
+        };
         std::vector<int> visible;
         std::optional<std::array<float, 3>> follow_position;
         tag_candidates_.clear();
@@ -9126,24 +9364,54 @@ private:
                 }
             } else if (actor.kind == 12) {
                 const auto& gun=demo_.props.at(static_cast<std::size_t>(actor.index));
-                const int player_index=gmod::demo::back_gun_player_at(demo_,gun,time_,hide_followed?follow_:-1);
+                int player_index=-1;
                 gmod::demo::PlayerPose player;
-                if(player_index>=0 && outfit_
-                    && gmod::source::weapon_material_visible(actor.weapon_material_variant,player_index,demo_.recorder_player)
-                    && gmod::demo::sample_player(demo_.players[player_index],time_,player)) {
-                    const int model=player.model>=0?player.model:fallback_model_;
-                    const auto chest=outfit_->chest_attachments.find(model);
-                    if(chest!=outfit_->chest_attachments.end()) {
-                        const float origin[3]{player.x,player.y,player.z},angles[3]{0,player.yaw,0};
-                        const auto body=gmod::source::model::matrix_from_source_angles(origin,angles);
-                        const auto animated=renderer.skinned_transform(static_cast<std::size_t>(player_index),chest->second.bone,chest->second.bind);
-                        const auto world=gmod::demo::back_gun_transform(rigid_compose(body,animated));
+                if (const auto placed=back_gun_world(gun,player_index,player);
+                    placed && gmod::source::weapon_material_visible(actor.weapon_material_variant,player_index,demo_.recorder_player)) {
+                    {
+                        const float origin[3]{player.x,player.y,player.z};
+                        const auto& world=*placed;
                         pose.active=true;pose.transform=prop_transform(world);pose.ambient=ambient_at(origin,36);
                         rendered_back_guns_.push_back(gun.entity);
                         pose.ambient.color[5][3]=outline_color(static_cast<std::size_t>(player_index));
                         any_outline=any_outline || pose.ambient.color[5][3]>0.5f;
                         if(g_headless) std::cout << "BACK_GUN entity=" << gun.entity << " player=" << demo_.players[player_index].name
                             << " time=" << time_ << " position=" << world[3] << "," << world[7] << "," << world[11] << "\n";
+                    }
+                }
+            } else if (actor.kind == 15) {
+                const auto player_index = static_cast<std::size_t>(actor.index);
+                const auto& person = demo_.players[player_index];
+                gmod::demo::PlayerPose player;
+                if (!gmod::demo::player_incapacitated(person, time_)
+                    && gmod::demo::sample_player(person, time_, player)
+                    && (player.flags & gmod::demo::PlayerFlagSeated) == 0
+                    && !(hide_followed && actor.index == follow_)) {
+                    const auto gesture = custom_gesture(person);
+                    if ((gesture.sequence == deploy_phone_call_ || gesture.sequence == deploy_phone_open_)
+                        && gesture.sequence >= 0 && gesture.weight >= 0.5f) {
+                        const float origin[3]{player.x, player.y, player.z};
+                        const float angles[3]{0.0f, player.yaw, 0.0f};
+                        pose.active = true;
+                        pose.transform = prop_transform(origin, angles);
+                        pose.ambient = ambient_at(origin, 36.0f);
+                    }
+                }
+            } else if (actor.kind == 14) {
+                // An attachment fitted to the weapon a back gun stands for, drawn on the back gun.
+                const auto& gun=demo_.props.at(static_cast<std::size_t>(actor.index));
+                int player_index=-1;
+                gmod::demo::PlayerPose player;
+                if (const auto placed=back_gun_world(gun,player_index,player)) {
+                    const int handle=back_gun_weapon_handle(gun,player_index);
+                    bool known=false;
+                    const auto fitted=handle>=0 ? gmod::demo::weapon_attachments_at(demo_,handle,time_,known) : std::vector<int>{};
+                    if (std::find(fitted.begin(),fitted.end(),actor.attachment)!=fitted.end()
+                        && actor.attachment_sequence==gmod::demo::weapon_attachment_sequence_at(
+                               outfit_->registry,demo_,actor.attachment,handle,time_)) {
+                        const float origin[3]{player.x,player.y,player.z};
+                        pose.active=true;pose.transform=prop_transform(*placed);pose.ambient=ambient_at(origin,36);
+                        pose.ambient.color[5][3]=outline_color(static_cast<std::size_t>(player_index));
                     }
                 }
             } else if (actor.kind == 13) {
@@ -9315,6 +9583,16 @@ private:
             } else if (actor.kind == 4) {
                 gmod::demo::PlayerPose player;
                 const auto player_index = static_cast<std::size_t>(actor.index);
+                // A copy lined up for another player model than the one now worn stays hidden.
+                if (actor.model >= 0 && player_index < demo_.players.size()) {
+                    gmod::demo::PlayerPose worn;
+                    const int current = gmod::demo::sample_player(demo_.players[player_index], time_, worn)
+                        && worn.model >= 0 ? worn.model : fallback_model_;
+                    if (current != actor.model && has_wearer_copy(player_index, actor.entry, current)) {
+                        renderer.set_dynamic_pose(slot, pose);
+                        continue;
+                    }
+                }
                 if (player_index < demo_.players.size() && ragdolled_[player_index]
                     && outfit_part_worn(player_index, actor.entry)) {
                     const auto& at = ragdoll_origin_[player_index];
@@ -9473,6 +9751,11 @@ private:
 
     gmod::demo::DemoData demo_;
     std::vector<ActorBinding> actors_;
+    // (player, clothing part, player model) for each clothing copy lined up on a player model.
+    std::set<std::tuple<int, int, int>> wearer_copies_;
+    bool has_wearer_copy(std::size_t player, int part, int model) const {
+        return wearer_copies_.contains({static_cast<int>(player), part, model});
+    }
     gmod::source::bsp::BspProbe probe_;
     std::shared_ptr<gmod::source::model::PlayerAnimator> animator_;
     std::shared_ptr<OutfitData> outfit_;
@@ -9596,6 +9879,7 @@ private:
     int deploy_flashed_ = -2;
     int deploy_phone_call_ = -2;
     int deploy_phone_open_ = -2;
+    int deploy_radio_ = -2;
     bool preview_menu_ = false;
     bool preview_console_ = false;
     bool preview_ran_ = false;
@@ -10219,7 +10503,27 @@ LoadedScene load_scene(
                     prop.actor_kind = 4;
                     prop.actor_index = static_cast<int>(index);
                     prop.actor_entry = part_id;
-                    actor_props.push_back(prop);
+                    // Hats and glasses merge onto bones whose bind pose differs between player
+                    // models (faces sit differently), so each model the wearer uses gets its
+                    // own copy, lined up on that model and shown while it is worn.
+                    std::set<int> wearer_models;
+                    for (const auto& sample : demo->players[index].samples)
+                        if (const int model = sample.model >= 0 ? sample.model : fallback; model >= 0)
+                            wearer_models.insert(model);
+                    if (wearer_models.size() <= 1) {
+                        if (!wearer_models.empty()) {
+                            prop.actor_model = *wearer_models.begin();
+                            prop.actor_parent_model = demo->models[static_cast<std::size_t>(prop.actor_model)];
+                        }
+                        actor_props.push_back(prop);
+                    } else {
+                        for (const int model : wearer_models) {
+                            auto worn = prop;
+                            worn.actor_model = model;
+                            worn.actor_parent_model = demo->models[static_cast<std::size_t>(model)];
+                            actor_props.push_back(std::move(worn));
+                        }
+                    }
                     // cl_viewmodel.lua draws the forearm, hand, wrist and finger clothing of
                     // the local player bonemerged onto the first-person view model.
                     const auto type = outfit->registry.clothing.find(part.type);
@@ -10406,6 +10710,53 @@ LoadedScene load_scene(
                     }
                     actor_props.push_back(std::move(mounted));
                 }
+            }
+        }
+        // The phone a player holds to their ear (or reads) while on a call, on TeamSpeak or with
+        // the phone open: bonemerged onto the left hand, the only bone the model has.
+        for (std::size_t index = 0; index < demo->players.size(); ++index) {
+            const auto& person = demo->players[index];
+            const auto ever = [](const std::vector<gmod::demo::TimedInt>& keys) {
+                return std::any_of(keys.begin(), keys.end(), [](const auto& key) { return key.value != 0; });
+            };
+            if (person.npc || !(ever(person.phone_call) || ever(person.teamspeak) || ever(person.phone_open))) continue;
+            gmod::source::bsp::StaticProp phone;
+            phone.model = PhoneModel;
+            phone.actor_kind = 15;
+            phone.actor_index = static_cast<int>(index);
+            actor_props.push_back(std::move(phone));
+        }
+        // Back guns carry the attachments fitted to the weapon they stand for (matched by the
+        // world model), placed like the gun itself and shown only while fitted.
+        for (std::size_t index = 0; index < demo->props.size(); ++index) {
+            const auto& gun = demo->props[index];
+            if (!gun.back_gun || gun.model < 0) continue;
+            const auto& gun_model = demo->models[static_cast<std::size_t>(gun.model)];
+            std::set<int> ids;
+            for (const auto& [weapon, fitted] : observed_attachments) {
+                auto found = weapon_models.find(weapon);
+                if (found == weapon_models.end())
+                    found = weapon_models.emplace(
+                        weapon, find_weapon_world_model(assets, *demo, outfit->registry, weapon)).first;
+                if (!found->second.empty()
+                    && normalize_clothing_model_path(found->second) == normalize_clothing_model_path(gun_model))
+                    ids.insert(fitted.begin(), fitted.end());
+            }
+            for (int id : ids) {
+                const auto& def = outfit->registry.weapon_attachments.at(id);
+                gmod::source::bsp::StaticProp mounted;
+                mounted.model = def.model;
+                mounted.actor_kind = 14;
+                mounted.actor_index = static_cast<int>(index);
+                mounted.actor_attachment = id;
+                mounted.actor_parent_model = gun_model;
+                mounted.actor_sequence = def.sequence;
+                if (def.sight_sequence != def.sequence) {
+                    auto alternate = mounted;
+                    alternate.actor_sequence = def.sight_sequence;
+                    actor_props.push_back(std::move(alternate));
+                }
+                actor_props.push_back(std::move(mounted));
             }
         }
         // First-person view models: the recorder's networked ones, and the model of every
@@ -10676,7 +11027,7 @@ LoadedScene load_scene(
         int body_code = 0;
         if (prop.weapon_material_variant == gmod::source::WeaponMaterialVariant::Recorder)
             body_code |= CustomWeaponFlag;
-        if(prop.actor_kind==12) body_code|=BackWeaponFlag;
+        if(prop.actor_kind==12 || prop.actor_kind==14) body_code|=BackWeaponFlag;
         if(prop.actor_kind==7) body_code|=ArmClothingFlag;
         if ((prop.actor_kind == 4 || prop.actor_kind == 7)
             && !outfit->parts.at(prop.actor_entry).number_bodygroup.empty()
@@ -10702,6 +11053,27 @@ LoadedScene load_scene(
     // Bind pose (model space) of each alias bone on the player model: an accessory authored
     // around its own origin must be moved onto that bone, exactly as bonemerging does.
     std::map<std::string, std::array<float, 12>> alias_binds;
+    // The same, read from the player model a given clothing copy is worn on (cached per model);
+    // the reference model's binds when that one cannot be read.
+    std::map<std::string, std::map<std::string, std::array<float, 12>>> wearer_binds;
+    const auto wearer_alias_binds = [&](const std::string& wearer)
+        -> const std::map<std::string, std::array<float, 12>>& {
+        if (wearer.empty()) return alias_binds;
+        if (const auto cached = wearer_binds.find(wearer); cached != wearer_binds.end()) return cached->second;
+        auto& binds = wearer_binds[wearer];
+        try {
+            const auto status = assets.resolve_model(wearer);
+            if (status.has_mdl) {
+                for (const auto& bone : gmod::source::model::read_bones(status.mdl))
+                    if (alias_binds.contains(bone.name)) binds[bone.name] = rigid_inverse(bone.pose_to_bone);
+            }
+        } catch (const std::exception& error) {
+            prop_log << "WEARER_BONES_FAILED model=" << wearer << " " << error.what() << "\n";
+        }
+        // Any bone this model lacks keeps the reference placement.
+        for (const auto& [name, bind] : alias_binds) binds.emplace(name, bind);
+        return binds;
+    };
     std::optional<std::array<float, 12>> hand_attachment;
     if (animator && demo) {
         try {
@@ -10767,6 +11139,7 @@ LoadedScene load_scene(
             instances.begin(), instances.end(),
             [](const auto* prop) {
                 return prop->actor_kind == 1 || prop->actor_kind == 4 || prop->actor_kind == 5
+                    || prop->actor_kind == 15
                     || prop->actor_kind == 7 || prop->actor_kind == 10;
             });
         const bool view_model_variant = (variant_code & ViewModelFlag) != 0;
@@ -10808,7 +11181,10 @@ LoadedScene load_scene(
         }
         ++resolved_complete;
         std::vector<gmod::source::model::Matrix3x4> baked_pose;
-        if (!parent_model_path.empty() && selection.skeleton) {
+        // Attachments on a back gun are rigid, in the gun's own (plain prop) model space.
+        const bool back_attachment = !instances.empty() && instances.front()->actor_kind == 14;
+        const bool worn_clothing = !instances.empty() && instances.front()->actor_kind == 4;
+        if (!parent_model_path.empty() && !worn_clothing && (selection.skeleton || back_attachment)) {
             try {
                 const auto parent = assets.resolve_model(parent_model_path);
                 if (!parent.has_mdl) throw std::runtime_error("Attachment parent model is unavailable: "+parent_model_path);
@@ -10824,7 +11200,9 @@ LoadedScene load_scene(
                         std::vector<float>(animation.pose_parameter_count(), 0.0f), 0.0f, local_pose);
                     gmod::source::model::SkeletonPoser(animation.bones(), animation).palette(local_pose, attachment_pose);
                 }
-                const auto hand = view_model_variant ? std::optional<std::array<float,12>>{}
+                const auto hand = back_attachment
+                    ? std::optional<std::array<float,12>>{gmod::source::model::plain_prop_pose(parent.mdl)}
+                    : view_model_variant ? std::optional<std::array<float,12>>{}
                     : weapon_hand_correction(*animator,parent.mdl,hand_attachment);
                 baked_pose = gmod::source::model::bonemerged_attachment_palette(
                     parent_bones, child_bones, attachment_pose);
@@ -10846,9 +11224,12 @@ LoadedScene load_scene(
         const bool weapon_variant = animator && std::any_of(
             instances.begin(), instances.end(),
             [](const auto* prop) { return prop->actor_kind == 5; });
-        if (weapon_variant) {
+        const bool phone_variant = animator && !instances.empty() && instances.front()->actor_kind == 15;
+        if (weapon_variant || phone_variant) {
             try {
-                if (const auto correction = weapon_hand_correction(*animator, status.mdl, hand_attachment)) {
+                if (const auto correction = phone_variant
+                        ? weapon_hand_correction(*animator, status.mdl, std::nullopt, "valvebiped.bip01_l_hand")
+                        : weapon_hand_correction(*animator, status.mdl, hand_attachment)) {
                     const auto bone_total = gmod::source::model::read_bones(status.mdl).size();
                     baked_pose.assign(bone_total, *correction);
                     selection.bone_matrices = &baked_pose;
@@ -10910,6 +11291,7 @@ LoadedScene load_scene(
             [](const auto* prop) { return prop->actor_kind == 4; });
         if (clothing_variant) {
             try {
+                const auto& alias_binds = wearer_alias_binds(parent_model_path);
                 const auto bones = gmod::source::model::read_bones(status.mdl);
                 std::vector<gmod::source::model::Matrix3x4> corrections(
                     bones.size(), rigid_compose({1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0},
@@ -11196,7 +11578,7 @@ LoadedScene load_scene(
                         && (prop->actor_kind == 1 || prop->actor_kind == 4
                             || prop->actor_kind == 5 || prop->actor_kind == 6
                             || prop->actor_kind == 7
-                            || prop->actor_kind == 10 || prop->actor_kind == 11
+                            || prop->actor_kind == 10 || prop->actor_kind == 11 || prop->actor_kind == 15
                             || ((prop->actor_kind == 2 || prop->actor_kind == 9) && prop->actor_palette >= 0));
                     const int palette = prop->actor_palette >= 0 ? prop->actor_palette : prop->actor_index;
                     if (prop_data.actors.size() > DynamicSlotMask) {
@@ -11948,6 +12330,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
     }
     SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(app_icon));
     SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(app_small_icon));
+    if (!hidden_window) apply_borderless(window, gmod::ui::settings().borderless);
 
     try {
         wchar_t executable_path[MAX_PATH]{};
@@ -12793,6 +13176,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         const auto session_start = last_frame;
         if ((menu_return_after > 0.0f || close_after > 0.0f) && renderer.audio()) renderer.audio()->toggle_mute();
         bool back_to_menu = false;
+        bool borderless_key_down = false;
         while (message.message != WM_QUIT) {
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&message);
@@ -12806,6 +13190,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                 std::chrono::duration<float>(now - last_frame).count(), 0.25f);
             last_frame = now;
             const bool focused = GetForegroundWindow() == window;
+            if (!hidden_window) {
+                // F11 flips windowed borderless; the Graphics settings page sets it too.
+                const bool f11_down = focused && (GetAsyncKeyState(VK_F11) & 0x8000);
+                if (f11_down && !borderless_key_down) {
+                    auto& options = gmod::ui::settings();
+                    options.borderless = !options.borderless;
+                    options.save();
+                }
+                borderless_key_down = f11_down;
+                apply_borderless(window, gmod::ui::settings().borderless);
+            }
             if (g_resize_pending) {
                 g_resize_pending = false;
                 renderer.resize(g_resize_width, g_resize_height);

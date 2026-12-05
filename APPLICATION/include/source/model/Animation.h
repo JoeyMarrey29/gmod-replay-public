@@ -92,6 +92,16 @@ public:
     }
     std::size_t sequence_count() const noexcept { return sequences_.size(); }
     const std::string& sequence_name(int sequence) const { return sequences_.at(static_cast<std::size_t>(sequence)).name; }
+    // One line about a sequence for diagnostics: flags, weighted bones, layers, IK use.
+    std::string describe_sequence(int sequence) const;
+    // Whether the sequence's animation carries IK rules (a hand locked to the head, say).
+    bool has_ik(int sequence) const;
+    // Per-bone gesture weights of a sequence (empty: every bone counts fully).
+    const std::vector<float>& bone_weights(int sequence) const {
+        static const std::vector<float> none;
+        if (sequence < 0 || static_cast<std::size_t>(sequence) >= sequences_.size()) return none;
+        return sequences_[static_cast<std::size_t>(sequence)].weights;
+    }
     bool is_looping(int sequence) const {
         return sequence >= 0 && static_cast<std::size_t>(sequence) < sequences_.size()
             && (sequences_[static_cast<std::size_t>(sequence)].flags & 0x1) != 0;
@@ -149,6 +159,8 @@ private:
         int section_index = 0;
         int section_frames = 0;
         float ground_speed = 0.0f;
+        int ik_rules = 0;          // IK rules (e.g. a hand locked to an attachment)
+        int local_hierarchy = 0;   // bones re-parented for this animation
     };
     struct Sequence {
         std::string name;

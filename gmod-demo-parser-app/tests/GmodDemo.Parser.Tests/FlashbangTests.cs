@@ -63,6 +63,19 @@ public sealed class FlashbangTests
     }
 
     [Fact]
+    public void Nlr_deadlines_use_the_same_server_clock_as_flashes()
+    {
+        var decoder = new PerpheadsMessageDecoder();
+        decoder.SetServerTickInterval(0.02f);
+        decoder.SetServerTick(100, 500100);
+        Set(decoder, 100, "NLRTime", 10120);
+        Set(decoder, 110, "nlrtime", 10120);
+        var rows = Export(decoder);
+        Assert.Equal(120, rows[0].GetProperty("endTime").GetDouble());
+        Assert.Equal(120, rows[1].GetProperty("endTime").GetDouble());
+    }
+
+    [Fact]
     public void Missing_clock_never_treats_server_uptime_as_a_demo_deadline()
     {
         var decoder = new PerpheadsMessageDecoder();

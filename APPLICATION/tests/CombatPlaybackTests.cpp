@@ -1160,6 +1160,23 @@ int main(int argc, char** argv) try {
         return 1;
     }
 
+    {
+        // Sights ease up and back down over 0.3 s; a quick re-aim starts from where it was.
+        DemoData aim_demo;
+        const int handle = weapon_handle(43,1);
+        aim_demo.weapons[handle].aiming = {{10,1},{11,0},{12,1},{12.1f,0}};
+        aim_demo.weapons[handle].passive = {{20,1}};
+        near(weapon_flags_at(aim_demo,handle,9).aim_weight,0);
+        near(weapon_flags_at(aim_demo,handle,10.15f).aim_weight,0.5f);
+        near(weapon_flags_at(aim_demo,handle,10.9f).aim_weight,1);
+        near(weapon_flags_at(aim_demo,handle,11.15f).aim_weight,0.5f);
+        require(!weapon_flags_at(aim_demo,handle,11.15f).aiming,"Un-aimed weapon still reports aiming.");
+        near(weapon_flags_at(aim_demo,handle,11.3f).aim_weight,0);
+        near(weapon_flags_at(aim_demo,handle,12.1f).aim_weight,1.0f/3.0f);
+        near(weapon_flags_at(aim_demo,handle,12.2f).aim_weight,0);
+        near(weapon_flags_at(aim_demo,handle,20.15f).passive_weight,0.5f);
+        near(weapon_flags_at(aim_demo,handle,25).passive_weight,1);
+    }
     DemoData grenade_demo;
     const int grenade_handle = weapon_handle(42,5);
     grenade_demo.weapons[grenade_handle].grenade = {{1,1},{2,2},{3,3},{4,4}};

@@ -50,7 +50,7 @@ private:
     EscMenuActions actions_;
     bool visible_ = false;
     bool confirm_unload_ = false;
-    int page_ = 0; // 0: categories, 1: Display, 2: HUD, 3: Effects, 4: Audio, 5: Graphics, 6: Controls
+    int page_ = 0; // 0: categories, 1: Display, 2: HUD, 3: Effects, 4: Audio, 5: Graphics, 6: Player information, 7: Controls
     int* drag_level_ = nullptr;
     RECT drag_rect_{};
     bool tracking_leave_ = false;
