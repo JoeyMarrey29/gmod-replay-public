@@ -1903,7 +1903,7 @@ constexpr char SceneShaderCommon[] = R"(
                 float4 toneParams;
                 // The server's day and night script. gradeAdd: rgb added, w brightness.
                 // gradeMul: rgb multiplied, w contrast. gradeParams: x saturation, y 1 when
-                // the script is known, z how much of the stars shows. duskColor: light at the
+                // the script is known, z star strength, w twilight. duskColor: light at the
                 // horizon at dusk and dawn, w how bright the clouds are.
                 float4 gradeAdd;
                 float4 gradeMul;
@@ -4906,7 +4906,7 @@ private:
             const float grade[16]{
                 look.grade_add[0], look.grade_add[1], look.grade_add[2], look.grade_brightness,
                 look.grade_mul[0], look.grade_mul[1], look.grade_mul[2], look.grade_contrast,
-                look.grade_colour, 1.0f, look.stars, 0.0f,
+                look.grade_colour, 1.0f, look.stars, look.twilight,
                 look.dusk_color[0] * look.dusk_intensity, look.dusk_color[1] * look.dusk_intensity,
                 look.dusk_color[2] * look.dusk_intensity, look.cloud_light};
             std::copy(grade, grade + 16, constants + 68);
@@ -5450,6 +5450,9 @@ private:
                 }
 )" R"(
                 // A model's material names no cubemap: it mirrors the one its model is nearest.
+                // Clear building glass has baked reflections that stay bright after sunset.
+                float nightGlass = (materialFlags & 1024u) != 0u ? gradeParams.w : 0.0;
+                color.a *= 1.0 - 0.45 * nightGlass;
                 uint mirrorCube = envmap & 4095u;
                 if (mirrorCube == 4095u) mirrorCube = uint(mirror.w + 0.5);
                 bool shiny = (shineFlags & 1u) != 0u && dot(mirror.xyz, mirror.xyz) > 0.25;
@@ -5522,7 +5525,7 @@ private:
                     mirrored = lerp(mirrored, mirrored * mirrored, float((envmap >> 24) & 15u) / 15.0);
                     float grey = dot(mirrored, float3(0.299, 0.587, 0.114));
                     mirrored = lerp(float3(grey, grey, grey), mirrored, float(envmap >> 28) / 15.0);
-                    color.rgb += mirrored;
+                    color.rgb += mirrored * (1.0 - 0.75 * nightGlass);
                     }
                     if (shiny) {
                         // $phong: each light glints where the surface mirrors it to the eye.
@@ -16910,6 +16913,10 @@ LoadedScene load_scene(
             : parsed.alpha_test ? 1u
             : 0u;
         if (parsed.blend_tint_by_base_alpha) resolved.material_flags |= 16u;
+        // The curved bank facade uses a separate model with no glass surface property.
+        if (resolved.alpha_mode == 2u && parsed.base_texture == "models/jarheads/props/bank_window/bank_window_glass") {
+            resolved.material_flags |= 1024u;
+        }
         if (is_cloud_material(material)) {
             resolved.material_flags |= 512u;  // neither lit nor fogged
             log << "CLOUD_MATERIAL " << material << " alpha_mode=" << resolved.alpha_mode << "\n";

@@ -127,7 +127,7 @@ function Read-ReplayCredential {
     return $credential
 }
 
-function Connect-ReplayGitHub([string]$ClientId, [string]$RepositoryId) {
+function Connect-ReplayGitHub([string]$ClientId, [string]$RepositoryId, $LinkViewer = $null) {
     $device = Invoke-GitHubJson 'https://github.com/login/device/code' -Form @{
         client_id = $ClientId; scope = 'offline_access'
     }
@@ -139,16 +139,17 @@ function Connect-ReplayGitHub([string]$ClientId, [string]$RepositoryId) {
     $interval = [int]$device.interval
     while ([DateTime]::UtcNow -lt $expires) {
         for ($second = 0; $second -lt $interval; ++$second) {
-            if (Test-UiCancelled) { return '' }
+            if (($null -ne $LinkViewer -and $LinkViewer.HasExited) -or (Test-UiCancelled)) { return '' }
             Start-Sleep -Seconds 1
         }
+        if ($null -ne $LinkViewer -and $LinkViewer.HasExited) { return '' }
         $reply = Invoke-GitHubJson 'https://github.com/login/oauth/access_token' -Form @{
             client_id = $ClientId; device_code = $device.device_code
             grant_type = 'urn:ietf:params:oauth:grant-type:device_code'
             repository_id = $RepositoryId
         }
         if ($reply.PSObject.Properties.Name -contains 'access_token') {
-            if (Test-UiCancelled) { return '' }
+            if (($null -ne $LinkViewer -and $LinkViewer.HasExited) -or (Test-UiCancelled)) { return '' }
             return Save-ReplayCredential $reply
         }
         switch ($reply.error) {
@@ -305,10 +306,13 @@ function Invoke-ReplayUpdates([string]$RequestedOperation = $Operation) {
             }
         }
         $mutex = [Threading.Mutex]::new($false, $updateMutexName)
-        try { $ownsMutex = $mutex.WaitOne(0) }
+        # Allow a previous viewer's sign-in or startup check to finish releasing the lock.
+        $waitMs = if ($Operation -in @('', 'automatic', 'status', 'check', 'link')) { 5000 } else { 0 }
+        try { $ownsMutex = $mutex.WaitOne($waitMs) }
         catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
         if (!$ownsMutex) {
-            Write-UiStatus 'busy' 'Another update task is already running. Wait for it to finish, then try again.'
+            Write-UpdateLog "Updater busy during $Operation (viewer $ViewerPid)."
+            Write-UiStatus 'busy' 'Another update or sign-in is running. Check other GMod Replay windows for a pending sign-in or installation, then try again.'
             return
         }
         if (!$Operation) { $Operation = if ($Automatic) { 'automatic' } else { 'status' } }
@@ -352,7 +356,8 @@ function Invoke-ReplayUpdates([string]$RequestedOperation = $Operation) {
         $http.DefaultRequestHeaders.UserAgent.ParseAdd("GModReplay-Updater/$($config.version)")
         Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
         if ($Operation -eq 'link') {
-            $credential = Connect-ReplayGitHub $config.appClientId $config.repositoryId
+            if ($ViewerPid -gt 0 -and ($null -eq $viewer -or $viewer.HasExited)) { return }
+            $credential = Connect-ReplayGitHub $config.appClientId $config.repositoryId $viewer
             if (!$credential) {
                 Write-UiStatus 'idle' 'GitHub sign-in cancelled. No new account was linked.'
                 return

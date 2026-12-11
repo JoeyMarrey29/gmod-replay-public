@@ -271,6 +271,10 @@ $helpersWork = & {
             Assert-Throws { Invoke-ReplayUpdates 'status' } 'Unreadable credentials must report an error.'
             Assert ((Get-Content $StatusFile -Raw) -match 'linked=True') 'Unreadable saved accounts must still expose Unlink.'
             Invoke-ReplayUpdates 'unlink'
+            $requestsBeforeClose = $formRequests.Count
+            $result = Connect-ReplayGitHub 'fixture' '1428373505' ([pscustomobject]@{ HasExited = $true })
+            Assert (!$result -and $formRequests.Count -eq ($requestsBeforeClose + 1)) 'Closing the viewer must stop device polling before token exchange.'
+            Assert (!(Test-Path $tokenFile)) 'Closed sign-in must not save a token.'
             Set-Content -LiteralPath ($StatusFile + '.cancel') -Value 'cancel'
             Invoke-ReplayUpdates 'link'
             Assert (!(Test-Path $tokenFile)) 'Cancelled device sign-in must not save a token.'
