@@ -142,6 +142,32 @@ public sealed class GluapackTests
     }
 
     [Fact]
+    public void Truncated_lua_path_lists_still_load_the_recorded_job_registry()
+    {
+        var salt = Encoding.UTF8.GetBytes("truncated-lua-jobs-test");
+        var events = new EventCollector();
+        events.Gluapack.ReadConVar("gluapack_salt", Convert.ToBase64String(salt));
+        const string modules = "gamemodes/darkrp/gamemode/modules/";
+        var catalog = new List<byte> { 1 };
+        const string teams = """
+            TEAM_CITIZEN = 1
+            TEAM_POLICE = 2
+            TEAM_MEDIC = 3
+            TEAM_FIREFIGHTER = 4
+            TEAM_DISPATCHER = 5
+            """;
+        catalog.AddRange(BuildCatalog(salt, modules + "core/sh_teams.lua", teams).Skip(1));
+        catalog.AddRange(BuildCatalog(salt, modules + "jobs/sh_jobs.lua",
+            "team.SetUp(TEAM_CITIZEN, \"Citizen\", Color(1, 2, 3))\n").Skip(1));
+        Assert.True(events.Gluapack.TryLoadBytes(catalog.ToArray(), "test"));
+        Assert.Empty(events.Precache.LuaFiles);
+
+        var tree = PerpData.BuildTree(events, "truncated.dem", null);
+        PerpData.Jobs(tree.Files, out var teamCount);
+        Assert.Equal(1, teamCount);
+    }
+
+    [Fact]
     public void Rc4_pack_roundtrip()
     {
         var salt = Encoding.UTF8.GetBytes("gluapack-test-salt-bytes!!");

@@ -1404,6 +1404,7 @@ std::array<float, 12> rigid_compose(const std::array<float, 12>& a, const std::a
 // player's palette. Pre-transforming its vertices by (player bind * weapon inverse bind)
 // puts the weapon where the engine's bonemerge would.
 constexpr const char* PhoneModel = "models/perpheads/weapons/w_phone.mdl";
+constexpr const char* PhoneHandBone = "valvebiped.bip01_l_hand";
 
 std::optional<std::array<float, 12>> weapon_hand_correction(
     const gmod::source::model::PlayerAnimator& animator, const std::filesystem::path& weapon_mdl,
@@ -12189,23 +12190,6 @@ public:
     }
 
 private:
-    // The weapon a prop_back_gun stands for: its networked "swep" entity, resolved to the
-    // weapon handle that entity index has while the player owns it. -1 when unknown.
-    int back_gun_weapon_handle(const gmod::demo::DemoProp& gun, int player_index) const {
-        const int entity = gmod::demo::timed_int_at(gun.back_weapon, time_, -1);
-        if (entity < 0 || player_index < 0) return -1;
-        const int owner_entity = demo_.players[static_cast<std::size_t>(player_index)].entity;
-        int fallback = -1;
-        for (const auto& [handle, state] : demo_.weapons) {
-            if ((handle & 8191) != entity || (state.gone >= 0.0f && state.gone <= time_)) continue;
-            const auto owner = std::upper_bound(state.owner.begin(), state.owner.end(), time_,
-                [](float value, const auto& key) { return value < key.time; });
-            if (owner != state.owner.begin() && std::prev(owner)->value == owner_entity) return handle;
-            if (owner != state.owner.begin()) fallback = handle;
-        }
-        return fallback;
-    }
-
     const gmod::demo::WeaponAttachmentDef* fitted_sight(int handle) const {
         bool known = false;
         const gmod::demo::WeaponAttachmentDef* fallback = nullptr;
@@ -13308,7 +13292,8 @@ private:
                 int player_index=-1;
                 gmod::demo::PlayerPose player;
                 if (const auto placed=back_gun_world(gun,player_index,player)) {
-                    const int handle=back_gun_weapon_handle(gun,player_index);
+                    const int handle = gmod::demo::back_gun_weapon_at(demo_, gun,
+                        demo_.players[player_index].entity, time_, outfit_->weapon_world_models);
                     bool known=false;
                     const auto fitted=handle>=0 ? gmod::demo::weapon_attachments_at(demo_,handle,time_,known) : std::vector<int>{};
                     if (std::find(fitted.begin(),fitted.end(),actor.attachment)!=fitted.end()
@@ -15225,13 +15210,15 @@ LoadedScene load_scene(
         // Held weapons are bonemerged onto the player's hand like clothing.
         std::map<std::string, std::string> weapon_models;
         std::map<std::string,std::set<int>> observed_attachments;
+        std::unordered_map<int, std::set<int>> attachments_by_entity;
         for (const auto& [handle,state] : demo->weapons) {
             for (const auto& key : state.attachments) {
-                const auto weapon = gmod::demo::timed_text_at(state.class_name,key.time);
                 bool known = false;
-                for (int id : gmod::demo::weapon_attachments_at(*demo,handle,key.time,known))
-                    if (outfit->registry.weapon_attachments.count(id))
-                        observed_attachments[weapon].insert(id);
+                for (int id : gmod::demo::weapon_attachments_at(*demo,handle,key.time,known)) {
+                    if (!outfit->registry.weapon_attachments.contains(id)) continue;
+                    attachments_by_entity[handle & 8191].insert(id);
+                    if (!state.class_name.empty()) observed_attachments[state.class_name.front().text].insert(id);
+                }
             }
         }
         for (std::size_t index = 0; index < demo->players.size(); ++index) {
@@ -15290,21 +15277,27 @@ LoadedScene load_scene(
             phone.actor_index = static_cast<int>(index);
             actor_props.push_back(std::move(phone));
         }
-        // Back guns carry the attachments fitted to the weapon they stand for (matched by the
-        // world model), placed like the gun itself and shown only while fitted.
+        // Preload attachments from the recorded weapon links, with a model match for demos
+        // missing those links. Playback still filters these candidates by handle and time.
         for (std::size_t index = 0; index < demo->props.size(); ++index) {
             const auto& gun = demo->props[index];
             if (!gun.back_gun || gun.model < 0) continue;
             const auto& gun_model = demo->models[static_cast<std::size_t>(gun.model)];
             std::set<int> ids;
+            for (const auto& link : gun.back_weapon) {
+                const auto found = attachments_by_entity.find(link.value);
+                if (found != attachments_by_entity.end()) ids.insert(found->second.begin(), found->second.end());
+            }
             for (const auto& [weapon, fitted] : observed_attachments) {
                 auto found = weapon_models.find(weapon);
                 if (found == weapon_models.end())
                     found = weapon_models.emplace(
                         weapon, find_weapon_world_model(assets, *demo, outfit->registry, weapon)).first;
                 if (!found->second.empty()
-                    && normalize_clothing_model_path(found->second) == normalize_clothing_model_path(gun_model))
+                    && normalize_clothing_model_path(found->second) == normalize_clothing_model_path(gun_model)) {
+                    outfit->weapon_world_models[weapon] = normalize_clothing_model_path(found->second);
                     ids.insert(fitted.begin(), fitted.end());
+                }
             }
             for (int id : ids) {
                 const auto& def = outfit->registry.weapon_attachments.at(id);
@@ -15585,7 +15578,9 @@ LoadedScene load_scene(
     constexpr int ArmClothingFlag = 1 << 22;
     constexpr int BackWeaponFlag = 1 << 23;
     constexpr int HiddenBadgeFlag = 1 << 21;
-    constexpr int VariantFlags = CustomWeaponFlag | VehiclePoseFlag | ViewModelFlag | VehicleSkinFlag | BackWeaponFlag | ArmClothingFlag | HiddenBadgeFlag;
+    constexpr int PhoneFlag = 1 << 28;
+    constexpr int VariantFlags = CustomWeaponFlag | VehiclePoseFlag | ViewModelFlag | VehicleSkinFlag
+        | BackWeaponFlag | ArmClothingFlag | HiddenBadgeFlag | PhoneFlag;
     for (const auto& prop : actor_props) {
         // The player model keeps only its head visible; the server's clothing data
         // provides every body part (see compose_outfit).
@@ -15593,6 +15588,7 @@ LoadedScene load_scene(
         if (prop.weapon_material_variant == gmod::source::WeaponMaterialVariant::Recorder)
             body_code |= CustomWeaponFlag;
         if(prop.actor_kind==12 || prop.actor_kind==14) body_code|=BackWeaponFlag;
+        if (prop.actor_kind == 15) body_code |= PhoneFlag;
         if(prop.actor_kind==7) body_code|=ArmClothingFlag;
         if ((prop.actor_kind == 4 || prop.actor_kind == 7)
             && !outfit->parts.at(prop.actor_entry).number_bodygroup.empty()
@@ -15787,6 +15783,8 @@ LoadedScene load_scene(
         if (remap_id > 0) {
             selection.material_remap = &outfit->remaps[static_cast<std::size_t>(remap_id) - 1];
         }
+        const bool phone_variant = (variant_code & PhoneFlag) != 0;
+        if (phone_variant && !animator) continue;
         const bool skinned_variant = animator && std::any_of(
             instances.begin(), instances.end(),
             [](const auto* prop) {
@@ -15807,7 +15805,7 @@ LoadedScene load_scene(
         } else if (skinned_variant) {
             selection.skeleton = &animator->skeleton_names();
             selection.bone_aliases = &bone_aliases;
-            selection.fallback_bone = "valvebiped.bip01_r_hand";
+            selection.fallback_bone = phone_variant ? PhoneHandBone : "valvebiped.bip01_r_hand";
         }
         selection.apply_idle_pose = body_code % 2 != 0;
         const int packed_body = body_code / 2;
@@ -15876,11 +15874,10 @@ LoadedScene load_scene(
         const bool weapon_variant = animator && std::any_of(
             instances.begin(), instances.end(),
             [](const auto* prop) { return prop->actor_kind == 5; });
-        const bool phone_variant = animator && !instances.empty() && instances.front()->actor_kind == 15;
         if (weapon_variant || phone_variant) {
             try {
                 if (const auto correction = phone_variant
-                        ? weapon_hand_correction(*animator, status.mdl, std::nullopt, "valvebiped.bip01_l_hand")
+                        ? weapon_hand_correction(*animator, status.mdl, std::nullopt, PhoneHandBone)
                         : weapon_hand_correction(*animator, status.mdl, hand_attachment)) {
                     const auto bone_total = bones_of(status.mdl).size();
                     baked_pose.assign(bone_total, *correction);
@@ -15891,6 +15888,7 @@ LoadedScene load_scene(
                 baked_pose.clear();
                 selection.bone_matrices = nullptr;
             }
+            if (phone_variant && baked_pose.empty()) continue;
         }
         int muzzle_bone = -1;
         std::array<float,3> muzzle_point{};

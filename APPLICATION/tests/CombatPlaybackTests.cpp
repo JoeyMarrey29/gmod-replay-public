@@ -281,6 +281,29 @@ int main(int argc, char** argv) try {
             require(back_gun_player_at(data,unlinked,3.5f,-1,&held_models)<0,"Unlinked held gun duplicated on back");
             require(back_gun_player_at(data,unlinked,4.5f,-1,&held_models)==0,"Unlinked back gun missing while holstered");
             require(back_gun_player_at(data,unlinked,1.5f,-1,&held_models)==0,"Unlinked back gun hidden by another weapon");
+            const int old_handle = weapon_handle(80, 1);
+            const int new_handle = weapon_handle(80, 2);
+            auto& old_weapon = data.weapons[old_handle];
+            old_weapon.attachments = {{1, "27"}, {4, ""}};
+            old_weapon.class_name = {{3, "rifle"}};
+            old_weapon.gone = 5;
+            auto& new_weapon = data.weapons[new_handle];
+            new_weapon.attachments = {{5, "41"}};
+            new_weapon.owner = {{5, 30}};
+            require(back_gun_weapon_at(data,gun,22,2,held_models)==old_handle,
+                "Linked attachment track lost before the demo recorded ownership or class");
+            require(back_gun_weapon_at(data,gun,22,5,held_models)==-1,
+                "Reused weapon entity borrowed attachments from another owner");
+            old_weapon.owner = {{1, 22}};
+            require(back_gun_weapon_at(data,unlinked,22,2,held_models)==old_handle,
+                "Unlinked gun failed to resolve its unique owned weapon");
+            auto& duplicate = data.weapons[weapon_handle(81, 1)];
+            duplicate.owner = {{3, 22}};
+            duplicate.class_name = {{3, "rifle"}};
+            require(back_gun_weapon_at(data,unlinked,22,4,held_models)==-1,
+                "Unlinked gun guessed between two weapons with the same model");
+            require(back_gun_weapon_at(data,unlinked,22,2,held_models)==old_handle,
+                "Unlinked weapon resolution did not rewind");
             data.models.clear();
         }
         const float origin[3]{10,20,30},angles[3]{0,0,0};

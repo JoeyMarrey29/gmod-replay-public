@@ -45,6 +45,39 @@ inline int back_gun_player_at(const DemoData& demo,const DemoProp& gun,float tim
     return player;
 }
 
+// A back gun's network link carries an entity index, whereas attachment tracks use
+// serial-bearing handles. Without a link, require exactly one matching owned weapon.
+inline int back_gun_weapon_at(const DemoData& demo, const DemoProp& gun, int owner_entity, float time,
+                              const std::unordered_map<std::string, std::string>& world_models) {
+    const int linked_entity = timed_int_at(gun.back_weapon, time, -1);
+    std::string model;
+    if (linked_entity < 0) {
+        if (gun.model < 0 || static_cast<std::size_t>(gun.model) >= demo.models.size()) return -1;
+        model = back_gun_model_key(demo.models[gun.model]);
+    }
+    int owned = -1;
+    int owner_unknown = -1;
+    for (const auto& [handle, state] : demo.weapons) {
+        if (state.gone >= 0.0f && state.gone <= time) continue;
+        const auto owner = std::upper_bound(state.owner.begin(), state.owner.end(), time,
+            [](float value, const TimedInt& key) { return value < key.time; });
+        const bool has_owner = owner != state.owner.begin();
+        if (has_owner && std::prev(owner)->value != owner_entity) continue;
+        if (linked_entity >= 0) {
+            if ((handle & 8191) != linked_entity) continue;
+            if (!has_owner && (state.attachments.empty() || state.attachments.front().time > time)) continue;
+        } else {
+            if (!has_owner || state.class_name.empty()) continue;
+            // The weapon's class can be learned later when it is first equipped.
+            const auto found = world_models.find(state.class_name.front().text);
+            if (found == world_models.end() || found->second != model) continue;
+        }
+        int& candidate = has_owner ? owned : owner_unknown;
+        candidate = candidate == -1 ? handle : -2;
+    }
+    return owned != -1 ? std::max(owned, -1) : std::max(owner_unknown, -1);
+}
+
 // prop_back_gun/cl_init.lua: use the animated chest, offset along its axes,
 // then add (0,5,90) to the chest's world Euler angles (not a local rotation).
 inline source::model::Matrix3x4 back_gun_transform(const source::model::Matrix3x4& chest) {

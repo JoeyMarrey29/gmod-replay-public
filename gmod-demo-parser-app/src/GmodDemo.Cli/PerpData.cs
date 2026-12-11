@@ -16,6 +16,9 @@ namespace GmodDemo.Cli;
 /// </summary>
 internal static partial class PerpData
 {
+    private const string ModulesFolder = "gamemodes/darkrp/gamemode/modules/";
+    private const string TeamsPath = ModulesFolder + "core/sh_teams.lua";
+    private const string JobsPath = ModulesFolder + "jobs/sh_jobs.lua";
     public const string ClothingFolder = "gamemodes/darkrp/gamemode/modules/clothing/";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -106,6 +109,10 @@ internal static partial class PerpData
             foreach (var name in AttachmentFiles)
             {
                 var path = AttachmentFolder + name;
+                if (pack.FileForPath(path) is { } text) Add(path, text);
+            }
+            foreach (var path in new[] { TeamsPath, JobsPath })
+            {
                 if (pack.FileForPath(path) is { } text) Add(path, text);
             }
 
