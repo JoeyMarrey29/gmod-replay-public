@@ -6237,8 +6237,13 @@ private:
                 float3 encoded = LinearToSrgb(color);
                 if (gradeParams.y > 0.5 && lit > 0.5) {
                     // The script's screen colours for the time of day (GMod's colour modify).
-                    encoded = (encoded + gradeAdd.rgb) * gradeMul.rgb;
-                    encoded = (encoded - 0.5) * gradeMul.w + 0.5 + gradeAdd.w;
+                    // Fade out positive black lift in shadows so dusk doesn't veil the camera.
+                    // Keep the original grade from mid-grey up and retain night darkening.
+                    float3 offset = gradeAdd.rgb * gradeMul.rgb * gradeMul.w
+                        + 0.5 * (1.0 - gradeMul.w) + gradeAdd.w;
+                    float brightness = dot(encoded, float3(0.3, 0.59, 0.11));
+                    encoded = encoded * gradeMul.rgb * gradeMul.w + min(offset, 0.0)
+                        + max(offset, 0.0) * smoothstep(0.0, 0.5, brightness);
                     float grey = dot(encoded, float3(0.3, 0.59, 0.11));
                     encoded = saturate(lerp(float3(grey, grey, grey), encoded, gradeParams.x));
                 }
