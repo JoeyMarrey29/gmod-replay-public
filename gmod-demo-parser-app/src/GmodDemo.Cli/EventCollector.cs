@@ -1384,7 +1384,9 @@ public sealed class EventCollector
     private void AddNetMessages(PacketCommand packet)
     {
         var walk = _walker.Walk(packet.Payload);
-        _precache.AddPacket(packet.Payload, walk.Messages, packet.Tick);
+        // Sign-on packets carry the state the recording starts with, whatever tick they are stamped.
+        _precache.AddPacket(packet.Payload, walk.Messages,
+            packet.Type == DemoCommandType.Signon ? 0 : packet.Tick);
         foreach (var span in walk.Messages.Where(span =>
             span.Type is NetMessageType.NetTick or NetMessageType.SvcServerInfo))
         {

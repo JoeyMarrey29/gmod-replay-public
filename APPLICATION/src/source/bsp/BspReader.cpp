@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <set>
 #include <unordered_map>
+#include <mutex>
 
 namespace gmod::source::bsp {
 namespace {
@@ -33,6 +34,8 @@ constexpr std::size_t SurfedgeLump = 13;
 constexpr std::size_t ModelLump = 14;
 constexpr std::size_t TexdataLump = 2;
 constexpr std::size_t TexinfoLump = 6;
+constexpr std::size_t OverlayLump = 45;
+constexpr std::size_t OverlaySize = 352;
 constexpr std::size_t TextureStringDataLump = 43;
 constexpr std::size_t TextureStringTableLump = 44;
 constexpr std::size_t DispInfoLump = 26;
@@ -55,6 +58,12 @@ constexpr std::size_t LightingLump = 8;
 // LDR variants: leaf ambient index and leaf ambient lighting samples.
 constexpr std::size_t AmbientIndexLump = 52;
 constexpr std::size_t AmbientLightingLump = 56;
+// HDR variants of the lighting lumps. Their faces carry their own light offsets and styles.
+constexpr std::size_t AmbientIndexHdrLump = 51;
+constexpr std::size_t LightingHdrLump = 53;
+constexpr std::size_t WorldLightHdrLump = 54;
+constexpr std::size_t AmbientLightingHdrLump = 55;
+constexpr std::size_t FaceHdrLump = 58;
 constexpr int AtlasWidth = 4096;
 constexpr int MaxAtlasHeight = 16384;
 constexpr int MaxLightmapSide = 256;
@@ -74,6 +83,81 @@ struct Face {
     int32_t lightmap_mins[2];
     int32_t lightmap_size[2];
 };
+
+// Cuts `host`, a triangle of a wall or floor, down to the part an overlay covers and appends
+// it to `out` just in front of the surface, lit as the surface is. `corner` is the overlay's
+// outline in world space, `corner_uv` its texture coordinates there.
+void append_overlay(const Triangle& host, const Vec3 (&corner)[4], const float (&corner_uv)[4][2],
+                    const Vec3& normal, float lift, const std::string& material,
+                    const float (&texture_size)[2], std::vector<Triangle>& out) {
+    const auto sub = [](const Vec3& p, const Vec3& q) { return Vec3{p.x - q.x, p.y - q.y, p.z - q.z}; };
+    const auto dot = [](const Vec3& p, const Vec3& q) { return p.x * q.x + p.y * q.y + p.z * q.z; };
+    struct Point { Vec3 at; float light[2]; float weight[3]; };
+    for (const auto& half : {std::array<int, 3>{0, 1, 2}, std::array<int, 3>{0, 2, 3}}) {
+        // Where a point lies in this half of the outline, seen along the overlay's normal.
+        const Vec3 origin = corner[half[0]];
+        const Vec3 e1 = sub(corner[half[1]], origin), e2 = sub(corner[half[2]], origin);
+        const float d11 = dot(e1, e1), d12 = dot(e1, e2), d22 = dot(e2, e2);
+        const float area = d11 * d22 - d12 * d12;
+        if (!(area > 1e-6f)) continue;
+        const auto weigh = [&](Point& point) {
+            auto offset = sub(point.at, origin);
+            const float out_of_plane = dot(offset, normal);
+            offset = {offset.x - normal.x * out_of_plane, offset.y - normal.y * out_of_plane,
+                      offset.z - normal.z * out_of_plane};
+            const float p1 = dot(offset, e1), p2 = dot(offset, e2);
+            point.weight[1] = (d22 * p1 - d12 * p2) / area;
+            point.weight[2] = (d11 * p2 - d12 * p1) / area;
+            point.weight[0] = 1.0f - point.weight[1] - point.weight[2];
+        };
+        std::vector<Point> polygon;
+        const Vec3* host_points[3]{&host.a, &host.b, &host.c};
+        for (int index = 0; index < 3; ++index) {
+            Point point{*host_points[index], {host.lightmap_uv[index][0], host.lightmap_uv[index][1]}, {}};
+            weigh(point);
+            polygon.push_back(point);
+        }
+        for (int side = 0; side < 3 && !polygon.empty(); ++side) {
+            std::vector<Point> kept;
+            for (std::size_t index = 0; index < polygon.size(); ++index) {
+                const auto& from = polygon[index];
+                const auto& to = polygon[(index + 1) % polygon.size()];
+                const bool from_in = from.weight[side] >= 0.0f, to_in = to.weight[side] >= 0.0f;
+                if (from_in) kept.push_back(from);
+                if (from_in == to_in) continue;
+                const float f = from.weight[side] / (from.weight[side] - to.weight[side]);
+                Point cut{};
+                cut.at = {from.at.x + (to.at.x - from.at.x) * f, from.at.y + (to.at.y - from.at.y) * f,
+                          from.at.z + (to.at.z - from.at.z) * f};
+                for (int k = 0; k < 2; ++k) cut.light[k] = from.light[k] + (to.light[k] - from.light[k]) * f;
+                for (int k = 0; k < 3; ++k) cut.weight[k] = from.weight[k] + (to.weight[k] - from.weight[k]) * f;
+                kept.push_back(cut);
+            }
+            polygon = std::move(kept);
+        }
+        for (std::size_t index = 1; index + 1 < polygon.size(); ++index) {
+            const Point* points[3]{&polygon[0], &polygon[index], &polygon[index + 1]};
+            Triangle triangle;
+            Vec3* target[3]{&triangle.a, &triangle.b, &triangle.c};
+            for (int k = 0; k < 3; ++k) {
+                const auto& point = *points[k];
+                *target[k] = {point.at.x + normal.x * lift, point.at.y + normal.y * lift,
+                              point.at.z + normal.z * lift};
+                for (int axis = 0; axis < 2; ++axis) {
+                    triangle.uv[k][axis] = point.weight[0] * corner_uv[half[0]][axis]
+                        + point.weight[1] * corner_uv[half[1]][axis]
+                        + point.weight[2] * corner_uv[half[2]][axis];
+                    triangle.lightmap_uv[k][axis] = point.light[axis];
+                }
+            }
+            triangle.material = material;
+            triangle.texdata_size[0] = texture_size[0];
+            triangle.texdata_size[1] = texture_size[1];
+            triangle.sky_3d = host.sky_3d;
+            out.push_back(std::move(triangle));
+        }
+    }
+}
 
 struct LightmapBlock {
     int x = -1;
@@ -106,6 +190,19 @@ T read_value(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
 
 std::vector<std::uint8_t> read_lump(const BspFile& file, std::size_t index) {
     return file.lump(index);
+}
+
+// The HDR lump when HDR lighting is in use and the map has one, otherwise the LDR lump.
+std::size_t lit_lump(const BspFile& file, bool hdr, std::size_t hdr_lump, std::size_t ldr_lump) {
+    return hdr && file.lump_location(hdr_lump).second > 0 ? hdr_lump : ldr_lump;
+}
+
+// A map compiled with HDR carries a second face array (its own light offsets and styles)
+// and a second lighting lump. The two face arrays describe the same faces in the same order.
+bool has_hdr_lighting(const BspFile& file) {
+    const auto faces = file.lump_location(FaceHdrLump).second;
+    return faces > 0 && faces == file.lump_location(FaceLump).second
+        && file.lump_location(LightingHdrLump).second > 0;
 }
 
 // Source ColorRGBExp32: three 8-bit mantissas sharing one signed exponent.
@@ -335,15 +432,164 @@ std::optional<SkyPaint> find_sky_paint(const std::string& text) {
         if (!bias.empty()) {
             paint.fade_bias = std::stof(bias);
         }
+        const auto hdr_scale = entity_value(entity, "hdrscale");
+        if (!hdr_scale.empty()) {
+            paint.hdr_scale = std::stof(hdr_scale);
+        }
         return paint;
     }
     return std::nullopt;
 }
 
+// Calls `visit` with the text between the braces of every entity.
+template <typename Visit>
+void for_each_entity(const std::string& text, Visit&& visit) {
+    std::size_t cursor = 0;
+    while (cursor < text.size()) {
+        const auto begin = text.find('{', cursor);
+        const auto end = begin == std::string::npos ? begin : text.find('}', begin + 1);
+        if (end == std::string::npos) {
+            break;
+        }
+        cursor = end + 1;
+        visit(text.substr(begin + 1, end - begin - 1));
+    }
+}
+
+std::string lowercase(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+
+// The exposure range and bloom the map gives its env_tonemap_controller when it starts:
+// its logic_auto fires SetAutoExposureMin/Max and SetBloomScale at the controller.
+ToneMap find_tone_map(const std::string& text) {
+    ToneMap tone{};
+    std::vector<std::string> controllers;
+    for_each_entity(text, [&](const std::string& entity) {
+        if (entity_value(entity, "classname") == "env_tonemap_controller") {
+            controllers.push_back(lowercase(entity_value(entity, "targetname")));
+        }
+    });
+    if (controllers.empty()) {
+        return tone;
+    }
+    for_each_entity(text, [&](const std::string& entity) {
+        if (entity_value(entity, "classname") != "logic_auto") {
+            return;
+        }
+        // Outputs are "<Output>" "target<ESC>Input<ESC>param<ESC>delay<ESC>once" pairs.
+        std::vector<std::string> tokens;
+        std::size_t cursor = 0;
+        while ((cursor = entity.find('"', cursor)) != std::string::npos) {
+            const auto close = entity.find('"', cursor + 1);
+            if (close == std::string::npos) {
+                break;
+            }
+            tokens.push_back(entity.substr(cursor + 1, close - cursor - 1));
+            cursor = close + 1;
+        }
+        for (std::size_t i = 0; i + 1 < tokens.size(); i += 2) {
+            if (tokens[i].rfind("On", 0) != 0) {
+                continue;
+            }
+            auto value = tokens[i + 1];
+            std::replace(value.begin(), value.end(), '\x1b', ',');
+            std::vector<std::string> parts;
+            std::stringstream stream(value);
+            for (std::string part; std::getline(stream, part, ',');) {
+                parts.push_back(part);
+            }
+            if (parts.size() < 3
+                || std::find(controllers.begin(), controllers.end(), lowercase(parts[0]))
+                    == controllers.end()) {
+                continue;
+            }
+            char* parsed_end = nullptr;
+            const float parameter = std::strtof(parts[2].c_str(), &parsed_end);
+            if (parsed_end == parts[2].c_str() || !(parameter >= 0.0f)) {
+                continue;
+            }
+            const auto input = lowercase(parts[1]);
+            if (input == "setautoexposuremin") {
+                tone.exposure_min = parameter;
+            } else if (input == "setautoexposuremax") {
+                tone.exposure_max = parameter;
+            } else if (input == "setbloomscale") {
+                tone.bloom_scale = parameter;
+            }
+        }
+    });
+    tone.exposure_max = std::max(tone.exposure_max, tone.exposure_min);
+    return tone;
+}
+
+// The far clip distance the map's visibility was compiled with: the map compiler takes it from
+// the first fog controller, and leaves out of each cluster's list whatever lies beyond it.
+float find_visibility_radius(const std::string& text) {
+    float radius = 0.0f;
+    bool found = false;
+    for_each_entity(text, [&](const std::string& entity) {
+        if (found || entity_value(entity, "classname") != "env_fog_controller") {
+            return;
+        }
+        found = true;
+        radius = std::max(std::strtof(entity_value(entity, "farz").c_str(), nullptr), 0.0f);
+    });
+    return radius;
+}
+
+// The fog controller the map starts with: the one flagged as master, otherwise the first.
+std::optional<WorldFog> find_world_fog(const std::string& text) {
+    std::optional<WorldFog> found;
+    bool found_master = false;
+    for_each_entity(text, [&](const std::string& entity) {
+        if (found_master || entity_value(entity, "classname") != "env_fog_controller") {
+            return;
+        }
+        const bool master = (std::atoi(entity_value(entity, "spawnflags").c_str()) & 1) != 0;
+        if (found && !master) {
+            return;
+        }
+        found_master = master;
+        if (entity_value(entity, "fogenable") != "1") {
+            found.reset();
+            return;
+        }
+        auto number = [&](const char* key, float fallback) {
+            const auto text_value = entity_value(entity, key);
+            char* parsed_end = nullptr;
+            const float parsed = std::strtof(text_value.c_str(), &parsed_end);
+            return parsed_end == text_value.c_str() ? fallback : parsed;
+        };
+        WorldFog fog{};
+        fog.start = number("fogstart", 0.0f);
+        fog.end = number("fogend", 0.0f);
+        fog.max_density = std::clamp(number("fogmaxdensity", 1.0f), 0.0f, 1.0f);
+        fog.blend = entity_value(entity, "fogblend") == "1";
+        float color[3]{255.0f, 255.0f, 255.0f};
+        read_vector3(entity_value(entity, "fogcolor"), color);
+        float color2[3]{color[0], color[1], color[2]};
+        read_vector3(entity_value(entity, "fogcolor2"), color2);
+        for (int c = 0; c < 3; ++c) {
+            fog.color[c] = color[c] / 255.0f;
+            fog.color2[c] = color2[c] / 255.0f;
+        }
+        read_vector3(entity_value(entity, "fogdir"), fog.direction);
+        if (fog.end > fog.start) {
+            found = fog;
+        } else {
+            found.reset();
+        }
+    });
+    return found;
+}
+
 } // namespace
 
-BspReader::BspReader(std::filesystem::path path)
-    : path_(std::move(path)) {}
+BspReader::BspReader(std::filesystem::path path, bool prefer_hdr)
+    : path_(std::move(path)), prefer_hdr_(prefer_hdr) {}
 
 BspSummary BspReader::read() {
     auto profile_mark = std::chrono::steady_clock::now();
@@ -363,11 +609,12 @@ BspSummary BspReader::read() {
         throw std::runtime_error("BSP magic is not VBSP.");
     }
     const auto version = read_value<int32_t>(header, 4);
+    hdr_ = prefer_hdr_ && has_hdr_lighting(file);
 
     const auto vertex_bytes = read_lump(file, VertexLump);
     const auto edge_bytes = read_lump(file, EdgeLump);
     const auto surfedge_bytes = read_lump(file, SurfedgeLump);
-    const auto face_bytes = read_lump(file, FaceLump);
+    const auto face_bytes = read_lump(file, hdr_ ? FaceHdrLump : FaceLump);
     const auto model_bytes = read_lump(file, ModelLump);
     const auto texdata_bytes = read_lump(file, TexdataLump);
     const auto texinfo_bytes = read_lump(file, TexinfoLump);
@@ -401,7 +648,9 @@ BspSummary BspReader::read() {
     }
 
     // The largest lump; it is wanted for the lightmaps only, after the tables, sky and lights.
-    auto lighting_read = std::async(std::launch::async, [&file] { return read_lump(file, LightingLump); });
+    auto lighting_read = std::async(std::launch::async, [&file, hdr = hdr_] {
+        return read_lump(file, hdr ? LightingHdrLump : LightingLump);
+    });
     lap("lumps");
     if (vertex_bytes.size() % 12 != 0
         || edge_bytes.size() % 4 != 0
@@ -458,6 +707,10 @@ BspSummary BspReader::read() {
         texdata_widths.push_back(read_value<int32_t>(texdata_bytes, offset + 16));
         texdata_heights.push_back(read_value<int32_t>(texdata_bytes, offset + 20));
     }
+    texdata_materials_.clear();
+    for (const auto name : texdata_names)
+        texdata_materials_.push_back(name >= 0 && static_cast<std::size_t>(name) < texture_names.size()
+            ? texture_names[static_cast<std::size_t>(name)] : std::string());
     std::vector<int32_t> texinfo_texdata;
     std::vector<int32_t> texinfo_flags;
     struct TextureAxes {
@@ -523,6 +776,9 @@ BspSummary BspReader::read() {
             reinterpret_cast<const char*>(entity_bytes.data()), entity_bytes.size());
         sky_camera_ = find_sky_camera(entity_text);
         sky_paint_ = find_sky_paint(entity_text);
+        tone_map_ = find_tone_map(entity_text);
+        world_fog_ = find_world_fog(entity_text);
+        visibility_radius_ = find_visibility_radius(entity_text);
         if (sky_camera_) {
             const auto tree = load_tree(file, header);
             const int cluster = tree.cluster(tree.leaf_at(sky_camera_->origin));
@@ -621,7 +877,8 @@ BspSummary BspReader::read() {
     lap("sky");
     sun_light_.reset();
     {
-        const auto worldlights = read_lump(file, WorldLightLump);
+        const auto worldlights = read_lump(
+            file, lit_lump(file, hdr_, WorldLightHdrLump, WorldLightLump));
         for (std::size_t offset = 0; offset + WorldLightSize <= worldlights.size();
              offset += WorldLightSize) {
             if (read_value<int32_t>(worldlights, offset + 40) != EmitSkylight) {
@@ -651,7 +908,6 @@ BspSummary BspReader::read() {
     // lights, on at map start unless every light with that style is initially dark.
     std::array<float, 256> style_weight{};
     auto styled = std::make_shared<StyledLightmaps>();
-    bank_styles_.fill(-1);
     {
         static const char* const Patterns[12] = {
             "m", "mmnmmommommnonmmonqnmmo", "abcdefghijklmnopqrstuvwxyzyxwvutsrqponmlkjihgfedcba",
@@ -742,8 +998,6 @@ BspSummary BspReader::read() {
             std::transform(target.begin(), target.end(), target.begin(),
                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             bool initially_on = (flags & 1) == 0;
-            const char* bank_names[]{"bank_lights_normal","bank_lights_normal_vault","bank_lights_raid","bank_lights_vault_raid"};
-            for (int i=0;i<4;++i) if (target==bank_names[i]) bank_styles_[i]=style;
             startup_lights.push_back({style, initially_on, target});
         }
         for (const auto& light : startup_lights) {
@@ -762,7 +1016,6 @@ BspSummary BspReader::read() {
         }
     }
     styled->initial = style_weight;
-    styled->bank_styles = bank_styles_;
     lightmap_atlas_.styled = styled;
     // SURF_BUMPLIGHT faces store 4 lightmaps per style (flat, then 3 directional);
     // the flat one is first.
@@ -869,6 +1122,8 @@ BspSummary BspReader::read() {
                     number(entity_value(entity, "speed"), 100.0f),
                     static_cast<int>(number(entity_value(entity, "opendir"), 1.0f))};
                 result.map_created_id = map_creation_id(current_entity_ordinal);
+                if (const float scale = number(entity_value(entity, "modelscale"), 1.0f); scale > 0.0f)
+                    result.scale = scale;
                 result.targetname = targetname;
                 result.parent_name = entity_value(entity, "parentname");
                 if (const auto attachment = result.parent_name.find(',');
@@ -1000,8 +1255,8 @@ BspSummary BspReader::read() {
             // The atlas fills on its own threads while the entities and triangles below are
             // built; nothing before the summary reads the texels or the totals.
             lightmap_fill = std::async(std::launch::async, [&] {
-            // Every face owns its own block of the atlas, so faces decode on all cores. The few
-            // faces the bank raid lighting switches also keep their raw styles; those are done
+            // Every face owns its own block of the atlas, so faces decode on all cores. The
+            // faces a switchable light reaches also keep their raw styles; those are done
             // first, on this thread, because they append to the shared styled list.
             struct Scratch {
                 std::vector<float> accumulated;
@@ -1011,10 +1266,11 @@ BspSummary BspReader::read() {
                 std::uint64_t luxels = 0;
                 std::size_t faces = 0;
             };
-            const auto bank_styled = [&](const Face& face, std::size_t styles) {
-                return std::any_of(bank_styles_.begin(),bank_styles_.end(),[&](int bank_style) {
-                    return bank_style>=0 && std::find(face.styles.begin(),face.styles.begin()+styles,bank_style)!=face.styles.begin()+styles;
-                });
+            // Every face a switchable light (styles 32 to 63) reaches keeps its raw styles:
+            // the server turns those lights on and off, and a demo says which are lit.
+            const auto switchable = [&](const Face& face, std::size_t styles) {
+                return std::any_of(face.styles.begin(), face.styles.begin() + styles,
+                                   [](std::uint8_t style) { return style >= 32 && style < 64; });
             };
             const auto decode_face = [&](std::size_t index, Scratch& scratch, bool retain_styles) {
                 const auto& block = blocks[index];
@@ -1077,7 +1333,7 @@ BspSummary BspReader::read() {
             std::vector<char> done(blocks.size(), 0);
             std::vector<Scratch> scratches(1);
             for (const auto index : candidates) {
-                if (!bank_styled(faces[index], face_style_count(faces[index]))) continue;
+                if (!switchable(faces[index], face_style_count(faces[index]))) continue;
                 decode_face(index, scratches.front(), true);
                 done[index] = 1;
             }
@@ -1137,7 +1393,57 @@ BspSummary BspReader::read() {
         }
         finished_begin = world_triangles_.size();
     };
+    // Overlays (signs, markings and stains the map lays over its walls and floors) name the
+    // faces they cover, so each world face's triangles are kept to cut them out of.
+    const auto overlay_bytes = read_lump(file, OverlayLump);
+    std::unordered_map<int32_t, std::vector<std::size_t>> overlay_faces;
+    for (std::size_t at = 0; at + OverlaySize <= overlay_bytes.size(); at += OverlaySize) {
+        const int count = std::min(read_value<std::uint16_t>(overlay_bytes, at + 6) & 0x3FFF, 64);
+        for (int index = 0; index < count; ++index)
+            overlay_faces[read_value<int32_t>(overlay_bytes, at + 8 + index * 4)].push_back(at);
+    }
+    std::vector<Triangle> overlay_triangles;
+    const auto add_overlays = [&](int32_t face_index, std::size_t first) {
+        const auto found = overlay_faces.find(face_index);
+        if (found == overlay_faces.end()) return;
+        for (const std::size_t at : found->second) {
+            const auto real = [&](std::size_t offset) { return read_value<float>(overlay_bytes, at + offset); };
+            const int texinfo = read_value<std::int16_t>(overlay_bytes, at + 4);
+            if (texinfo < 0 || static_cast<std::size_t>(texinfo) >= texinfo_texdata.size()) continue;
+            const auto texdata = texinfo_texdata[texinfo];
+            if (texdata < 0 || static_cast<std::size_t>(texdata) >= texdata_names.size()) continue;
+            const auto name = texdata_names[texdata];
+            if (name < 0 || static_cast<std::size_t>(name) >= texture_names.size()) continue;
+            const Vec3 origin{real(328), real(332), real(336)};
+            const Vec3 normal{real(340), real(344), real(348)};
+            // The outline's unused third coordinates hold the overlay's own axes.
+            const Vec3 u{real(288), real(300), real(312)};
+            const float flip = real(324) == 1.0f ? -1.0f : 1.0f;
+            const Vec3 v{(normal.y * u.z - normal.z * u.y) * flip, (normal.z * u.x - normal.x * u.z) * flip,
+                         (normal.x * u.y - normal.y * u.x) * flip};
+            Vec3 corner[4];
+            for (int index = 0; index < 4; ++index) {
+                const float x = real(280 + index * 12), y = real(284 + index * 12);
+                corner[index] = {origin.x + u.x * x + v.x * y, origin.y + u.y * x + v.y * y,
+                                 origin.z + u.z * x + v.z * y};
+            }
+            const float corner_uv[4][2]{{real(264), real(272)}, {real(264), real(276)},
+                                        {real(268), real(276)}, {real(268), real(272)}};
+            const float size[2]{static_cast<float>(std::max(texdata_widths[texdata], 1)),
+                                static_cast<float>(std::max(texdata_heights[texdata], 1))};
+            const int order = read_value<std::uint16_t>(overlay_bytes, at + 6) >> 14;
+            for (std::size_t index = first; index < world_triangles_.size(); ++index)
+                append_overlay(world_triangles_[index], corner, corner_uv, normal,
+                               0.1f + 0.05f * static_cast<float>(order), texture_names[name], size,
+                               overlay_triangles);
+        }
+    };
+    int32_t overlay_face = -1;
+    std::size_t overlay_first = 0;
     for (const auto& job : jobs) {
+        if (overlay_face >= 0) add_overlays(overlay_face, overlay_first);
+        overlay_face = job.job == 0 ? job.face : -1;
+        overlay_first = world_triangles_.size();
         if (job.job != finished_job) {
             finish_job();
             finished_job = job.job;
@@ -1365,7 +1671,12 @@ BspSummary BspReader::read() {
         }
     }
 
+    if (overlay_face >= 0) add_overlays(overlay_face, overlay_first);
     finish_job();
+    std::cout << "MAP_OVERLAYS count=" << overlay_bytes.size() / OverlaySize
+              << " triangles=" << overlay_triangles.size() << "\n";
+    world_triangles_.insert(world_triangles_.end(), std::make_move_iterator(overlay_triangles.begin()),
+                            std::make_move_iterator(overlay_triangles.end()));
     lap("triangles");
     if (lightmap_fill.valid()) lightmap_fill.get();
     lap("lightmap_join");
@@ -1574,86 +1885,421 @@ std::vector<LightmapPatch> lightmap_patches(const StyledLightmaps& data,
 
 struct BspProbe::Impl {
     BspTree tree_;
-    struct BankAmbient { float color[4][6][3]{}; };
-    std::unordered_map<std::size_t,BankAmbient> bank_ambient_;
+    // The map's point and spot lights. The ambient samples hold only the light that bounces:
+    // the game adds the light that falls straight from each lamp when it lights a model, and
+    // so does a sample here.
+    struct DirectLight {
+        Vec3 origin{};
+        float intensity[3]{};
+        float normal[3]{};
+        int type = 0, style = 0;
+        float inner = 0, outer = 0, exponent = 0, constant = 0, linear = 0, quadratic = 0;
+        float reach = 0;  // beyond this its light is too faint to count
+    };
+    struct DirectCube {
+        float base[18]{};  // the lamps that are always on
+        std::vector<std::pair<int, std::array<float, 18>>> styled;  // those that can be switched, by style
+    };
+    static constexpr float DirectCell = 512.0f;
+    std::vector<DirectLight> direct_lights_;
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> direct_grid_;  // lights by x, y cell
+    mutable std::unordered_map<std::uint64_t, DirectCube> direct_cache_;        // by place, 16 units apart
+    mutable std::mutex direct_mutex_;
+    mutable LightStyleWeights light_styles_ = [] { LightStyleWeights all; all.fill(1.0f); return all; }();
 
-    void bake_bank(const std::vector<std::uint8_t>& lights,const std::array<int,4>& styles) {
-        std::vector<std::pair<std::size_t,int>> selected;
-        Vec3 low{FLT_MAX,FLT_MAX,FLT_MAX},high{-FLT_MAX,-FLT_MAX,-FLT_MAX};
-        for (std::size_t o=0;o+WorldLightSize<=lights.size();o+=WorldLightSize) {
-            const int style=read_value<int32_t>(lights,o+44),type=read_value<int32_t>(lights,o+40);
-            const auto found=std::find(styles.begin(),styles.end(),style);
-            if (style<0 || found==styles.end() || type<0 || type>2) continue;
-            selected.emplace_back(o,int(found-styles.begin()));
-            const float x=read_value<float>(lights,o),y=read_value<float>(lights,o+4),z=read_value<float>(lights,o+8);
-            low={std::min(low.x,x-512),std::min(low.y,y-512),std::min(low.z,z-512)};
-            high={std::max(high.x,x+512),std::max(high.y,y+512),std::max(high.z,z+512)};
+    static std::uint64_t grid_key(float x, float y) {
+        const auto cell = [](float value) {
+            return static_cast<std::uint64_t>(static_cast<std::uint32_t>(static_cast<std::int32_t>(std::floor(value / DirectCell))));
+        };
+        return cell(x) << 32 | cell(y);
+    }
+
+    void load_direct(const std::vector<std::uint8_t>& lights) {
+        constexpr float Least = 0.003f;
+        for (std::size_t o = 0; o + WorldLightSize <= lights.size(); o += WorldLightSize) {
+            const int type = read_value<int32_t>(lights, o + 40), style = read_value<int32_t>(lights, o + 44);
+            if (type == 5 && style == 0) {
+                // The sky's own light, which a look that ends on the sky brings back.
+                for (int c = 0; c < 3; ++c) sky_ambient_[c] = read_value<float>(lights, o + 12 + c * 4);
+                has_sky_ambient_ = true;
+            }
+            // Point lights and spotlights, whatever their style: a switched one is weighed by
+            // how lit its style is when a sample is taken.
+            if ((type != 1 && type != 2) || style < 0 || style > 255) continue;
+            DirectLight light;
+            light.origin = {read_value<float>(lights, o), read_value<float>(lights, o + 4), read_value<float>(lights, o + 8)};
+            float peak = 0.0f;
+            for (int c = 0; c < 3; ++c) {
+                light.intensity[c] = read_value<float>(lights, o + 12 + c * 4);
+                light.normal[c] = read_value<float>(lights, o + 24 + c * 4);
+                peak = std::max(peak, light.intensity[c]);
+            }
+            if (!(peak > 0.0f)) continue;
+            light.type = type;
+            light.style = style;
+            light.inner = read_value<float>(lights, o + 48);
+            light.outer = read_value<float>(lights, o + 52);
+            light.exponent = read_value<float>(lights, o + 56);
+            const float radius = read_value<float>(lights, o + 60);
+            light.constant = read_value<float>(lights, o + 64);
+            light.linear = read_value<float>(lights, o + 68);
+            light.quadratic = read_value<float>(lights, o + 72);
+            const float want = peak / Least;
+            float reach = 2048.0f;
+            if (light.quadratic > 0.0f)
+                reach = (-light.linear + std::sqrt(light.linear * light.linear
+                    + 4.0f * light.quadratic * std::max(want - light.constant, 0.0f))) / (2.0f * light.quadratic);
+            else if (light.linear > 0.0f) reach = (want - light.constant) / light.linear;
+            reach = std::clamp(reach, 32.0f, 2048.0f);
+            if (radius > 0.0f) reach = std::min(reach, radius);
+            light.reach = reach;
+            const auto index = static_cast<std::uint32_t>(direct_lights_.size());
+            direct_lights_.push_back(light);
+            for (float x = light.origin.x - reach; x < light.origin.x + reach + DirectCell; x += DirectCell)
+                for (float y = light.origin.y - reach; y < light.origin.y + reach + DirectCell; y += DirectCell)
+                    direct_grid_[grid_key(std::min(x, light.origin.x + reach), std::min(y, light.origin.y + reach))]
+                        .push_back(index);
         }
-        if (selected.empty()) return;
-        for (std::size_t leaf=0;leaf<tree_.leaf_count();++leaf) {
-            float mins[3],maxs[3];
-            for(int axis=0;axis<3;++axis) {
-                mins[axis]=read_value<int16_t>(tree_.leaves,leaf*tree_.leaf_size+8+axis*2);
-                maxs[axis]=read_value<int16_t>(tree_.leaves,leaf*tree_.leaf_size+14+axis*2);
-            }
-            if (maxs[0]<low.x || mins[0]>high.x || maxs[1]<low.y || mins[1]>high.y || maxs[2]<low.z || mins[2]>high.z) continue;
-            const auto count=read_value<std::uint16_t>(ambient_index_,leaf*4);
-            const auto first=read_value<std::uint16_t>(ambient_index_,leaf*4+2);
-            for(std::size_t index=first;index<std::size_t(first)+count && (index+1)*28<=ambient_samples_.size();++index) {
-                float xyz[3];
-                for(int axis=0;axis<3;++axis) xyz[axis]=mins[axis]+(maxs[axis]-mins[axis])*ambient_samples_[index*28+24+axis]/255.0f;
-                const Vec3 point{xyz[0],xyz[1],xyz[2]};
-                if(point.x<low.x || point.x>high.x || point.y<low.y || point.y>high.y || point.z<low.z || point.z>high.z) continue;
-                BankAmbient ambient; bool lit=false;
-                for(const auto& [o,slot]:selected) {
-                    const int type=read_value<int32_t>(lights,o+40);
-                    const Vec3 origin{read_value<float>(lights,o),read_value<float>(lights,o+4),read_value<float>(lights,o+8)};
-                    float direction[3]{origin.x-point.x,origin.y-point.y,origin.z-point.z};
-                    const float squared=direction[0]*direction[0]+direction[1]*direction[1]+direction[2]*direction[2];
-                    const float radius=read_value<float>(lights,o+60);
-                    if(squared<0.01f || (radius>0 && squared>radius*radius)) continue;
-                    const float distance=std::sqrt(squared);
-                    for(auto& v:direction) v/=distance;
-                    float ratio=type==0 ? 1.0f/std::max(1.0f,squared)
-                        :1.0f/std::max(0.0001f,read_value<float>(lights,o+64)+read_value<float>(lights,o+68)*distance+read_value<float>(lights,o+72)*squared);
-                    if(type!=1) {
-                        float dot=0;
-                        for(int c=0;c<3;++c) dot-=direction[c]*read_value<float>(lights,o+24+c*4);
-                        if(type==0) ratio*=std::max(0.0f,dot);
-                        else {
-                            const float inner=read_value<float>(lights,o+48),outer=read_value<float>(lights,o+52);
-                            if(dot<=outer) continue;
-                            if(dot<inner && inner>outer) ratio*=std::pow((dot-outer)/(inner-outer),std::max(0.0f,read_value<float>(lights,o+56)));
-                        }
-                    }
-                    float peak=0;
-                    for(int c=0;c<3;++c) peak=std::max(peak,ratio*read_value<float>(lights,o+12+c*4));
-                    if(peak<0.001f || !tree_.clear_segment(point,origin)) continue;
-                    lit=true;
-                    for(int face=0;face<6;++face) {
-                        const float weight=std::max(0.0f,direction[face/2]*(face%2?-1.0f:1.0f));
-                        for(int c=0;c<3;++c) ambient.color[slot][face][c]+=weight*ratio*read_value<float>(lights,o+12+c*4);
-                    }
+        for (auto& [key, cell] : direct_grid_) {
+            std::sort(cell.begin(), cell.end());
+            cell.erase(std::unique(cell.begin(), cell.end()), cell.end());
+        }
+    }
+
+    // The light every lamp in sight throws on a point, as a cube: on each of its six sides
+    // by how squarely the side faces the lamp (the engine's AddWorldLightToAmbientCube).
+    // `least`: no lamp is counted as nearer than this (a big prop lit at its middle has most
+    // of itself further from a lamp that hangs just over that middle).
+    DirectCube direct_at(const Vec3& at, float least = 0.0f) const {
+        DirectCube cube;
+        const auto cell = direct_grid_.find(grid_key(at.x, at.y));
+        if (cell == direct_grid_.end()) return cube;
+        for (const auto index : cell->second) {
+            const auto& light = direct_lights_[index];
+            float direction[3]{light.origin.x - at.x, light.origin.y - at.y, light.origin.z - at.z};
+            const float squared = direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2];
+            if (squared < 0.01f || squared > light.reach * light.reach) continue;
+            const float distance = std::sqrt(squared);
+            for (auto& value : direction) value /= distance;
+            const float away = std::max(distance, least);
+            float ratio = 1.0f / std::max(0.0001f, light.constant + light.linear * away + light.quadratic * away * away);
+            if (light.type == 2) {
+                float dot = 0.0f;
+                for (int c = 0; c < 3; ++c) dot -= direction[c] * light.normal[c];
+                if (dot <= light.outer) continue;
+                if (dot < light.inner && light.inner > light.outer) {
+                    const float ramp = (dot - light.outer) / (light.inner - light.outer);
+                    ratio *= light.exponent == 0.0f || light.exponent == 1.0f ? ramp : std::pow(ramp, light.exponent);
                 }
-                if(lit) bank_ambient_.emplace(index,ambient);
             }
+            if (ratio * std::max({light.intensity[0], light.intensity[1], light.intensity[2]}) < 0.002f
+                || !tree_.clear_segment(at, light.origin)) continue;
+            float* into = cube.base;
+            if (light.style != 0) {
+                auto entry = std::find_if(cube.styled.begin(), cube.styled.end(),
+                                          [&](const auto& styled) { return styled.first == light.style; });
+                if (entry == cube.styled.end()) {
+                    cube.styled.push_back({light.style, {}});
+                    entry = std::prev(cube.styled.end());
+                }
+                into = entry->second.data();
+            }
+            for (int face = 0; face < 6; ++face) {
+                const float weight = std::max(0.0f, direction[face / 2] * (face % 2 ? -1.0f : 1.0f));
+                for (int c = 0; c < 3; ++c) into[face * 3 + c] += weight * ratio * light.intensity[c];
+            }
+        }
+        return cube;
+    }
+
+    // The lamps' light at a place, remembered for every 16 units.
+    DirectCube direct_cached(const Vec3& at) const {
+        const auto part = [](float value) {
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor(value / 16.0f)) + (1 << 20)) & 0x1FFFFF;
+        };
+        const std::uint64_t key = part(at.x) << 42 | part(at.y) << 21 | part(at.z);
+        {
+            const std::lock_guard lock(direct_mutex_);
+            if (const auto found = direct_cache_.find(key); found != direct_cache_.end()) return found->second;
+        }
+        DirectCube direct = direct_at(at);
+        const std::lock_guard lock(direct_mutex_);
+        direct_cache_.emplace(key, direct);
+        return direct;
+    }
+
+    // Whether a lamp that can be switched or that flickers reaches a place, lit or not.
+    bool switched_lamps_reach(const Vec3& at) const {
+        return !direct_lights_.empty() && !direct_cached(at).styled.empty();
+    }
+
+    // Adds the lamps' own light. With `switched`, the lamps that have a style are left out of
+    // the cube and handed back apart, each style at full brightness.
+    void add_direct(Vec3 at, const Vec3& otherwise, AmbientCube& cube,
+                    std::vector<SwitchedLight>* switched = nullptr, float least = 0.0f) const {
+        if (direct_lights_.empty()) return;
+        const auto solid = [&](const Vec3& point) {
+            return (read_value<std::int32_t>(tree_.leaves, tree_.leaf_at(point) * tree_.leaf_size) & 1) != 0;
+        };
+        // A thing whose middle is in a wall is lit where its light was looked up.
+        if (solid(at)) {
+            at = otherwise;
+            if (solid(at)) return;
+        }
+        const DirectCube direct = least > 0.0f ? direct_at(at, least) : direct_cached(at);
+        for (int face = 0; face < 6; ++face)
+            for (int c = 0; c < 3; ++c) cube.color[face][c] += direct.base[face * 3 + c];
+        for (const auto& [style, light] : direct.styled) {
+            if (switched) {
+                SwitchedLight apart;
+                apart.style = style;
+                for (int face = 0; face < 6; ++face)
+                    for (int c = 0; c < 3; ++c) apart.color[face][c] = light[static_cast<std::size_t>(face * 3 + c)];
+                switched->push_back(apart);
+                continue;
+            }
+            const float lit = light_styles_[static_cast<std::size_t>(style)];
+            if (!(lit > 0.0f)) continue;
+            for (int face = 0; face < 6; ++face)
+                for (int c = 0; c < 3; ++c) cube.color[face][c] += lit * light[static_cast<std::size_t>(face * 3 + c)];
         }
     }
 
     std::vector<std::uint8_t> ambient_index_;
     std::vector<std::uint8_t> ambient_samples_;
+    // Each leaf's first sample. The index lump keeps it in sixteen bits, and a large map has
+    // more samples than that, so there the number has wrapped round and names some other
+    // leaf's samples. The samples lie in leaf order: a leaf's first one is the count of those
+    // before it.
+    std::vector<std::uint32_t> ambient_first_;
+    void number_ambient_samples(std::size_t sample_count) {
+        const std::size_t leaves = ambient_index_.size() / 4;
+        ambient_first_.assign(leaves, 0);
+        std::uint32_t before = 0;
+        bool in_order = true;
+        for (std::size_t leaf = 0; leaf < leaves; ++leaf) {
+            const auto count = read_value<std::uint16_t>(ambient_index_, leaf * 4);
+            if (count == 0) continue;
+            in_order = in_order && (before & 0xFFFFu) == read_value<std::uint16_t>(ambient_index_, leaf * 4 + 2);
+            ambient_first_[leaf] = before;
+            before += count;
+        }
+        if (in_order && before == sample_count) return;
+        // Not laid out that way: the lump's own numbers are all there is.
+        for (std::size_t leaf = 0; leaf < leaves; ++leaf)
+            ambient_first_[leaf] = read_value<std::uint16_t>(ambient_index_, leaf * 4 + 2);
+    }
+    std::vector<std::uint8_t> visibility_;
     std::vector<bool> sky_clusters;
     float sky_floor_z = std::numeric_limits<float>::max();
+    float visibility_radius = 0.0f;
+    // Six numbers a cluster: the low and high corners of the box around its leaves.
+    std::vector<float> cluster_bounds;
 
-    AmbientCube sample(const Vec3& point, const BankLightWeights* bank=nullptr) const {
+    // A static prop's bounced light. The game does not read the leaf's baked samples for a
+    // prop that never moves: it looks 162 ways from the prop and takes, from the surface each
+    // look ends on, that surface's own light times how much its material reflects
+    // (r_radiosity 4). A leaf's nearest sample can sit far from the prop, in quite other light.
+    struct BounceFace {
+        float s[4]{}, t[4]{};      // lightmap axes, already less the face's lowest luxel
+        float width = 0, height = 0;
+        float color[3]{};
+        bool lit = false;
+        bool sky = false;          // a sky face, with the box around its corners
+        float low[3]{}, high[3]{};
+    };
+    std::vector<BounceFace> bounce_faces_;
+    bool bounce_lit_ = false;  // the lit faces were read too, not only the sky's
+    float sky_ambient_[3]{};
+    bool has_sky_ambient_ = false;
+    float to_sun_[3]{};        // unit vector towards the sun
+    bool has_sun_ = false;
+
+    // Whether the sun's direct light reaches `at`: a look from it towards the sun ends on the
+    // sky. Where the map's sun or sky faces are unknown, the leaf's own word is kept.
+    bool sun_reaches(const Vec3& at) const {
+        if (!has_sun_ || bounce_faces_.empty()) return true;
+        constexpr float Reach = 60000.0f;  // further than a map is wide
+        const float* color = nullptr;
+        return bounce_ray(0, at, {at.x + to_sun_[0] * Reach, at.y + to_sun_[1] * Reach, at.z + to_sun_[2] * Reach},
+                          color) == 3;
+    }
+
+    void load_bounce(const std::vector<std::uint8_t>& faces, const std::vector<std::uint8_t>& texinfo,
+                     const std::vector<std::uint8_t>& texdata, const std::vector<std::uint8_t>& lighting,
+                     const std::vector<std::array<float, 3>>& reflectivity,
+                     const std::vector<std::uint8_t>& surfedges, const std::vector<std::uint8_t>& edges,
+                     const std::vector<std::uint8_t>& vertices, bool with_light) {
+        constexpr std::size_t FaceSize = 56, TexinfoSize = 72, TexdataSize = 32;
+        bounce_lit_ = with_light;
+        constexpr int Unlit = 0x2 | 0x4 | 0x10 | 0x80 | 0x100 | 0x200;  // sky, see-through, never drawn
+        bounce_faces_.assign(faces.size() / FaceSize, {});
+        for (std::size_t index = 0; index < bounce_faces_.size(); ++index) {
+            const std::size_t face = index * FaceSize;
+            const int info = read_value<std::int16_t>(faces, face + 10);
+            const int offset = read_value<std::int32_t>(faces, face + 20);
+            if (read_value<std::int16_t>(faces, face + 12) < 0 && info >= 0
+                && (static_cast<std::size_t>(info) + 1) * TexinfoSize <= texinfo.size()
+                && (read_value<std::int32_t>(texinfo, static_cast<std::size_t>(info) * TexinfoSize + 64) & (0x2 | 0x4))) {
+                // Sky: remembered by the box around its corners.
+                auto& sky = bounce_faces_[index];
+                const int first = read_value<std::int32_t>(faces, face + 4);
+                const int count = read_value<std::int16_t>(faces, face + 8);
+                bool whole = count >= 3 && first >= 0;
+                for (int corner = 0; whole && corner < count; ++corner) {
+                    const std::size_t at = (static_cast<std::size_t>(first) + static_cast<std::size_t>(corner)) * 4;
+                    if (at + 4 > surfedges.size()) { whole = false; break; }
+                    const int edge = read_value<std::int32_t>(surfedges, at);
+                    const std::size_t pair = static_cast<std::size_t>(edge < 0 ? -edge : edge) * 4 + (edge < 0 ? 2 : 0);
+                    if (pair + 2 > edges.size()) { whole = false; break; }
+                    const std::size_t vertex = static_cast<std::size_t>(read_value<std::uint16_t>(edges, pair)) * 12;
+                    if (vertex + 12 > vertices.size()) { whole = false; break; }
+                    for (std::size_t axis = 0; axis < 3; ++axis) {
+                        const float value = read_value<float>(vertices, vertex + axis * 4);
+                        sky.low[axis] = corner == 0 ? value : std::min(sky.low[axis], value);
+                        sky.high[axis] = corner == 0 ? value : std::max(sky.high[axis], value);
+                    }
+                }
+                sky.sky = whole;
+                continue;
+            }
+            if (!with_light) continue;
+            if (read_value<std::int16_t>(faces, face + 12) >= 0 || info < 0 || offset < 0
+                || (static_cast<std::size_t>(info) + 1) * TexinfoSize > texinfo.size()) continue;
+            const std::size_t tex = static_cast<std::size_t>(info) * TexinfoSize;
+            if (read_value<std::int32_t>(texinfo, tex + 64) & Unlit) continue;
+            const int data = read_value<std::int32_t>(texinfo, tex + 68);
+            if (data < 0 || (static_cast<std::size_t>(data) + 1) * TexdataSize > texdata.size()) continue;
+            // The face's average colours sit just before its luxels, one for each of its styles;
+            // only the light that is always on counts.
+            int slot = -1;
+            for (int map = 0; map < 4 && faces[face + 16 + map] != 255; ++map)
+                if (faces[face + 16 + map] == 0) { slot = map; break; }
+            auto& out = bounce_faces_[index];
+            if (slot >= 0 && offset >= (slot + 1) * 4
+                && static_cast<std::size_t>(offset) <= lighting.size()) {
+                const std::size_t average = static_cast<std::size_t>(offset) - static_cast<std::size_t>(slot + 1) * 4;
+                const float scale = std::ldexp(1.0f, static_cast<std::int8_t>(lighting[average + 3])) / 255.0f;
+                const bool known = static_cast<std::size_t>(data) < reflectivity.size()
+                    && reflectivity[static_cast<std::size_t>(data)][0] >= 0.0f;
+                for (std::size_t c = 0; c < 3; ++c)
+                    out.color[c] = lighting[average + c] * scale
+                        * (known ? reflectivity[static_cast<std::size_t>(data)][c]
+                            : read_value<float>(texdata, static_cast<std::size_t>(data) * TexdataSize + c * 4));
+            }
+            for (std::size_t axis = 0; axis < 4; ++axis) {
+                out.s[axis] = read_value<float>(texinfo, tex + 32 + axis * 4);
+                out.t[axis] = read_value<float>(texinfo, tex + 48 + axis * 4);
+            }
+            out.s[3] -= static_cast<float>(read_value<std::int32_t>(faces, face + 28));
+            out.t[3] -= static_cast<float>(read_value<std::int32_t>(faces, face + 32));
+            out.width = static_cast<float>(read_value<std::int32_t>(faces, face + 36));
+            out.height = static_cast<float>(read_value<std::int32_t>(faces, face + 40));
+            out.lit = true;
+        }
+    }
+
+    // Follows a ray to the first lit face: 1 with its colour, 3 when it reaches the sky, 2 when
+    // it ends in solid without either (terrain, an unlit face), 0 when it runs its length in
+    // the open.
+    int bounce_ray(int child, Vec3 a, const Vec3& b, const float*& color, std::size_t depth = 0) const {
+        while (child >= 0) {
+            if (++depth > 512) return 2;
+            const auto node = static_cast<std::size_t>(child) * BspTree::NodeSize;
+            if (node + BspTree::NodeSize > tree_.nodes.size()) return 2;
+            const auto plane = static_cast<std::size_t>(read_value<std::int32_t>(tree_.nodes, node)) * BspTree::PlaneSize;
+            if (plane + BspTree::PlaneSize > tree_.planes.size()) return 2;
+            const auto distance = [&](const Vec3& p) {
+                return p.x * read_value<float>(tree_.planes, plane) + p.y * read_value<float>(tree_.planes, plane + 4)
+                    + p.z * read_value<float>(tree_.planes, plane + 8) - read_value<float>(tree_.planes, plane + 12);
+            };
+            const float da = distance(a), db = distance(b);
+            const std::size_t near_side = da < 0 ? 8 : 4, far_side = da < 0 ? 4 : 8;
+            if ((da < 0) == (db < 0)) {
+                child = read_value<std::int32_t>(tree_.nodes, node + near_side);
+                continue;
+            }
+            const float f = std::clamp(da / (da - db), 0.0f, 1.0f);
+            const Vec3 mid{a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f, a.z + (b.z - a.z) * f};
+            if (const int ended = bounce_ray(read_value<std::int32_t>(tree_.nodes, node + near_side), a, mid, color, depth))
+                return ended;
+            const std::size_t first = read_value<std::uint16_t>(tree_.nodes, node + 24);
+            const std::size_t count = read_value<std::uint16_t>(tree_.nodes, node + 26);
+            for (std::size_t face = first; face < first + count && face < bounce_faces_.size(); ++face) {
+                const auto& lit = bounce_faces_[face];
+                if (lit.sky) {
+                    constexpr float Slack = 1.0f;
+                    if (mid.x >= lit.low[0] - Slack && mid.x <= lit.high[0] + Slack
+                        && mid.y >= lit.low[1] - Slack && mid.y <= lit.high[1] + Slack
+                        && mid.z >= lit.low[2] - Slack && mid.z <= lit.high[2] + Slack) return 3;
+                    continue;
+                }
+                if (!lit.lit) continue;
+                const float s = mid.x * lit.s[0] + mid.y * lit.s[1] + mid.z * lit.s[2] + lit.s[3];
+                const float t = mid.x * lit.t[0] + mid.y * lit.t[1] + mid.z * lit.t[2] + lit.t[3];
+                if (s < 0 || t < 0 || s > lit.width || t > lit.height) continue;
+                color = lit.color;
+                return 1;
+            }
+            child = read_value<std::int32_t>(tree_.nodes, node + far_side);
+            a = mid;
+        }
+        const auto leaf = static_cast<std::size_t>(-1 - child);
+        return leaf < tree_.leaf_count() && (read_value<std::int32_t>(tree_.leaves, leaf * tree_.leaf_size) & 1) == 0 ? 0 : 2;
+    }
+
+    // Replaces the cube's baked colours with what the surfaces around `at` send back, and the
+    // sky's own light where a look ends on the sky, as the game does. A look that finds
+    // neither (terrain) keeps the baked colour for its share.
+    void bounce_cube(const Vec3& at, AmbientCube& cube) const {
+        constexpr int Looks = 162;
+        constexpr float Reach = 8000.0f;
+        static const std::array<std::array<float, 3>, Looks> directions = [] {
+            std::array<std::array<float, 3>, Looks> all{};
+            for (int index = 0; index < Looks; ++index) {
+                const float z = 1.0f - 2.0f * (static_cast<float>(index) + 0.5f) / Looks;
+                const float ring = std::sqrt(std::max(0.0f, 1.0f - z * z));
+                const float turn = static_cast<float>(index) * 2.39996323f;
+                all[static_cast<std::size_t>(index)] = {ring * std::cos(turn), ring * std::sin(turn), z};
+            }
+            return all;
+        }();
+        if ((read_value<std::int32_t>(tree_.leaves, tree_.leaf_at(at) * tree_.leaf_size) & 1) != 0) return;
+        float gathered[6][3]{}, baked_share[6]{}, total[6]{};
+        for (const auto& look : directions) {
+            const float* color = nullptr;
+            const int found = bounce_ray(0, at, {at.x + look[0] * Reach, at.y + look[1] * Reach, at.z + look[2] * Reach},
+                                         color);
+            if (found == 3 && has_sky_ambient_) color = sky_ambient_;
+            const bool hit = found == 1 || (found == 3 && has_sky_ambient_);
+            for (std::size_t face = 0; face < 6; ++face) {
+                const float weight = look[face / 2] * (face % 2 ? -1.0f : 1.0f);
+                if (weight <= 0.0f) continue;
+                total[face] += weight;
+                if (hit) for (std::size_t c = 0; c < 3; ++c) gathered[face][c] += weight * color[c];
+                else baked_share[face] += weight;
+            }
+        }
+        for (std::size_t face = 0; face < 6; ++face)
+            for (std::size_t c = 0; c < 3; ++c)
+                cube.color[face][c] = (gathered[face][c] + baked_share[face] * cube.color[face][c]) / total[face];
+    }
+
+    AmbientCube sample(const Vec3& point, const Vec3* lit_at=nullptr, bool surface_bounce=false,
+                       std::vector<SwitchedLight>* switched=nullptr, float radius=0.0f) const {
         constexpr std::size_t SampleSize = 28;
         const std::size_t sample_count = ambient_samples_.size() / SampleSize;
         // Props whose origin sits inside solid or an unsampled leaf are probed a
         // little around the origin (favouring up) for the nearest sampled leaf.
+        // The later, wider ones are only reached by what the first ones miss: a door raised
+        // into its housing has the room it belongs to below it and to either side.
         constexpr float Probes[][3]{
             {0, 0, 0}, {0, 0, 16}, {0, 0, 48}, {32, 0, 16}, {-32, 0, 16}, {0, 32, 16},
             {0, -32, 16}, {0, 0, 96}, {64, 0, 32}, {-64, 0, 32}, {0, 64, 32}, {0, -64, 32},
-            {0, 0, -16}, {0, 0, 160}};
+            {0, 0, -16}, {0, 0, 160},
+            {0, 0, -48}, {0, 0, -96}, {48, 0, -48}, {-48, 0, -48}, {0, 48, -48}, {0, -48, -48},
+            {48, 0, -112}, {-48, 0, -112}, {0, 48, -112}, {0, -48, -112}, {0, 0, -160},
+            {128, 0, 32}, {-128, 0, 32}, {0, 128, 32}, {0, -128, 32}};
         AmbientCube cube;
         {
             const auto origin_leaf = tree_.leaf_at(point);
@@ -1674,7 +2320,7 @@ struct BspProbe::Impl {
             const auto leaf_number = tree_.leaf_at(probed);
             const auto leaf = leaf_number * tree_.leaf_size;
             const auto sample_total = read_value<std::uint16_t>(ambient_index_, leaf_number * 4);
-            const auto first_sample = read_value<std::uint16_t>(ambient_index_, leaf_number * 4 + 2);
+            const std::size_t first_sample = ambient_first_[leaf_number];
             if (sample_total == 0 || static_cast<std::size_t>(first_sample) + sample_total > sample_count) {
                 continue;
             }
@@ -1701,9 +2347,14 @@ struct BspProbe::Impl {
                         }
                     }
                     // A sky-visible leaf cannot really be near black, so such a
-                    // sample is a placement artefact like a black one.
+                    // sample is a placement artefact like a black one. A room lit only by
+                    // lamps the server can switch is black here and still a real place.
                     if (peak < (leaf_sees_sky ? 0.05f : 0.01f)) {
-                        continue;
+                        float place[3];
+                        for (int axis = 0; axis < 3; ++axis)
+                            place[axis] = low[axis] + (high[axis] - low[axis])
+                                * ambient_samples_[sample * SampleSize + 24 + axis] / 255.0f;
+                        if (!switched_lamps_reach({place[0], place[1], place[2]})) continue;
                     }
                 }
                 usable = true;
@@ -1723,6 +2374,13 @@ struct BspProbe::Impl {
             }
             cube.found = true;
             cube.sun_visible = (read_value<std::uint16_t>(tree_.leaves, leaf + 6) >> 9 & LeafFlagSky) != 0;
+            if (cube.sun_visible) {
+                // From the thing itself, or from where its light was found when its middle
+                // is in a wall.
+                const Vec3 from = lit_at ? *lit_at : point;
+                cube.sunlit = sun_reaches(
+                    (read_value<std::int32_t>(tree_.leaves, tree_.leaf_at(from) * tree_.leaf_size) & 1) != 0 ? probed : from);
+            }
             for (std::size_t face = 0; face < 6; ++face) {
                 const auto color = best_sample * SampleSize + face * 4;
                 const auto exponent = static_cast<std::int8_t>(ambient_samples_[color + 3]);
@@ -1731,15 +2389,10 @@ struct BspProbe::Impl {
                         rgbexp_to_linear(ambient_samples_[color + channel], exponent);
                 }
             }
-            if (bank && !bank_ambient_.empty()) {
-                const auto found=bank_ambient_.find(best_sample);
-                if(found!=bank_ambient_.end())
-                    for(int slot=0;slot<4;++slot) if((*bank)[slot]>0)
-                        for(int face=0;face<6;++face) for(int c=0;c<3;++c)
-                            cube.color[face][c]+=found->second.color[slot][face][c]*(*bank)[slot];
-            }
             break;
         }
+        if (cube.found && surface_bounce && bounce_lit_) bounce_cube(lit_at ? *lit_at : point, cube);
+        if (cube.found) add_direct(lit_at ? *lit_at : point, point, cube, switched, radius * 0.5f);
         return cube;
     }
 };
@@ -1750,13 +2403,121 @@ AmbientCube BspProbe::sample(const Vec3& point) const {
     return impl_->sample(point);
 }
 
-AmbientCube BspProbe::sample(const Vec3& point, const BankLightWeights& weights) const {
-    return impl_->sample(point,&weights);
+AmbientCube BspProbe::sample(const Vec3& point, const Vec3& lit_at) const {
+    return impl_->sample(point, &lit_at);
+}
+
+AmbientCube BspProbe::sample_static(const Vec3& point, const Vec3& lit_at,
+                                    std::vector<SwitchedLight>* switched, float radius) const {
+    return impl_->sample(point, &lit_at, true, switched, radius);
+}
+
+void BspProbe::set_light_styles(const LightStyleWeights& weights) const {
+    impl_->light_styles_ = weights;
+}
+
+LightStyleWeights BspProbe::light_styles() const {
+    return impl_->light_styles_;
+}
+
+int BspProbe::cluster_at(const Vec3& point) const {
+    return impl_->tree_.cluster(impl_->tree_.leaf_at(point));
+}
+
+bool BspProbe::sky_cluster(int cluster) const {
+    return cluster >= 0 && static_cast<std::size_t>(cluster) < impl_->sky_clusters.size()
+        && impl_->sky_clusters[static_cast<std::size_t>(cluster)];
+}
+
+bool BspProbe::in_sky_3d(const Vec3& point) const {
+    return point.z >= impl_->sky_floor_z || sky_cluster(cluster_at(point));
+}
+
+bool BspProbe::visible_clusters(int cluster, std::vector<std::uint8_t>& visible) const {
+    const auto& data = impl_->visibility_;
+    if (cluster < 0 || data.size() < 4) return false;
+    const auto count = static_cast<std::size_t>(std::max(read_value<int32_t>(data, 0), 0));
+    if (static_cast<std::size_t>(cluster) >= count || 4 + count * 8 > data.size()) return false;
+    visible.assign(count, 0);
+    auto at = static_cast<std::size_t>(read_value<int32_t>(data, 4 + static_cast<std::size_t>(cluster) * 8));
+    // Run-length packed bits: a zero byte is followed by how many zero bytes it stands for.
+    for (std::size_t first = 0; first < count;) {
+        if (at >= data.size()) return false;
+        const auto packed = data[at++];
+        if (packed == 0) {
+            if (at >= data.size()) return false;
+            first += 8 * static_cast<std::size_t>(data[at++]);
+            continue;
+        }
+        for (std::size_t bit = 0; bit < 8 && first + bit < count; ++bit)
+            if ((packed >> bit) & 1) visible[first + bit] = 1;
+        first += 8;
+    }
+    return true;
+}
+
+float BspProbe::visibility_radius() const {
+    return impl_->visibility_radius;
+}
+
+float BspProbe::visible_reach(const Vec3& point, const std::vector<std::uint8_t>& visible) const {
+    const auto& bounds = impl_->cluster_bounds;
+    const float at[3]{point.x, point.y, point.z};
+    float reach2 = 0.0f;
+    for (std::size_t cluster = 0; cluster < visible.size() && cluster * 6 + 6 <= bounds.size(); ++cluster) {
+        if (!visible[cluster] || bounds[cluster * 6] > bounds[cluster * 6 + 3]) continue;
+        float distance2 = 0.0f;
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            const float far_side = std::max(std::abs(at[axis] - bounds[cluster * 6 + axis]),
+                                            std::abs(at[axis] - bounds[cluster * 6 + 3 + axis]));
+            distance2 += far_side * far_side;
+        }
+        reach2 = std::max(reach2, distance2);
+    }
+    return std::sqrt(reach2);
+}
+
+bool BspProbe::clusters_in_sphere(const Vec3& center, float radius, std::size_t limit,
+                                  std::vector<int>& clusters) const {
+    const auto& tree = impl_->tree_;
+    const std::size_t node_count = tree.nodes.size() / BspTree::NodeSize;
+    const std::size_t plane_count = tree.planes.size() / BspTree::PlaneSize;
+    clusters.clear();
+    std::vector<int32_t> pending{0};
+    while (!pending.empty()) {
+        const int32_t child = pending.back();
+        pending.pop_back();
+        if (child < 0) {
+            const auto leaf = static_cast<std::size_t>(-1 - child);
+            if (leaf >= tree.leaf_count()) continue;
+            const int cluster = tree.cluster(leaf);
+            if (cluster < 0 || std::find(clusters.begin(), clusters.end(), cluster) != clusters.end()) continue;
+            if (clusters.size() >= limit) return false;
+            clusters.push_back(cluster);
+            continue;
+        }
+        if (static_cast<std::size_t>(child) >= node_count || pending.size() > node_count) return false;
+        const auto node = static_cast<std::size_t>(child) * BspTree::NodeSize;
+        const auto plane_number = read_value<int32_t>(tree.nodes, node);
+        if (plane_number < 0 || static_cast<std::size_t>(plane_number) >= plane_count) return false;
+        const auto plane = static_cast<std::size_t>(plane_number) * BspTree::PlaneSize;
+        const float distance = center.x * read_value<float>(tree.planes, plane)
+            + center.y * read_value<float>(tree.planes, plane + 4)
+            + center.z * read_value<float>(tree.planes, plane + 8)
+            - read_value<float>(tree.planes, plane + 12);
+        if (distance > -radius) pending.push_back(read_value<int32_t>(tree.nodes, node + 4));
+        if (distance < radius) pending.push_back(read_value<int32_t>(tree.nodes, node + 8));
+    }
+    return true;
 }
 
 bool BspProbe::is_solid(const Vec3& point) const {
     const auto leaf = impl_->tree_.leaf_at(point);
     return (read_value<std::int32_t>(impl_->tree_.leaves, leaf * impl_->tree_.leaf_size) & 1) != 0;
+}
+
+bool BspProbe::clear_path(const Vec3& from, const Vec3& to) const {
+    return impl_->tree_.clear_segment(from, to);
 }
 
 bool BspProbe::is_water(const Vec3& point) const {
@@ -1765,33 +2526,112 @@ bool BspProbe::is_water(const Vec3& point) const {
     return (contents & 0x30) != 0; // Source CONTENTS_WATER | CONTENTS_SLIME
 }
 
-BspProbe BspReader::make_probe(bool bake_bank_lighting) const {
+BspProbe BspReader::make_probe(bool surface_bounce) const {
     const auto bsp = BspFile::open(path_);
     const BspFile& file = *bsp;
     const auto& header = file.header();
     auto impl = std::make_shared<BspProbe::Impl>();
     impl->tree_ = load_tree(file, header);
-    impl->ambient_index_ = read_lump(file, AmbientIndexLump);
-    impl->ambient_samples_ = read_lump(file, AmbientLightingLump);
+    // Both ambient lumps come from the same lighting, or the indices would not line up.
+    const bool hdr = prefer_hdr_ && has_hdr_lighting(file)
+        && file.lump_location(AmbientIndexHdrLump).second > 0
+        && file.lump_location(AmbientLightingHdrLump).second > 0;
+    impl->ambient_index_ = read_lump(file, hdr ? AmbientIndexHdrLump : AmbientIndexLump);
+    impl->ambient_samples_ = read_lump(file, hdr ? AmbientLightingHdrLump : AmbientLightingLump);
     constexpr std::size_t SampleSize = 28;
     if (impl->ambient_index_.size() % 4 != 0
         || impl->ambient_index_.size() / 4 != impl->tree_.leaf_count()
         || impl->ambient_samples_.size() % SampleSize != 0) {
         throw std::runtime_error("BSP ambient lighting lumps have unexpected sizes.");
     }
-    if (bake_bank_lighting) impl->bake_bank(read_lump(file,WorldLightLump),bank_styles_);
+    impl->number_ambient_samples(impl->ambient_samples_.size() / SampleSize);
+    impl->load_direct(read_lump(file, lit_lump(file, prefer_hdr_ && has_hdr_lighting(file),
+        WorldLightHdrLump, WorldLightLump)));
+    {
+        // The sky's faces are always read, for the sun; the lit ones only for a probe that
+        // gathers bounced light.
+        const bool lit_hdr = prefer_hdr_ && has_hdr_lighting(file);
+        impl->load_bounce(read_lump(file, lit_hdr ? FaceHdrLump : FaceLump), read_lump(file, TexinfoLump),
+                          read_lump(file, TexdataLump),
+                          surface_bounce ? read_lump(file, lit_hdr ? LightingHdrLump : LightingLump)
+                                         : std::vector<std::uint8_t>{},
+                          reflectivity_, read_lump(file, SurfedgeLump), read_lump(file, EdgeLump),
+                          read_lump(file, VertexLump), surface_bounce);
+    }
+    if (sun_light_) {
+        const float* travels = sun_light_->direction;
+        const float length = std::sqrt(travels[0] * travels[0] + travels[1] * travels[1] + travels[2] * travels[2]);
+        if (length > 0.0f) {
+            for (int axis = 0; axis < 3; ++axis) impl->to_sun_[axis] = -travels[axis] / length;
+            impl->has_sun_ = true;
+        }
+    }
+    // The switchable styles start as the map has them.
+    if (lightmap_atlas_.styled)
+        for (std::size_t style = 32; style < 64; ++style)
+            impl->light_styles_[style] = lightmap_atlas_.styled->initial[style];
+    impl->visibility_ = read_lump(file, VisibilityLump);
     impl->sky_clusters = sky_clusters_;
     impl->sky_floor_z = sky_floor_z_;
+    {
+        // Each leaf: contents, cluster, area and flags, then its box as six whole numbers.
+        const auto& tree = impl->tree_;
+        constexpr int RadialFlag = 4; // compiled with a distance limit on what is seen
+        bool radial = false;
+        for (std::size_t leaf = 0; leaf < tree.leaf_count(); ++leaf) {
+            const auto at = leaf * tree.leaf_size;
+            const int cluster = tree.cluster(leaf);
+            if (cluster < 0) continue;
+            radial = radial || (((read_value<std::uint16_t>(tree.leaves, at + 6) >> 9) & RadialFlag) != 0);
+            const auto first = static_cast<std::size_t>(cluster) * 6;
+            if (impl->cluster_bounds.size() < first + 6) {
+                const auto had = impl->cluster_bounds.size() / 6;
+                impl->cluster_bounds.resize(first + 6);
+                for (auto fresh = had; fresh * 6 < impl->cluster_bounds.size(); ++fresh) {
+                    for (std::size_t axis = 0; axis < 3; ++axis) {
+                        impl->cluster_bounds[fresh * 6 + axis] = std::numeric_limits<float>::max();
+                        impl->cluster_bounds[fresh * 6 + 3 + axis] = std::numeric_limits<float>::lowest();
+                    }
+                }
+            }
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                const auto low = static_cast<float>(read_value<std::int16_t>(tree.leaves, at + 8 + axis * 2));
+                const auto high = static_cast<float>(read_value<std::int16_t>(tree.leaves, at + 14 + axis * 2));
+                impl->cluster_bounds[first + axis] = std::min(impl->cluster_bounds[first + axis], low);
+                impl->cluster_bounds[first + 3 + axis] = std::max(impl->cluster_bounds[first + 3 + axis], high);
+            }
+        }
+        impl->visibility_radius = visibility_radius_ > 0.0f ? visibility_radius_ : radial ? -1.0f : 0.0f;
+    }
     return BspProbe(std::move(impl));
 }
 
-std::vector<AmbientCube> BspReader::ambient_cubes(const std::vector<Vec3>& points) const {
-    const auto probe = make_probe();
-    std::vector<AmbientCube> result;
-    result.reserve(points.size());
-    for (const auto& point : points) {
-        result.push_back(probe.sample(point));
-    }
+std::vector<AmbientCube> BspReader::ambient_cubes(const std::vector<Vec3>& points, const std::vector<Vec3>* lit_at,
+                                                  std::vector<std::vector<SwitchedLight>>* switched,
+                                                  const std::vector<float>* radii) const {
+    const auto probe = make_probe(lit_at != nullptr);
+    if (switched) switched->assign(points.size(), {});
+    // Each prop looks 162 ways for its bounced light, so the props are shared out between
+    // a few threads; half the machine's, to leave the rest of it alone.
+    std::vector<AmbientCube> result(points.size());
+    std::atomic<std::size_t> next{0};
+    const auto work = [&] {
+        constexpr std::size_t Batch = 64;
+        for (;;) {
+            const std::size_t begin = next.fetch_add(Batch);
+            if (begin >= points.size()) return;
+            for (std::size_t index = begin; index < std::min(begin + Batch, points.size()); ++index) {
+                result[index] = lit_at && index < lit_at->size() ? probe.sample_static(points[index], (*lit_at)[index], switched ? &(*switched)[index] : nullptr,
+                                                                         radii && index < radii->size() ? (*radii)[index] : 0.0f)
+                                                                 : probe.sample(points[index]);
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    const unsigned helpers = lit_at ? std::clamp(std::thread::hardware_concurrency() / 2, 1u, 6u) - 1 : 0;
+    for (unsigned index = 0; index < helpers; ++index) pool.emplace_back(work);
+    work();
+    for (auto& thread : pool) thread.join();
     return result;
 }
 

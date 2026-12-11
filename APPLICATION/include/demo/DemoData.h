@@ -56,6 +56,16 @@ struct TimedInt {
     int value = 0;
 };
 
+// The server's day clock (its day and night script): where its game time stood at one moment
+// of the recording, and how fast it runs.
+struct DayClock {
+    int known = 0;
+    float time = 0.0f;      // moment of the recording the reading belongs to
+    double seconds = 0.0;   // the game clock then, in seconds; % 86400 is the time of day
+    float rate = 0.0f;      // game seconds per second
+    float sky[3]{0.13f, 0.26f, 0.55f};  // colour of the noon sky, as light
+};
+
 struct TimedFloat {
     float time = 0.0f;
     float value = 0.0f;
@@ -204,6 +214,26 @@ struct DemoProp {
     int map_created_id = -1;
     bool back_gun = false; // recorded prop_back_gun attached to a player
     bool flashbang = false; // thrown ent_m84, not the held weapon or a dropped inventory item
+    // ent_lightbar: a police light bar. Its keys are networked relative to the "vehicle_engine"
+    // attachment of the car that PropKey::parent names.
+    bool light_bar = false;
+    // Vehicles: where that attachment is in the model's own space, when the model has one.
+    std::optional<std::array<float,12>> engine_attachment;
+    // Vehicles: the "slights", "siren" and "siren_loud" switches (emergency lamps, the siren,
+    // and its faster tone).
+    std::vector<TimedInt> siren_lights;
+    std::vector<TimedInt> siren;
+    std::vector<TimedInt> siren_loud;
+    // Vehicles: the headlight switch ("hl"), the colour set for the lamps ("HLColor", 0-255;
+    // under zero while unset), and the switches in the car's Lua data table.
+    std::vector<TimedInt> headlights;
+    std::vector<ColorKey> headlight_colors;
+    std::vector<TimedInt> foot_brake, hand_brake, hazard, indicating, indicator_side, engine_on;
+    // prop_lamp and prop_lamp_spot: "show_spot" (the lamp is lit), the colour chosen for it
+    // (0-255, all zero while none is), and the colour the entity is drawn with (0-255).
+    std::vector<TimedInt> lamp_on;
+    std::vector<ColorKey> lamp_colors;
+    std::vector<ColorKey> render_colors;
     std::vector<TimedInt> back_weapon; // networked swep entity used to suppress the held gun
     bool seat = false;      // prop_vehicle_prisoner_pod: occupant bookkeeping only
     std::vector<PropKey> keys;
@@ -460,8 +490,9 @@ struct FireKey {
 
 struct DemoData {
     std::vector<FireKey> fires;
-    struct BankLight { float time=0; int style=0; float value=1; };
-    std::vector<BankLight> bank_lights;
+    // The server switching a light style (the demo's lightstyles table): how lit it is from `time`.
+    struct LightSwitch { float time=0; int style=0; float value=1; };
+    std::vector<LightSwitch> light_switches;
     std::filesystem::path path;
     // PERP data (jobs, weapons, clothing) built from the server Lua this demo was recorded
     // with; empty when it could not be (then the shared data folder is used).
@@ -510,6 +541,58 @@ struct DemoData {
     std::unordered_map<std::string, std::string> class_holds;
     std::vector<DemoRagdoll> ragdolls;
     std::vector<RadioSync> radio_sync;                       // sorted by time
+    std::vector<TimedInt> cloud_cover;  // the server's weather: cloud cover in thousandths
+    std::vector<TimedInt> high_clouds;  // pattern of the thin high clouds, 0 for none
+    DayClock day_clock;
+    // What the recording player carries: every change the server sent to an inventory, in order.
+    struct InventoryEvent {
+        enum Op : int { Stack = 1, Items = 2, RemoveStack = 3, RemoveItem = 4, Move = 5, Unload = 6, Loaded = 7,
+                        Equip = 8 };
+        float time = 0.0f;
+        int inventory = 0;
+        int op = 0;
+        // Stack: stack, item type, slot. Items: stack, then first and last id of each run.
+        // RemoveStack: stack. RemoveItem: item id. Move: old slot, new slot.
+        // Equip: item id, then 1 for taken out and 0 for put away.
+        std::vector<int> values;
+    };
+    std::vector<InventoryEvent> inventory_events;
+    int recorder_inventory = 0;  // the inventory that is the recording player's own; 0 unknown
+    int recorder_storage = 0;    // their personal storage; 0 unknown
+    // The bar of a timed action on the recording player's screen (perp_freeze_progress):
+    // equipping, opening a trunk. An action cut short has its length cut to match.
+    struct ProgressBar {
+        float time = 0.0f;
+        float duration = 0.0f;
+        std::string title;
+        int cancellable = 0;
+    };
+    std::vector<ProgressBar> progress_bars;
+    // What stands on one station of a chemical table (ent_chemical_table), each time it
+    // changes: the attachment system's ids, in the order its Lua registers them.
+    struct TableAttachments {
+        float time = 0.0f;
+        int entity = -1;
+        int side = 0;  // 0 left, 1 right
+        std::vector<int> attached;
+    };
+    std::vector<TableAttachments> table_attachments;
+    // A planter's pots (ent_planter_base), as its network variables say over time.
+    struct PlanterKey {
+        float time = 0.0f;
+        int entity = -1;
+        int slot = 0;        // pot, from 1
+        int what = 0;        // 0: kind of plant (0 for none), 1: growth (1 is grown), 2: health (0..100)
+        float value = 0.0f;
+    };
+    std::vector<PlanterKey> planter_keys;
+    // Which entity holds an inventory (the `inventoryid` NWVar): a car for its trunk, a chest.
+    struct InventoryHolder {
+        float time = 0.0f;
+        int inventory = 0;
+        int entity = -1;
+    };
+    std::vector<InventoryHolder> inventory_holders;
     std::unordered_map<int, std::string> radio_channel_names;  // channels the demo created
     std::vector<NpcUse> npc_uses;
     std::vector<NpcNotice> npc_notices;

@@ -66,6 +66,9 @@ public:
     // Freezes/resumes demo effects and map ambience in place, including soundscape
     // scheduling. Voice chat is controlled independently by the replay.
     void world_set_paused(bool paused);
+    // The demo's playback speed. A one-shot is started with `rate` = its own pitch times this
+    // speed, and keeps following the speed while it plays. Cheap to call every frame.
+    void world_set_rate(float rate);
     std::wstring status() const;
 
 private:

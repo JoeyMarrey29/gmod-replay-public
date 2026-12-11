@@ -21,6 +21,8 @@ struct NameTag {
     bool hovered = false;  // under the cursor (clickable) or open in the player card
     COLORREF color = RGB(0, 255, 0);
     bool scoped = false;
+    float opacity = 1.0f;  // fades out towards the edge of the name range
+    bool plain = false;  // not a player: white with a black outline
 };
 
 // Shared label rasterizer. Live playback paints into the DirectX frame texture;

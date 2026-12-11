@@ -21,7 +21,8 @@
 #include "audio/StoppedSoundEvents.h"
 #include "demo/ChatStyle.h"
 #include "demo/DemoData.h"
-#include "demo/BankLighting.h"
+#include "demo/DayNight.h"
+#include "demo/LightSwitches.h"
 #include "demo/BankShutters.h"
 #include "demo/BackWeapons.h"
 #include "demo/MeleePlayback.h"
@@ -32,6 +33,7 @@
 #include "ui/MainMenu.h"
 #include "ui/EscMenu.h"
 #include "ui/GameConsole.h"
+#include "ui/PerpUi.h"
 #include "ui/Hud.h"
 #include "ui/Settings.h"
 #include "ui/NameTags.h"
@@ -262,6 +264,10 @@ void capture_program_output(const std::filesystem::path& log_path) {
 // Screenshot runs for automated checks: no console, no window and no overlay is ever shown,
 // so they never appear over whatever is on screen.
 bool g_headless = false;
+// Hidden runs: time this many frames of the captured view and report the average.
+int g_measure_frames = 0;
+// Off (--no-prop-culling) to compare a picture with every map prop in the view drawn.
+bool g_cull_props = true;
 bool g_disable_blood_mist = false;
 bool g_disable_smoke = false;
 // The window's client size changed; the renderer rebuilds its swap chain before the next frame.
@@ -477,6 +483,264 @@ struct AmbientGpu {
     float color[6][4]{};
 };
 
+// How the server's inventory draws an item (items.tsv): the model, and the camera when the
+// item sets one. base_item.lua gives every item a field of view of 35.
+struct ItemLook {
+    std::string model;
+    bool has_camera = false;
+    float camera[3]{}, look_at[3]{};
+    float fov = 35.0f;
+    int skin = 0;
+};
+
+// What an item's "equipped" message says the player did in the inventory wheel.
+struct WheelPick {
+    int item = 0;        // the kind of item; 0 for none
+    bool taken = false;  // taken out, not put away
+    float time = 0.0f;
+};
+
+// A texture for the item pictures: shrunk, since a picture is under a hundred pixels across.
+struct IconTexture {
+    int width = 0, height = 0;
+    std::vector<std::uint8_t> rgba;
+    bool alpha_test = false, translucent = false;
+};
+
+inline IconTexture icon_texture(const gmod::source::vtf::Pixels& pixels, int most) {
+    IconTexture out;
+    if (pixels.format != gmod::source::vtf::PixelFormat::Rgba8 || pixels.width <= 0 || pixels.height <= 0
+        || pixels.rgba.size() < static_cast<std::size_t>(pixels.width) * pixels.height * 4) return out;
+    int step = 1;
+    while (pixels.width / step > most || pixels.height / step > most) step *= 2;
+    out.width = std::max(pixels.width / step, 1);
+    out.height = std::max(pixels.height / step, 1);
+    out.rgba.resize(static_cast<std::size_t>(out.width) * out.height * 4);
+    for (int y = 0; y < out.height; ++y)
+        for (int x = 0; x < out.width; ++x) {
+            std::uint32_t sum[4]{}, count = 0;
+            for (int v = y * step; v < std::min((y + 1) * step, pixels.height); ++v)
+                for (int u = x * step; u < std::min((x + 1) * step, pixels.width); ++u, ++count)
+                    for (int c = 0; c < 4; ++c)
+                        sum[c] += pixels.rgba[(static_cast<std::size_t>(v) * pixels.width + u) * 4 + c];
+            for (int c = 0; c < 4; ++c)
+                out.rgba[(static_cast<std::size_t>(y) * out.width + x) * 4 + c]
+                    = static_cast<std::uint8_t>(sum[c] / std::max(count, 1u));
+        }
+    return out;
+}
+
+// The picture the inventory shows for an item: its model seen from the item's camera
+// (drawModelTexture in cl_gui.lua), drawn here without the graphics card. `textures` has one
+// entry per batch of the mesh; an empty one is drawn plain grey.
+inline gmod::ui::perp::Icon render_item_icon(const gmod::source::model::StaticPropMeshResult& mesh,
+                                             const std::vector<IconTexture>& textures, ItemLook look, int size) {
+    gmod::ui::perp::Icon icon;
+    if (mesh.vertices.empty() || mesh.indices.empty() || size <= 0) return icon;
+    const float half_field = std::tan(look.fov * 0.5f * 3.14159265f / 180.0f);
+    if (!look.has_camera) {
+        // calculateCamSettings in sh_items.lua, from the model's bounds.
+        float low[3]{1e30f, 1e30f, 1e30f}, high[3]{-1e30f, -1e30f, -1e30f};
+        for (const auto& vertex : mesh.vertices)
+            for (int axis = 0; axis < 3; ++axis) {
+                low[axis] = std::min(low[axis], vertex.position[axis]);
+                high[axis] = std::max(high[axis], vertex.position[axis]);
+            }
+        float largest = 0.0f;
+        for (int axis = 0; axis < 3; ++axis) {
+            look.look_at[axis] = (low[axis] + high[axis]) * 0.5f;
+            largest = std::max(largest, (high[axis] - low[axis]) * 0.5f);
+        }
+        const float distance = largest / half_field;
+        look.camera[0] = distance * 1.2f + look.look_at[0] + (high[0] - low[0]) * 0.5f;
+        look.camera[1] = look.look_at[1];
+        look.camera[2] = look.look_at[2] + std::tan(20.0f * 3.14159265f / 180.0f) * distance;
+    }
+    float forward[3], right[3], up[3];
+    for (int axis = 0; axis < 3; ++axis) forward[axis] = look.look_at[axis] - look.camera[axis];
+    const float reach = std::sqrt(forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2]);
+    if (reach < 1e-4f || half_field < 1e-4f) return icon;
+    for (float& value : forward) value /= reach;
+    const float flat = std::sqrt(forward[0] * forward[0] + forward[1] * forward[1]);
+    if (flat < 1e-4f) { right[0] = 0.0f; right[1] = -1.0f; }
+    else { right[0] = forward[1] / flat; right[1] = -forward[0] / flat; }
+    right[2] = 0.0f;
+    up[0] = right[1] * forward[2] - right[2] * forward[1];
+    up[1] = right[2] * forward[0] - right[0] * forward[2];
+    up[2] = right[0] * forward[1] - right[1] * forward[0];
+
+    const int side = size * 2;  // drawn at twice the size and averaged down
+    struct Point { float x, y, w, light; };  // w: one over the depth
+    std::vector<Point> points(mesh.vertices.size());
+    for (std::size_t index = 0; index < mesh.vertices.size(); ++index) {
+        const auto& vertex = mesh.vertices[index];
+        float offset[3];
+        for (int axis = 0; axis < 3; ++axis) offset[axis] = vertex.position[axis] - look.camera[axis];
+        const float depth = offset[0] * forward[0] + offset[1] * forward[1] + offset[2] * forward[2];
+        Point& point = points[index];
+        if (depth < 2.0f) { point.w = 0.0f; continue; }
+        const float across = offset[0] * right[0] + offset[1] * right[1] + offset[2] * right[2];
+        const float rise = offset[0] * up[0] + offset[1] * up[1] + offset[2] * up[2];
+        point.x = (across / (depth * half_field) * 0.5f + 0.5f) * side;
+        point.y = (0.5f - rise / (depth * half_field) * 0.5f) * side;
+        point.w = 1.0f / depth;
+        // Lit evenly, with a little more on what faces up and towards the camera.
+        const float facing = -(vertex.normal[0] * forward[0] + vertex.normal[1] * forward[1]
+                               + vertex.normal[2] * forward[2]) * 0.6f + vertex.normal[2] * 0.4f;
+        point.light = 0.72f + 0.28f * std::clamp(facing * 0.5f + 0.5f, 0.0f, 1.0f);
+    }
+    std::vector<float> nearest(static_cast<std::size_t>(side) * side, 0.0f);
+    std::vector<float> drawn(static_cast<std::size_t>(side) * side * 4, 0.0f);  // rgb times alpha, alpha
+    for (int pass = 0; pass < 2; ++pass)
+        for (std::size_t batch_index = 0; batch_index < mesh.batches.size(); ++batch_index) {
+            const auto& batch = mesh.batches[batch_index];
+            static const IconTexture plain;
+            const IconTexture& texture = batch_index < textures.size() ? textures[batch_index] : plain;
+            if (texture.translucent != (pass == 1)) continue;
+            if (batch.index_offset > mesh.indices.size()
+                || batch.index_count > mesh.indices.size() - batch.index_offset) continue;
+            for (std::size_t at = batch.index_offset; at + 2 < batch.index_offset + batch.index_count; at += 3) {
+                const std::uint32_t ids[3]{mesh.indices[at], mesh.indices[at + 1], mesh.indices[at + 2]};
+                if (ids[0] >= points.size() || ids[1] >= points.size() || ids[2] >= points.size()) continue;
+                const Point& a = points[ids[0]];
+                const Point& b = points[ids[1]];
+                const Point& c = points[ids[2]];
+                if (a.w == 0.0f || b.w == 0.0f || c.w == 0.0f) continue;
+                const float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+                if (std::fabs(area) < 1e-6f) continue;
+                const int left = std::max(static_cast<int>(std::floor(std::min({a.x, b.x, c.x}))), 0);
+                const int right_edge = std::min(static_cast<int>(std::ceil(std::max({a.x, b.x, c.x}))), side - 1);
+                const int top = std::max(static_cast<int>(std::floor(std::min({a.y, b.y, c.y}))), 0);
+                const int bottom = std::min(static_cast<int>(std::ceil(std::max({a.y, b.y, c.y}))), side - 1);
+                const auto& va = mesh.vertices[ids[0]];
+                const auto& vb = mesh.vertices[ids[1]];
+                const auto& vc = mesh.vertices[ids[2]];
+                for (int y = top; y <= bottom; ++y)
+                    for (int x = left; x <= right_edge; ++x) {
+                        const float px = x + 0.5f, py = y + 0.5f;
+                        const float wa = ((b.x - px) * (c.y - py) - (b.y - py) * (c.x - px)) / area;
+                        const float wb = ((c.x - px) * (a.y - py) - (c.y - py) * (a.x - px)) / area;
+                        const float wc = 1.0f - wa - wb;
+                        if (wa < 0.0f || wb < 0.0f || wc < 0.0f) continue;
+                        const float w = wa * a.w + wb * b.w + wc * c.w;
+                        const std::size_t pixel = static_cast<std::size_t>(y) * side + x;
+                        if (w <= nearest[pixel]) continue;
+                        float color[4]{0.78f, 0.78f, 0.78f, 1.0f};
+                        if (texture.width > 0) {
+                            const float u = (wa * a.w * va.uv[0] + wb * b.w * vb.uv[0] + wc * c.w * vc.uv[0]) / w;
+                            const float v = (wa * a.w * va.uv[1] + wb * b.w * vb.uv[1] + wc * c.w * vc.uv[1]) / w;
+                            const int tx = static_cast<int>(std::floor((u - std::floor(u)) * texture.width)) % texture.width;
+                            const int ty = static_cast<int>(std::floor((v - std::floor(v)) * texture.height)) % texture.height;
+                            const std::uint8_t* texel = &texture.rgba[(static_cast<std::size_t>(ty) * texture.width + tx) * 4];
+                            for (int channel = 0; channel < 4; ++channel) color[channel] = texel[channel] / 255.0f;
+                        }
+                        if (texture.alpha_test && color[3] < 0.5f) continue;
+                        const float alpha = texture.translucent ? color[3] : 1.0f;
+                        if (alpha <= 0.004f) continue;
+                        const float light = wa * a.light + wb * b.light + wc * c.light;
+                        float* out = &drawn[pixel * 4];
+                        for (int channel = 0; channel < 3; ++channel)
+                            out[channel] = color[channel] * light * alpha + out[channel] * (1.0f - alpha);
+                        out[3] = alpha + out[3] * (1.0f - alpha);
+                        if (!texture.translucent) nearest[pixel] = w;
+                    }
+            }
+        }
+    icon.size = size;
+    icon.pixels.resize(static_cast<std::size_t>(size) * size);
+    bool any = false;
+    for (int y = 0; y < size; ++y)
+        for (int x = 0; x < size; ++x) {
+            float sum[4]{};
+            for (int v = 0; v < 2; ++v)
+                for (int u = 0; u < 2; ++u)
+                    for (int channel = 0; channel < 4; ++channel)
+                        sum[channel] += drawn[((static_cast<std::size_t>(y) * 2 + v) * side + x * 2 + u) * 4 + channel];
+            const auto byte = [](float value) {
+                return static_cast<std::uint32_t>(std::clamp(value * 0.25f, 0.0f, 1.0f) * 255.0f + 0.5f);
+            };
+            const std::uint32_t alpha = byte(sum[3]);
+            any = any || alpha != 0;
+            icon.pixels[static_cast<std::size_t>(y) * size + x] = alpha << 24
+                | std::min(byte(sum[0]), alpha) << 16 | std::min(byte(sum[1]), alpha) << 8 | std::min(byte(sum[2]), alpha);
+        }
+    if (!any) icon = {};
+    return icon;
+}
+
+// One picture for an eyeball: the iris ($iris) in the middle of a square four times its size,
+// over the white of the eye's average colour. Written as a bitmap under the temp folder and
+// read back like any image; empty when either texture cannot be decoded.
+inline std::filesystem::path eye_texture(const std::filesystem::path& white_vtf,
+                                         const std::filesystem::path& iris_vtf, const std::string& material) {
+    try {
+        const auto white = gmod::source::vtf::VtfReader(white_vtf).read_top_mip();
+        const auto iris = gmod::source::vtf::VtfReader(iris_vtf).read_top_mip();
+        const auto usable = [](const gmod::source::vtf::Pixels& p) {
+            return p.format == gmod::source::vtf::PixelFormat::Rgba8 && p.width > 0 && p.height > 0
+                && p.width <= 1024 && p.height <= 1024
+                && p.rgba.size() >= static_cast<std::size_t>(p.width) * p.height * 4;
+        };
+        if (!usable(white) || !usable(iris)) return {};
+        std::uint64_t sum[3]{};
+        const std::size_t white_pixels = static_cast<std::size_t>(white.width) * white.height;
+        for (std::size_t i = 0; i < white_pixels; ++i)
+            for (int c = 0; c < 3; ++c) sum[c] += white.rgba[i * 4 + c];
+        const std::uint8_t base[3]{static_cast<std::uint8_t>(sum[0] / white_pixels),
+                                   static_cast<std::uint8_t>(sum[1] / white_pixels),
+                                   static_cast<std::uint8_t>(sum[2] / white_pixels)};
+        const int width = iris.width * 4, height = iris.height * 4;
+        const int left = (width - iris.width) / 2, top = (height - iris.height) / 2;
+        // 24-bit bottom-up bitmap; the width is a multiple of four, so rows need no padding.
+        std::vector<std::uint8_t> file(54 + static_cast<std::size_t>(width) * height * 3);
+        const auto put = [&](std::size_t at, std::uint32_t v, int bytes) {
+            for (int i = 0; i < bytes; ++i) file[at + i] = static_cast<std::uint8_t>(v >> (8 * i));
+        };
+        file[0] = 'B'; file[1] = 'M';
+        put(2, static_cast<std::uint32_t>(file.size()), 4);
+        put(10, 54, 4); put(14, 40, 4);
+        put(18, static_cast<std::uint32_t>(width), 4); put(22, static_cast<std::uint32_t>(height), 4);
+        put(26, 1, 2); put(28, 24, 2);
+        put(34, static_cast<std::uint32_t>(file.size() - 54), 4);
+        for (int y = 0; y < height; ++y) {
+            auto* row = file.data() + 54 + static_cast<std::size_t>(height - 1 - y) * width * 3;
+            for (int x = 0; x < width; ++x) {
+                std::uint8_t rgb[3]{base[0], base[1], base[2]};
+                const int ix = x - left, iy = y - top;
+                if (ix >= 0 && iy >= 0 && ix < iris.width && iy < iris.height) {
+                    const auto* p = iris.rgba.data() + (static_cast<std::size_t>(iy) * iris.width + ix) * 4;
+                    for (int c = 0; c < 3; ++c)
+                        rgb[c] = static_cast<std::uint8_t>((p[c] * p[3] + rgb[c] * (255 - p[3]) + 127) / 255);
+                }
+                row[x * 3] = rgb[2]; row[x * 3 + 1] = rgb[1]; row[x * 3 + 2] = rgb[0];
+            }
+        }
+        const auto folder = std::filesystem::temp_directory_path() / L"GModReplay" / L"eyes";
+        std::filesystem::create_directories(folder);
+        const auto path = folder / (std::to_string(std::hash<std::string>{}(material)) + ".bmp");
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+        return output ? path : std::filesystem::path{};
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+// $phong and what goes with it, as the scene's pixel shader reads them (see vmt::Material).
+struct ShineConstants {
+    float exponent = 0.0f;
+    float boost = 0.0f;
+    float ranges[3]{0.0f, 0.5f, 1.0f};
+    // Bit 0 $phong, 1 tinted by the base texture, 2 masked by the base alpha, 3 a car's paint
+    // (its tints follow the car's colour), 4 the reflection is masked by the base alpha.
+    UINT flags = 0;
+    float tint[3]{1.0f, 1.0f, 1.0f};
+    float env_fresnel = 0.0f;
+    float paint[3]{};  // $envfix, $envbase, $phongfix
+    UINT pad = 0;
+    bool operator==(const ShineConstants&) const = default;
+};
+
 struct WorldMaterialTexture {
     std::string material;
     std::filesystem::path vtf;
@@ -496,6 +760,30 @@ struct WorldMaterialTexture {
     float decal_scale = 1.0f;
     // Bit 0: blend with $basetexture2; bit 1: $blendmodulatetexture present.
     UINT material_flags = 0;
+    // A model material's $color2 as 0x01RRGGBB, a display colour its texture is multiplied by;
+    // 0 when it has none.
+    UINT color = 0;
+    // Reflections: the cubemap the material mirrors (its name, without "materials/" or an
+    // extension), and how, as the shader reads it. `envmap`: bits 0-11 the cubemap's place in
+    // the scene's list plus one (0 for none), 12-13 where the amount comes from (0 everywhere,
+    // 1 one less the base alpha, 2 the third texture's alpha, 3 its colour), 14 the third
+    // texture is a bump map, 16-23 $fresnelreflection, 24-27 $envmapcontrast, 28-31
+    // $envmapsaturation. `envmap_tint`: $envmaptint, ten bits a channel, 255 for one.
+    std::string cubemap;
+    UINT envmap = 0;
+    UINT envmap_tint = 0;
+    // $detail, its texture in `vtf2`: bits 0-3 one more than $detailblendmode (0 for none),
+    // 4-11 $detailblendfactor (127 for one), 12-31 $detailscale (1024 for one).
+    UINT detail = 0;
+    ShineConstants shine;
+    // A map material's $basetexturetransform (see vmt::Material::base_transform), applied to
+    // the texture coordinates of the surfaces that wear it.
+    float uv_transform[6]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    void place(float& u, float& v) const {
+        const float moved = uv_transform[0] * u + uv_transform[1] * v + uv_transform[2];
+        v = uv_transform[3] * u + uv_transform[4] * v + uv_transform[5];
+        u = moved;
+    }
     int format = -1;
     bool operator==(const WorldMaterialTexture&) const = default;
 };
@@ -508,6 +796,11 @@ struct WorldBatch {
     UINT alpha_mode = 0;
     float alpha_ref = 0.5f;
     UINT material_flags = 0;
+    // WorldMaterialTexture::color: for water, what it multiplies its reflection by.
+    UINT material_color = 0;
+    UINT envmap = 0, envmap_tint = 0;  // WorldMaterialTexture's
+    UINT detail = 0;
+    ShineConstants shine;
     // Drawn in the 3D-skybox pass instead of the main pass.
     bool sky = false;
     int map_brush = -1;
@@ -533,6 +826,13 @@ struct DrawConstants {
     // SV_VertexID excludes the draw's BaseVertexLocation, so shaders that index
     // per-vertex side buffers add it themselves.
     UINT base_vertex = 0;
+    // WorldMaterialTexture::color of the material drawn.
+    UINT material_color = 0;
+    // WorldMaterialTexture::envmap and envmap_tint.
+    UINT envmap = 0;
+    UINT envmap_tint = 0;
+    UINT detail = 0;  // WorldMaterialTexture::detail
+    ShineConstants shine;
 };
 constexpr UINT DrawConstantCount = sizeof(DrawConstants) / sizeof(UINT);
 
@@ -546,6 +846,10 @@ struct PropDraw {
     UINT alpha_mode = 0;
     float alpha_ref = 0.5f;
     UINT material_flags = 0;
+    UINT material_color = 0;
+    UINT envmap = 0, envmap_tint = 0;
+    UINT detail = 0;
+    ShineConstants shine;
     bool map_geometry = false;
     UINT skin_base_vertex = 0;
 };
@@ -556,6 +860,7 @@ struct PropVariant {
     UINT instance_count = 0;
     bool first_person = false;
     std::shared_ptr<gmod::source::WorldTrace> camera_trace;
+    std::string model;  // for the hidden runs' reports
 };
 
 // Instance transform indices with this bit set refer to the per-frame dynamic
@@ -575,6 +880,8 @@ struct PropInstance {
     float fade_max = 0.0f;
     UINT transform = 0;
     bool sky = false;
+    // Map props: the sky is open above where it stands.
+    bool outdoors = false;
     // Demo playback sets the pose of dynamic instances every frame.
     bool dynamic = false;
     bool active = true;
@@ -582,13 +889,42 @@ struct PropInstance {
     int map_entity = -1;
 };
 
+// PERP takes the map's own sky dome out and hangs its clouds on another, by the weather. The
+// viewer has that dome once for each amount of cloud, and for the thin clouds above them; the
+// map entity number of each is CloudDomeEntity less its place here.
+constexpr int CloudDomeEntity = -100;
+constexpr const char* CloudTextures[]{
+    "jarheads/skybox/clouds/cloudslowclear1", "jarheads/skybox/clouds/cloudslowscattered1",
+    "jarheads/skybox/clouds/cloudslowcloudy1", "jarheads/skybox/clouds/cloudslowovercast1",
+    "jarheads/skybox/clouds/cloudshighcirrocumulus1"};
+// The game draws these textures with a material it makes itself.
+bool is_cloud_material(const std::string& name) { return name.starts_with("jarheads/skybox/clouds/"); }
+
+// A character's face comes in lettered textures (other hair and skin), of which only "a" has a
+// material: the game makes the others itself, the same but for the texture. Returns the "a"
+// material of a face's other letters, or nothing for any other name.
+std::string character_face_material(const std::string& name) {
+    for (const std::string prefix : {"models/jarheads/shared/male/male_", "models/jarheads/shared/female/female_"}) {
+        if (!name.starts_with(prefix) || name.size() != prefix.size() + 3) continue;
+        const char letter = name.back();
+        if (letter > 'a' && letter <= 'z') return name.substr(0, name.size() - 1) + 'a';
+    }
+    return {};
+}
+
 // What each character wears over time, composed from the demo's clothing data.
 struct OutfitData {
     struct Key {
         float time = 0.0f;
         std::vector<int> parts;  // indices into `parts` worn from `time`
+        int face = 0;  // index + 1 into `remaps`: the character's face, 0 for the model's own
     };
     gmod::demo::PerpheadsRegistry registry;
+    std::unordered_map<int, std::string> item_names;  // the server's items by id (items.tsv)
+    std::unordered_map<int, std::array<unsigned char, 3>> item_colours;  // ITEM.Colour, where stated
+    std::unordered_map<int, ItemLook> item_looks;     // how the inventory draws each
+    // Pictures of the items the demo's inventories hold, made while the demo loads.
+    std::unordered_map<int, gmod::ui::perp::Icon> item_icons;
     std::vector<gmod::demo::OutfitPart> parts;
     std::vector<int> owner;  // player index each part belongs to
     std::vector<std::vector<Key>> by_player;
@@ -627,6 +963,8 @@ struct OutfitData {
     // the server networks (same structure as a view model asset).
     struct ChestAttachment { int bone=-1;std::array<float,12> bind{}; };
     std::unordered_map<int,ChestAttachment> chest_attachments;
+    // Weapon class -> the model it shows in a player's hands (normalized path).
+    std::unordered_map<std::string,std::string> weapon_world_models;
     std::vector<ViewModelAsset> vehicle_assets;
     std::unordered_map<std::string, int> vehicle_ids;  // normalized path -> vehicle_assets
     struct Plate {
@@ -635,6 +973,15 @@ struct OutfitData {
         std::array<float, 3> color{};
     };
     std::vector<Plate> plates;
+    // A plant in one of a planter's pots: drawn there while the pot holds this kind of plant.
+    struct Plant {
+        std::array<float, 12> local{};  // the pot and the plant's turn, in the planter's own space
+        int type = 0;
+        float scale = 1.0f;
+        bool poppy = false;  // grows to full size in half the time
+        std::vector<std::pair<float, float>> kind, progress;  // time, value
+    };
+    std::vector<Plant> plants;
     std::unordered_map<int, gmod::source::model::StaticPropMeshVertex> badge_probes;
 };
 
@@ -642,7 +989,8 @@ struct OutfitData {
 struct ActorBinding {
     int kind = 0;   // 1 player, 2 physics prop or vehicle, 3 door, 4 clothing, 5 held weapon,
                     // 6 view model, 7 arm clothing, 8 brush, 9 parented map model,
-                    // 10 world weapon attachment, 11 view model attachment, 12 back gun, 13 licence plate
+                    // 10 world weapon attachment, 11 view model attachment, 12 back gun, 13 licence plate,
+                    // 16 plant in a planter
     int index = -1; // into the demo's players / props / doors
     int model = -1; // players: model index in the demo's table
     int entry = -1; // clothing: index into OutfitData::parts
@@ -658,6 +1006,13 @@ struct ActorBinding {
     bool initial_hidden = false;
     float origin[3]{};
     float angles[3]{};
+    // Brush actors: the middle of the brush in its own space. Its light is looked up there,
+    // not at its origin, which for most brush entities is the map's origin.
+    float light_center[3]{};
+    // Doors, brushes and parented map models: half their size in their own space. One of
+    // these often stands between two rooms, and each side of it is lit by the room it faces.
+    float light_extent[3]{};
+    float scale = 1.0f;  // map props: `modelscale`
     float door_distance = 90.0f;
     float door_speed = 100.0f;
     int open_dir = 1;
@@ -675,6 +1030,24 @@ struct PropRenderData {
     std::vector<PropDraw> batches;
     // Baked leaf ambient cube per transform index (entry 0 is unused).
     std::vector<AmbientGpu> ambient;
+    // The map's cubemaps that the materials mirror, one after another: for each, its levels
+    // from 1 to 32 pixels, six faces a level, four half floats a pixel (as the files hold them).
+    std::shared_ptr<const std::vector<std::uint8_t>> cubemaps;
+    // Map props in the light of lamps that have a light style, in transform order: their light
+    // without those lamps (what `ambient` holds) and what each style adds when fully lit. The
+    // renderer rewrites their entries when the demo switches a style, as it does the lightmaps
+    // around them.
+    struct SwitchedAmbient {
+        std::uint32_t transform = 0;
+        AmbientGpu base{};
+        std::vector<gmod::source::bsp::SwitchedLight> added;
+    };
+    std::vector<SwitchedAmbient> switched_ambient;
+    // The leaf clusters each map prop reaches into, for leaving out the ones the camera's own
+    // cluster cannot see: those of instance i are cluster_ids[cluster_first[i] ..
+    // cluster_first[i + 1]). An instance with none, or past the table, is always drawn.
+    std::vector<std::uint32_t> cluster_first;
+    std::vector<int> cluster_ids;
     // One entry per dynamic slot (demo actors).
     std::vector<ActorBinding> actors;
     // Packed bone ids/weights per entry of `vertices` (see StaticPropMeshVertex).
@@ -698,6 +1071,18 @@ struct EffectVertex {
     float radius = 0.0f;
     float color[3]{1,1,1};
 };
+
+// Lights that move, in the map's own axes. A beam is a projected light (a car's headlights,
+// a placed lamp); a lamp is the pool a tail light or a flashing lamp throws on the street.
+struct MovingBeam {
+    float at[3]{}, ahead[3]{}, up[3]{}, color[3]{};
+    float tan_across = 1.0f, tan_up = 1.0f, near_z = 4.0f, far_z = 100.0f;
+};
+struct MovingLamp {
+    float at[3]{}, color[3]{}, way[3]{};  // a way of nothing shines all round
+    float reach = 0.0f, cos_inner = 2.0f, cos_outer = 2.0f;
+};
+constexpr std::size_t MovingBeamCount = 12, MovingLampCount = 24;
 
 struct EffectDraw {
     UINT first = 0;
@@ -757,16 +1142,37 @@ std::vector<std::string> resolve_fire_sounds(const gmod::demo::PerpheadsRegistry
     return best;
 }
 
+// Which of the cubemaps was taken nearest a point, or -1 with none.
+static int nearest_cubemap_place(const std::vector<std::array<float, 3>>& places, float x, float y, float z) {
+    int nearest = -1;
+    float least = 1e30f;
+    for (std::size_t index = 0; index < places.size(); ++index) {
+        const float dx = places[index][0] - x, dy = places[index][1] - y, dz = places[index][2] - z;
+        const float distance = dx * dx + dy * dy + dz * dz;
+        if (distance < least) {
+            least = distance;
+            nearest = static_cast<int>(index);
+        }
+    }
+    return nearest;
+}
+
 struct LoadedScene {
     // Shared with the retained map's demo scenes rather than copied (hundreds of MB).
     std::shared_ptr<const std::vector<gmod::source::bsp::Triangle>> triangles;
     std::optional<gmod::source::bsp::PlayerSpawnPoint> player_spawn;
     std::vector<WorldMaterialTexture> material_textures;
+    std::vector<std::string> cubemap_names;  // of prop_data.cubemaps, in order
+    std::vector<std::array<float, 3>> cubemap_places;  // where each was taken, from its name
     PropRenderData prop_data;
     gmod::source::bsp::LightmapAtlas lightmap;
     std::optional<gmod::source::bsp::SkyCamera> sky_camera;
     std::optional<gmod::source::bsp::SkyPaint> sky_paint;
     std::optional<gmod::source::bsp::SunLight> sun;
+    // The lighting came from the map's HDR lumps: it is shown through exposure and bloom.
+    bool hdr = false;
+    gmod::source::bsp::ToneMap tone_map;
+    std::optional<gmod::source::bsp::WorldFog> world_fog;
     gmod::source::bsp::AudioScene audio;
     std::optional<gmod::source::bsp::BspProbe> probe;
     std::optional<gmod::demo::DemoData> demo;
@@ -874,7 +1280,10 @@ Matrix4 prop_transform(const float origin[3], const float angles[3]) {
 }
 
 Matrix4 prop_transform(const gmod::source::bsp::StaticProp& prop) {
-    return prop_transform(prop.origin, prop.angles);
+    Matrix4 transform = prop_transform(prop.origin, prop.angles);
+    if (prop.scale != 1.0f)
+        for (const int at : {0, 1, 2, 4, 5, 6, 8, 9, 10}) transform.values[at] *= prop.scale;
+    return transform;
 }
 
 // Players whose model is not networked are drawn with the demo's most used one.
@@ -1085,14 +1494,19 @@ Matrix4 matrix_multiply(const Matrix4& left, const Matrix4& right) {
     return result;
 }
 
+// Depth runs backwards: 1 at the near plane, 0 at the far plane. A depth buffer of floating
+// point numbers is finest near 0, and depth bunches up towards the far plane, so the two cancel
+// and surfaces a hair apart stay apart however far off they are. Counted the usual way round,
+// anything closer together than about half a unit flickered from 3,000 units away. Everything
+// drawn with it therefore passes on greater-or-equal depth and clears the depth to 0.
 Matrix4 perspective_matrix(float fov, float aspect, float near_plane, float far_plane) {
     Matrix4 result{};
     const float scale = 1.0f / std::tan(fov * 0.5f);
     result.values[0] = scale / aspect;
     result.values[5] = scale;
-    result.values[10] = far_plane / (far_plane - near_plane);
+    result.values[10] = -near_plane / (far_plane - near_plane);
     result.values[11] = 1.0f;
-    result.values[14] = -near_plane * far_plane / (far_plane - near_plane);
+    result.values[14] = near_plane * far_plane / (far_plane - near_plane);
     return result;
 }
 
@@ -1461,6 +1875,115 @@ int demo_start_time_of_day(const std::filesystem::path& path) {
     return time.wHour * 3600 + time.wMinute * 60 + time.wSecond;
 }
 
+// What every scene shader starts with: the per-view constants (b0) and the colour helpers.
+// Shaders work in linear light; the frame is exposed, tone mapped and encoded for the display
+// once, by the tonemap pass.
+constexpr char SceneShaderCommon[] = R"(
+            cbuffer Camera : register(b0) {
+                row_major float4x4 viewProjection;
+                float4 forward;
+                float4 right;
+                float4 up;
+                float4 topColor;
+                float4 bottomColor;
+                float4 skySunDirection;
+                float4 skySunColor;
+                float4 lightDirection;
+                float4 lightColor;
+                float4 fogColor;
+                float4 fogColor2;
+                float4 fogDirection;
+                float4 fogParams;
+                float4 eyePosition;
+                float4 waterParameters;
+                float4 waterClipPlane;
+                // x: exposure the frame is shown with; y: 1 with the map's HDR lighting;
+                // z: brightness of the sky; w: 1 when cutout edges become multisample coverage.
+                float4 toneParams;
+                // The server's day and night script. gradeAdd: rgb added, w brightness.
+                // gradeMul: rgb multiplied, w contrast. gradeParams: x saturation, y 1 when
+                // the script is known, z how much of the stars shows. duskColor: light at the
+                // horizon at dusk and dawn, w how bright the clouds are.
+                float4 gradeAdd;
+                float4 gradeMul;
+                float4 gradeParams;
+                float4 duskColor;
+                // Lights that move. movingLights: x how many beams, y how many lamps. A beam is
+                // four rows: place and reach; ahead and the tangent of half its width; up and
+                // the tangent of half its height; colour and where it starts. A lamp is three:
+                // place and reach; colour and the cosine of its cone's edge; way and the cosine
+                // of the cone's full middle (a way of nothing shines all round).
+                float4 movingLights;
+                float4 movingBeams[48];
+                float4 movingLamps[72];
+            };
+            float3 MovingLight(float3 place, float3 normal, bool lampsToo) {
+                float3 sum = float3(0.0, 0.0, 0.0);
+                uint beamCount = min(uint(movingLights.x), 12u);
+                uint lampCount = lampsToo ? min(uint(movingLights.y), 24u) : 0u;
+                [loop] for (uint b = 0u; b < beamCount; ++b) {
+                    float4 at = movingBeams[b * 4u], ahead = movingBeams[b * 4u + 1u];
+                    float4 top = movingBeams[b * 4u + 2u], shade = movingBeams[b * 4u + 3u];
+                    float3 to = place - at.xyz;
+                    float depth = dot(to, ahead.xyz);
+                    if (depth > shade.w && depth < at.w) {
+                        float2 spot = float2(dot(to, cross(top.xyz, ahead.xyz)) / (depth * ahead.w),
+                                             dot(to, top.xyz) / (depth * top.w));
+                        float ring = dot(spot, spot);
+                        if (ring < 1.0) {
+                            // effects/flashlight001 is bright in the middle and gone at the
+                            // edge. The engine dims a projected light by 100 over the distance
+                            // and fades out the last two fifths of its reach.
+                            float away = max(length(to), 0.001);
+                            float cookie = (1.0 - ring) * (1.0 - ring);
+                            float dim = saturate(100.0 / away) * saturate((at.w - away) / (0.4 * at.w));
+                            sum += shade.rgb * cookie * dim * saturate(dot(normal, -to / away));
+                        }
+                    }
+                }
+                [loop] for (uint l = 0u; l < lampCount; ++l) {
+                    float4 at = movingLamps[l * 3u], shade = movingLamps[l * 3u + 1u], way = movingLamps[l * 3u + 2u];
+                    float3 to = place - at.xyz;
+                    float away = max(length(to), 0.001);
+                    if (away < at.w && dot(normal, to) < 0.0) {
+                        float fall = 1.0 - away / at.w;
+                        fall *= fall;
+                        if (dot(way.xyz, way.xyz) > 0.5)
+                            fall *= saturate((dot(to / away, way.xyz) - shade.w) / max(way.w - shade.w, 0.001));
+                        sum += shade.rgb * fall;
+                    }
+                }
+                return sum;
+            }
+            float3 SrgbToLinear(float3 c) {
+                c = max(c, 0.0);
+                return lerp(c / 12.92, pow((c + 0.055) / 1.055, 2.4), step(0.04045, c));
+            }
+            float3 LinearToSrgb(float3 c) {
+                c = max(c, 0.0);
+                return lerp(c * 12.92, 1.055 * pow(c, 1.0 / 2.4) - 0.055, step(0.0031308, c));
+            }
+            // How exposed HDR light becomes a display value: unchanged up to the knee, then a
+            // shoulder that approaches white instead of clipping at it.
+            static const float ToneKnee = 0.6;
+            float3 ToneCurve(float3 x) {
+                float3 over = max(x - ToneKnee, 0.0);
+                return min(x, ToneKnee) + (1.0 - ToneKnee) * (1.0 - exp(-over / (1.0 - ToneKnee)));
+            }
+            float3 ToneCurveInverse(float3 y) {
+                y = min(y, 0.995);
+                float3 over = max(y - ToneKnee, 0.0);
+                return min(y, ToneKnee) - (1.0 - ToneKnee) * log(1.0 - over / (1.0 - ToneKnee));
+            }
+            // The scene light that reaches the screen as the display colour `srgb`, whatever the
+            // exposure: for what is drawn into the scene but is not lit by it (outlines).
+            float3 DisplayToScene(float3 srgb) {
+                float3 shown = SrgbToLinear(srgb);
+                if (toneParams.y > 0.5) shown = ToneCurveInverse(shown);
+                return shown / max(toneParams.x, 0.0001);
+            }
+)";
+
 class Dx12Foundation {
 public:
     explicit Dx12Foundation(
@@ -1472,6 +1995,8 @@ public:
         const std::optional<gmod::source::bsp::SkyCamera>& sky_camera,
         const std::optional<gmod::source::bsp::SkyPaint>& sky_paint,
         const std::optional<gmod::source::bsp::SunLight>& sun,
+        bool hdr, const gmod::source::bsp::ToneMap& tone_map,
+        const std::optional<gmod::source::bsp::WorldFog>& world_fog,
         const std::optional<gmod::source::bsp::PlayerSpawnPoint>& spawn,
         bool vsync, gmod::dx12::GpuAssetCache* asset_cache = nullptr,
         std::shared_ptr<const gmod::source::WorldTrace> camera_trace = nullptr) {
@@ -1494,9 +2019,17 @@ public:
             has_sky_camera_ = true;
         }
         sky_paint_ = sky_paint;
+        hdr_ = hdr;
+        tone_map_ = tone_map;
+        // The map's fog belongs to the HDR look. With HDR lighting off the picture is the one
+        // from before either was drawn.
+        world_fog_ = hdr ? world_fog : std::nullopt;
+        exposure_ = hdr ? std::sqrt(tone_map.exposure_min * tone_map.exposure_max) : 1.0f;
         vsync_ = vsync;
         section.next("gpu:create_device");
         create_device();
+        antialiasing_setting_ = gmod::ui::settings().antialiasing;
+        samples_ = supported_samples(static_cast<UINT>(antialiasing_setting_));
         section.next("gpu:swap_chain");
         create_swap_chain(g_surface ? g_surface : window);
         section.next("gpu:render_targets");
@@ -1542,7 +2075,8 @@ public:
     }
 
     void suspend_demo() {
-        set_bank_lighting(initial_bank_weights());
+        day_look_.reset();
+        set_light_switches([] { std::array<float,32> none; none.fill(-1.0f); return none; }());
         frame_text_painter_ = {};
         detach_audio();
         stop_texture_decoders();
@@ -1579,6 +2113,7 @@ public:
         camera_transforms_ = scene.prop_data.transforms;
         if (keep_textures) {
             prop_instances_ = scene.prop_data.instances;
+            show_clouds();
             prop_variants_ = scene.prop_data.variants;
             for (std::size_t index = 0; index < prop_instances_.size(); ++index)
                 if (prop_instances_[index].dynamic) dynamic_instances_.push_back(index);
@@ -1598,6 +2133,10 @@ public:
             if (material == scene.material_textures.end())
                 throw std::runtime_error("Retained world material is missing from the new scene.");
             batch.texture_index = material_slot(material - scene.material_textures.begin());
+            batch.envmap = material->envmap;
+            batch.envmap_tint = material->envmap_tint;
+            batch.detail = material->detail;
+            batch.shine = material->shine;
         }
         begin_static_uploads();
         try {
@@ -1608,9 +2147,7 @@ public:
             throw;
         }
         end_static_uploads();
-        write_outline_view();
-        write_scope_view();
-        write_water_views();
+        write_target_views();
         if (!keep_textures) start_texture_decoders();
         std::cout << "RETAINED_RENDERER_REUSE: world geometry, lightmaps, pipelines and swap chain unchanged\n";
     }
@@ -1639,33 +2176,157 @@ public:
     }
 
     void render() {
+        render_settled();
+        if (!g_headless || g_measure_frames <= 0) return;
+        const int frames = std::exchange(g_measure_frames, 0);
+        wait_for_gpu();
+        const auto start = std::chrono::steady_clock::now();
+        for (int index = 0; index < frames; ++index) {
+            render_frame();
+            wait_for_gpu();
+        }
+        const double elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        std::cout << "FRAME_TIME ms=" << elapsed / frames << " frames=" << frames
+                  << " draws=" << last_draws_ << " triangles=" << last_triangles_
+                  << " samples=" << samples_ << " size=" << width_ << "x" << height_ << std::endl;
+        report_visible_props();
+    }
+
+    // Hidden runs: what the props in view cost, by model and by their size on screen.
+    void report_visible_props() const {
+        const auto planes = frustum_planes(view_projection_);
+        std::vector<std::uint64_t> triangles_of(prop_variants_.size());
+        for (const auto& batch : prop_batches_)
+            if (batch.variant < triangles_of.size()) triangles_of[batch.variant] += batch.index_count / 3;
+        const float pixels_per_radian = static_cast<float>(height_) / (2.0f * std::tan(field_of_view() * 0.5f));
+        constexpr float Edges[]{1, 2, 3, 4, 6, 8, 12, 16, 32, 64};
+        std::uint64_t by_size[std::size(Edges) + 1]{}, instances_by_size[std::size(Edges) + 1]{};
+        std::uint64_t by_distance[8]{};
+        std::uint64_t seen_at[16]{}, hidden_outdoors_at[16]{}, hidden_indoors_at[16]{};
+        struct Row { std::uint64_t triangles = 0; std::size_t variant = 0; UINT visible = 0; };
+        std::vector<Row> rows;
+        std::uint64_t total = 0;
+        for (std::size_t variant_index = 0; variant_index < prop_variants_.size(); ++variant_index) {
+            const auto& variant = prop_variants_[variant_index];
+            Row row{0, variant_index, 0};
+            for (UINT offset = 0; offset < variant.instance_count; ++offset) {
+                const auto& instance = prop_instances_[variant.first_instance + offset];
+                if (instance.sky || !instance.active || instance.dynamic) continue;
+                const std::size_t instance_index = variant.first_instance + offset;
+                const float dx = instance.center[0] - camera_x_, dy = instance.center[1] - camera_y_,
+                    dz = instance.center[2] - camera_z_;
+                const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                {
+                    bool in_view = true;
+                    for (const auto& plane : planes)
+                        if (plane[0] * instance.center[0] + plane[1] * instance.center[1]
+                            + plane[2] * instance.center[2] + plane[3] < -instance.radius) { in_view = false; break; }
+                    if (in_view) {
+                        const bool hidden = instance_index < prop_hidden_.size() && prop_hidden_[instance_index];
+                        const auto ring = std::min<std::size_t>(static_cast<std::size_t>(distance / 1000.0f), 15);
+                        (hidden ? (instance.outdoors ? hidden_outdoors_at : hidden_indoors_at) : seen_at)[ring]
+                            += triangles_of[variant_index];
+                    }
+                }
+                if (g_cull_props && hidden_by_map(instance_index)) continue;
+                if (instance.fade_max > 0.0f) {
+                    const float ox = instance.origin[0] - camera_x_, oy = instance.origin[1] - camera_y_,
+                        oz = instance.origin[2] - camera_z_;
+                    if (ox * ox + oy * oy + oz * oz > instance.fade_max * instance.fade_max) continue;
+                }
+                bool inside = true;
+                for (const auto& plane : planes)
+                    if (plane[0] * instance.center[0] + plane[1] * instance.center[1]
+                        + plane[2] * instance.center[2] + plane[3] < -instance.radius) { inside = false; break; }
+                if (!inside) continue;
+                ++row.visible;
+                const float pixels = instance.radius / std::max(distance, 1.0f) * pixels_per_radian;
+                std::size_t bucket = 0;
+                while (bucket < std::size(Edges) && pixels >= Edges[bucket]) ++bucket;
+                by_size[bucket] += triangles_of[variant_index];
+                ++instances_by_size[bucket];
+                by_distance[std::min<std::size_t>(static_cast<std::size_t>(distance / 2500.0f), 7)] += triangles_of[variant_index];
+            }
+            row.triangles = triangles_of[variant_index] * row.visible;
+            total += row.triangles;
+            if (row.visible) rows.push_back(row);
+        }
+        std::cout << "VISIBLE_PROPS triangles=" << total << " pixels_per_radian=" << pixels_per_radian << "\n";
+        for (std::size_t bucket = 0; bucket <= std::size(Edges); ++bucket)
+            std::cout << "  SIZE radius_px<" << (bucket < std::size(Edges) ? Edges[bucket] : 99999.0f)
+                      << " instances=" << instances_by_size[bucket] << " triangles=" << by_size[bucket] << "\n";
+        for (std::size_t bucket = 0; bucket < 8; ++bucket)
+            std::cout << "  DISTANCE from=" << bucket * 2500 << " triangles=" << by_distance[bucket] << "\n";
+        std::cout << "MAP_VISIBILITY cluster=" << visibility_cluster_ << " known=" << visibility_known_
+                  << " believed=" << visibility_believed_ << "\n";
+        for (std::size_t ring = 0; ring < 16; ++ring)
+            std::cout << "  VISIBILITY from=" << ring * 1000 << " seen=" << seen_at[ring]
+                      << " hidden_outdoors=" << hidden_outdoors_at[ring]
+                      << " hidden_indoors=" << hidden_indoors_at[ring] << "\n";
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.triangles > b.triangles; });
+        for (std::size_t index = 0; index < rows.size() && index < 30; ++index)
+            std::cout << "  MODEL triangles=" << rows[index].triangles << " visible=" << rows[index].visible
+                      << " each=" << triangles_of[rows[index].variant] << " " << prop_variants_[rows[index].variant].model << "\n";
+        std::cout << std::flush;
+    }
+
+    void render_settled() {
+        if (!g_headless || !hdr_look()) {
+            render_frame();
+            return;
+        }
+        // A hidden render is captured as it is, so it must not depend on the frames drawn
+        // before it: it starts from the same exposure every time and settles on this view.
+        exposure_ = std::sqrt(tone_map_.exposure_min * tone_map_.exposure_max);
+        measuring_pass_ = true;
+        for (int pass = 0; pass < 2; ++pass) {
+            render_frame();
+            wait_for_gpu();
+            if (const auto settled = measured_exposure(last_rendered_frame_)) exposure_ = *settled;
+        }
+        measuring_pass_ = false;
+        std::cout << "EXPOSURE settled=" << exposure_ << " min=" << tone_map_.exposure_min
+                  << " max=" << tone_map_.exposure_max << '\n';
+        render_frame();
+    }
+
+    // Whether this frame is lit with the map's HDR lighting and shown through its exposure.
+    // Fullbright (lighting off) has no light to expose.
+    bool hdr_look() const { return hdr_ && gmod::ui::settings().lighting; }
+    float exposure() const { return exposure_; }
+    UINT antialiasing_samples() const { return samples_; }
+
+    void render_frame() {
         const UINT frame = swap_chain_->GetCurrentBackBufferIndex();
         wait_for_fence(frame_fence_values_[frame]);
+        apply_antialiasing();
         release_finished_uploads();
         upload_effect_vertices(frame);
         stream_world_materials();
+        update_exposure(frame);
         update_camera(frame);
         cull_props(frame);
         last_rendered_frame_ = frame;
         command_allocators_[frame]->Reset();
         command_list_->Reset(command_allocators_[frame].Get(), nullptr);
         record_lightmap_updates(frame);
+        record_prop_ambient_updates(frame);
 
-        D3D12_RESOURCE_BARRIER begin{};
-        begin.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        begin.Transition.pResource = render_targets_[frame].Get();
-        begin.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-        begin.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        begin.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        command_list_->ResourceBarrier(1, &begin);
-
-        auto rtv = rtv_heap_.cpu(frame);
+        // The scene is drawn in linear light into the HDR target, multisampled when
+        // anti-aliasing is on. The back buffer is written at the end, by the tonemap pass.
+        const bool multisampled = samples_ > 1;
+        if (!multisampled) {
+            transition(scene_color_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                       D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
+        auto rtv = rtv_heap_.cpu(multisampled ? RtvSceneMsaa : RtvScene);
         const auto dsv = dsv_heap_.cpu();
         command_list_->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
-        constexpr float clear[] = {0.04f, 0.07f, 0.12f, 1.0f};
+        const float* clear = SceneClear;
         command_list_->ClearRenderTargetView(rtv, clear, 0, nullptr);
         command_list_->ClearDepthStencilView(
-            dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+            dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
         command_list_->SetGraphicsRootSignature(root_signature_.Get());
         ID3D12DescriptorHeap* descriptor_heaps[] = {texture_heap_.get()};
         command_list_->SetDescriptorHeaps(1, descriptor_heaps);
@@ -1675,6 +2336,7 @@ public:
         };
         set_camera(0);
         command_list_->SetGraphicsRootDescriptorTable(4,texture_heap_.gpu(water_table_slot()));
+        command_list_->SetGraphicsRootDescriptorTable(5, texture_heap_.gpu(cubemap_slot()));
         command_list_->SetGraphicsRootDescriptorTable(
             2, texture_heap_.gpu(instance_table_slot(frame)));
         D3D12_VIEWPORT viewport{
@@ -1707,7 +2369,8 @@ public:
                     continue;
                 }
                 const DrawConstants constants{
-                    0, 0, batch.alpha_mode, batch.alpha_ref, batch.material_flags};
+                    0, 0, batch.alpha_mode, batch.alpha_ref, batch.material_flags, 0,
+                    batch.material_color, batch.envmap, batch.envmap_tint, batch.detail, batch.shine};
                 command_list_->SetGraphicsRoot32BitConstants(
                     3, DrawConstantCount, &constants, 0);
                 command_list_->SetGraphicsRootDescriptorTable(
@@ -1741,7 +2404,9 @@ public:
                 const DrawConstants constants{
                     start, 1, batch.alpha_mode, batch.alpha_ref,
                     batch.material_flags | (active_lens ? 64u : 0u),
-                    batch.skin_base_vertex};
+                    batch.skin_base_vertex, active_lens ? 0u : batch.material_color,
+                    active_lens ? 0u : batch.envmap, batch.envmap_tint, active_lens ? 0u : batch.detail,
+                    active_lens ? ShineConstants{} : batch.shine};
                 command_list_->SetGraphicsRoot32BitConstants(
                     3, DrawConstantCount, &constants, 0);
                 command_list_->SetGraphicsRootDescriptorTable(
@@ -1762,15 +2427,15 @@ public:
             water_filter = 1;
             // No recursive reflection, and no reflection SRV bound while writing its RTV.
             command_list_->SetGraphicsRootDescriptorTable(4,texture_heap_.gpu(0));
-            auto barrier = begin;
-            barrier.Transition.pResource = water_reflection_.Get();
-            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            command_list_->ResourceBarrier(1,&barrier);
-            const auto reflection_rtv = rtv_heap_.cpu(FrameCount+3);
+            if (!multisampled) {
+                transition(water_reflection_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_STATE_RENDER_TARGET);
+            }
+            const auto reflection_rtv = rtv_heap_.cpu(multisampled ? RtvReflectionMsaa : RtvReflection);
             const auto reflection_dsv = dsv_heap_.cpu(2);
             command_list_->OMSetRenderTargets(1,&reflection_rtv,FALSE,&reflection_dsv);
             command_list_->ClearRenderTargetView(reflection_rtv,clear,0,nullptr);
-            command_list_->ClearDepthStencilView(reflection_dsv,D3D12_CLEAR_FLAG_DEPTH,1,0,0,nullptr);
+            command_list_->ClearDepthStencilView(reflection_dsv,D3D12_CLEAR_FLAG_DEPTH,0,0,0,nullptr);
             const D3D12_VIEWPORT reflection_viewport{0,0,static_cast<float>(std::max<UINT>(1,width_/2)),
                 static_cast<float>(std::max<UINT>(1,height_/2)),0,1};
             const D3D12_RECT reflection_scissor{0,0,static_cast<LONG>(std::max<UINT>(1,width_/2)),
@@ -1785,12 +2450,16 @@ public:
             if (has_sky_camera_) {
                 set_camera(5);
                 draw_scene(true);
-                command_list_->ClearDepthStencilView(reflection_dsv,D3D12_CLEAR_FLAG_DEPTH,1,0,0,nullptr);
+                command_list_->ClearDepthStencilView(reflection_dsv,D3D12_CLEAR_FLAG_DEPTH,0,0,0,nullptr);
                 set_camera(4);
             }
             draw_scene(false);
-            std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
-            command_list_->ResourceBarrier(1,&barrier);
+            if (multisampled) {
+                resolve_target(water_reflection_msaa_.Get(), water_reflection_.Get(), SceneFormat);
+            } else {
+                transition(water_reflection_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            }
             rendering_reflection = false;
             water_filter = 0;
             command_list_->OMSetRenderTargets(1,&rtv,FALSE,&dsv);
@@ -1801,15 +2470,15 @@ public:
         }
         if (scope_fov_ > 0 && scope_color_) {
             rendering_scope = true;
-            auto barrier = begin;
-            barrier.Transition.pResource = scope_color_.Get();
-            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            command_list_->ResourceBarrier(1,&barrier);
-            const auto scope_rtv = rtv_heap_.cpu(FrameCount+1);
+            if (!multisampled) {
+                transition(scope_color_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_STATE_RENDER_TARGET);
+            }
+            const auto scope_rtv = rtv_heap_.cpu(multisampled ? RtvScopeMsaa : RtvScope);
             const auto scope_dsv = dsv_heap_.cpu(1);
             command_list_->OMSetRenderTargets(1,&scope_rtv,FALSE,&scope_dsv);
             command_list_->ClearRenderTargetView(scope_rtv,clear,0,nullptr);
-            command_list_->ClearDepthStencilView(scope_dsv,D3D12_CLEAR_FLAG_DEPTH,1,0,0,nullptr);
+            command_list_->ClearDepthStencilView(scope_dsv,D3D12_CLEAR_FLAG_DEPTH,0,0,0,nullptr);
             const D3D12_VIEWPORT scope_viewport{0,0,512,512,0,1};
             const D3D12_RECT scope_scissor{0,0,512,512};
             command_list_->RSSetViewports(1,&scope_viewport);
@@ -1822,15 +2491,19 @@ public:
             if (has_sky_camera_) {
                 set_camera(3);
                 draw_scene(true);
-                command_list_->ClearDepthStencilView(scope_dsv,D3D12_CLEAR_FLAG_DEPTH,1,0,0,nullptr);
+                command_list_->ClearDepthStencilView(scope_dsv,D3D12_CLEAR_FLAG_DEPTH,0,0,0,nullptr);
                 set_camera(2);
             }
             draw_scene(false);
             draw_combat_effects(frame);
             if (outline_active_ && outline_mask_pipeline_ && !prop_batches_.empty())
                 draw_outlines(scope_rtv, scope_dsv, draws, triangles, true);
-            std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
-            command_list_->ResourceBarrier(1,&barrier);
+            if (multisampled) {
+                resolve_target(scope_msaa_.Get(), scope_color_.Get(), SceneFormat);
+            } else {
+                transition(scope_color_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            }
             rendering_scope = false;
             command_list_->OMSetRenderTargets(1,&rtv,FALSE,&dsv);
             command_list_->RSSetViewports(1,&viewport);
@@ -1848,13 +2521,13 @@ public:
             set_camera(1);
             draw_scene(true);
             command_list_->ClearDepthStencilView(
-                dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+                dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
             set_camera(0);
         }
         water_filter = 1;
         draw_scene(false);
         if (!water_planes_.empty()) {
-            copy_water_background(frame);
+            copy_water_background();
             water_filter = 2;
             draw_pass(water_pipeline_state_.Get(),2,2,false);
         }
@@ -1865,6 +2538,11 @@ public:
         }
         rendering_view_model = true;
         draw_scene(false);
+
+        // Resolve, expose and tone map the scene into the back buffer. What follows is drawn
+        // on the finished image.
+        post_process(frame);
+        const auto back_buffer = rtv_heap_.cpu(frame);
         if (flash_opacity_ > 0) {
             command_list_->SetPipelineState(white_screen_pipeline_.Get());
             command_list_->SetGraphicsRoot32BitConstants(3, 1, &flash_opacity_, 0);
@@ -1873,14 +2551,13 @@ public:
 
         // Labels belong to the swap-chain image so game capture sees them with
         // the scene/halos. Paint after updating this frame's camera projection.
-        if (frame_text_painter_ && frame_text_ && frame_text_->draw(command_list_.Get(),frame,rtv,frame_text_painter_)) {
+        if (!measuring_pass_ && frame_text_painter_ && frame_text_
+            && frame_text_->draw(command_list_.Get(),frame,back_buffer,frame_text_painter_)) {
             ++draws; ++triangles;
         }
 
-        auto end = begin;
-        end.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        end.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-        command_list_->ResourceBarrier(1, &end);
+        transition(render_targets_[frame].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                   D3D12_RESOURCE_STATE_PRESENT);
         command_list_->Close();
 
         ID3D12CommandList* lists[] = {command_list_.Get()};
@@ -1897,6 +2574,192 @@ public:
         check_hresult(command_queue_->Signal(fence_.Get(), fence_value_), "Signal frame fence");
         frame_fence_values_[frame] = fence_value_;
         update_stats(draws, triangles);
+    }
+
+    void transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
+                    D3D12_RESOURCE_STATES after) {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = resource;
+        barrier.Transition.StateBefore = before;
+        barrier.Transition.StateAfter = after;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        command_list_->ResourceBarrier(1, &barrier);
+    }
+
+    // Averages a multisampled target into its single-sample image; both end as they began.
+    void resolve_target(ID3D12Resource* multisampled, ID3D12Resource* image, DXGI_FORMAT format) {
+        transition(multisampled, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+        transition(image, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        command_list_->ResolveSubresource(image, 0, multisampled, 0, format);
+        transition(image, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        transition(multisampled, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+
+    // Follows the anti-aliasing setting: the pipelines and targets carry the sample count.
+    void apply_antialiasing() {
+        const int setting = gmod::ui::settings().antialiasing;
+        if (setting == antialiasing_setting_) return;
+        antialiasing_setting_ = setting;
+        const UINT wanted = supported_samples(static_cast<UINT>(setting));
+        if (wanted == samples_) return;
+        wait_for_gpu();
+        samples_ = wanted;
+        create_scene_pipelines();
+        create_size_dependent_targets();
+    }
+
+    // The largest sample count not above `wanted` that this GPU offers for every scene target.
+    UINT supported_samples(UINT wanted) const {
+        for (UINT samples = wanted >= 8 ? 8 : wanted >= 4 ? 4 : wanted >= 2 ? 2 : 1; samples > 1;
+             samples /= 2) {
+            bool supported = true;
+            for (const DXGI_FORMAT format : {SceneFormat, DXGI_FORMAT_D32_FLOAT, MaskFormat}) {
+                D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS levels{};
+                levels.Format = format;
+                levels.SampleCount = samples;
+                supported = supported && SUCCEEDED(device_->CheckFeatureSupport(
+                        D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &levels, sizeof(levels)))
+                    && levels.NumQualityLevels > 0;
+            }
+            if (supported) return samples;
+        }
+        return 1;
+    }
+
+    // The exposure the engine's tonemapper would settle on for the frame whose brightness was
+    // read back into this frame slot: the brightest 2% of the view sits at 60% of white, a view
+    // that is dark overall is lifted, and the result stays within the map's own limits.
+    std::optional<float> measured_exposure(UINT frame) {
+        if (!luminance_ready_[frame] || !luminance_readback_[frame]) return std::nullopt;
+        const std::size_t pitch = luminance_footprint_.Footprint.RowPitch;
+        void* mapped = nullptr;
+        const D3D12_RANGE read{0, static_cast<SIZE_T>(pitch * LuminanceHeight)};
+        if (FAILED(luminance_readback_[frame]->Map(0, &read, &mapped))) return std::nullopt;
+        std::array<float, LuminanceWidth * LuminanceHeight> values;
+        for (UINT row = 0; row < LuminanceHeight; ++row) {
+            std::memcpy(values.data() + static_cast<std::size_t>(row) * LuminanceWidth,
+                        static_cast<const std::uint8_t*>(mapped) + row * pitch,
+                        LuminanceWidth * sizeof(float));
+        }
+        const D3D12_RANGE written{0, 0};
+        luminance_readback_[frame]->Unmap(0, &written);
+        for (auto& value : values) {
+            if (!(value >= 0.0f)) value = 0.0f;
+        }
+        const auto percentile = [&](float fraction) {
+            const auto nth = values.begin()
+                + static_cast<std::ptrdiff_t>(fraction * static_cast<float>(values.size() - 1));
+            std::nth_element(values.begin(), nth, values.end());
+            return *nth;
+        };
+        const float bright = percentile(0.98f);
+        const float middle = percentile(0.50f);
+        float exposure = 0.60f / std::max(bright, 1e-4f);
+        if (middle * exposure < 0.03f) exposure = 0.03f / std::max(middle, 1e-4f);
+        return std::clamp(exposure, tone_map_.exposure_min, tone_map_.exposure_max);
+    }
+
+    // Eases the exposure toward what the view calls for, like eyes adjusting: quickly when the
+    // view gets brighter, more slowly when it gets darker.
+    void update_exposure(UINT frame) {
+        const auto now = std::chrono::steady_clock::now();
+        const float elapsed = exposure_time_.time_since_epoch().count() == 0 ? 0.0f
+            : std::clamp(std::chrono::duration<float>(now - exposure_time_).count(), 0.0f, 0.25f);
+        exposure_time_ = now;
+        if (!hdr_look()) {
+            exposure_ = 1.0f;
+            exposure_measured_ = false;
+            return;
+        }
+        if (g_headless) return;  // render() settles hidden renders itself
+        const auto target = measured_exposure(frame);
+        if (!target) {
+            exposure_ = std::clamp(exposure_, tone_map_.exposure_min, tone_map_.exposure_max);
+            return;
+        }
+        if (!exposure_measured_) {
+            exposure_ = *target;
+            exposure_measured_ = true;
+            return;
+        }
+        const float rate = *target < exposure_ ? 3.0f : 1.5f;
+        exposure_ += (*target - exposure_) * (1.0f - std::exp(-rate * elapsed));
+    }
+
+    // From the finished HDR scene to the back buffer, which is left bound as the render target.
+    void post_process(UINT frame) {
+        const bool multisampled = samples_ > 1;
+        const bool hdr = hdr_look();
+        const bool bloom = hdr && gmod::ui::settings().bloom && tone_map_.bloom_scale > 0.0f;
+        // Six values, the size of DrawConstants: the shaders' `post` and `postTexel`.
+        const float constants[6]{exposure_, bloom ? tone_map_.bloom_scale : 0.0f, hdr ? 1.0f : 0.0f, 0.0f,
+            1.0f / LuminanceWidth, 1.0f / LuminanceHeight};
+        // The tonemap reads the time of day's screen colours from the main view's constants.
+        command_list_->SetGraphicsRootConstantBufferView(
+            0, camera_buffer_->GetGPUVirtualAddress() + camera_slot_offset(frame, 0));
+        const auto pass = [&](ID3D12PipelineState* pipeline, UINT target, UINT width, UINT height,
+                              UINT table) {
+            const auto rtv = rtv_heap_.cpu(target);
+            command_list_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(width),
+                static_cast<float>(height), 0.0f, 1.0f};
+            const D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+            command_list_->RSSetViewports(1, &viewport);
+            command_list_->RSSetScissorRects(1, &scissor);
+            command_list_->SetPipelineState(pipeline);
+            command_list_->SetGraphicsRoot32BitConstants(3, 6, constants, 0);
+            command_list_->SetGraphicsRootDescriptorTable(1, texture_heap_.gpu(post_table_slot(table)));
+            command_list_->DrawInstanced(3, 1, 0, 0);
+        };
+        constexpr auto shader_resource = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        constexpr auto render_target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (multisampled) {
+            transition(scene_msaa_.Get(), render_target, shader_resource);
+            transition(scene_color_.Get(), shader_resource, render_target);
+            pass(resolve_pipeline_.Get(), RtvScene, width_, height_, PostSceneMsaa);
+            transition(scene_color_.Get(), render_target, shader_resource);
+            transition(scene_msaa_.Get(), shader_resource, render_target);
+        } else {
+            transition(scene_color_.Get(), render_target, shader_resource);
+        }
+        if (hdr) {
+            // The brightness of this frame, read back when this frame slot comes round again.
+            transition(luminance_.Get(), shader_resource, render_target);
+            pass(luminance_pipeline_.Get(), RtvLuminance, LuminanceWidth, LuminanceHeight, PostScene);
+            transition(luminance_.Get(), render_target, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION source{};
+            source.pResource = luminance_.Get();
+            source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_TEXTURE_COPY_LOCATION destination{};
+            destination.pResource = luminance_readback_[frame].Get();
+            destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            destination.PlacedFootprint = luminance_footprint_;
+            command_list_->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+            transition(luminance_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, shader_resource);
+            luminance_ready_[frame] = true;
+        }
+        if (bloom) {
+            const auto level_width = [&](UINT level) { return std::max<UINT>(1, width_ >> (level + 1)); };
+            const auto level_height = [&](UINT level) { return std::max<UINT>(1, height_ >> (level + 1)); };
+            // Down: what glows, at half size, then halved again and again.
+            for (UINT level = 0; level < BloomLevels; ++level) {
+                transition(bloom_[level].Get(), shader_resource, render_target);
+                pass(level == 0 ? bloom_prefilter_pipeline_.Get() : bloom_down_pipeline_.Get(),
+                     RtvBloom + level, level_width(level), level_height(level),
+                     level == 0 ? PostScene : PostBloom + level - 1);
+                transition(bloom_[level].Get(), render_target, shader_resource);
+            }
+            // Up: each level takes on the wider glow of the one below it.
+            for (UINT level = BloomLevels - 1; level-- > 0;) {
+                transition(bloom_[level].Get(), shader_resource, render_target);
+                pass(bloom_up_pipeline_.Get(), RtvBloom + level, level_width(level), level_height(level),
+                     PostBloom + level + 1);
+                transition(bloom_[level].Get(), render_target, shader_resource);
+            }
+        }
+        transition(render_targets_[frame].Get(), D3D12_RESOURCE_STATE_PRESENT, render_target);
+        pass(tonemap_pipeline_.Get(), frame, width_, height_, PostTonemap);
     }
 
     void set_dynamic_pose(std::size_t slot, const DynamicPose& pose) {
@@ -1983,14 +2846,17 @@ public:
                 }
             }
         }
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource = scope ? scope_outline_mask_.Get() : outline_mask_.Get();
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        command_list_->ResourceBarrier(1, &barrier);
-        const auto mask_rtv = rtv_heap_.cpu(scope ? FrameCount + 2 : FrameCount);
+        // The mask shares the view's depth, so it is multisampled with it and then resolved
+        // into the single-sample mask the composite reads.
+        const bool multisampled = samples_ > 1;
+        ID3D12Resource* mask = scope ? scope_outline_mask_.Get() : outline_mask_.Get();
+        ID3D12Resource* mask_msaa = scope ? scope_outline_mask_msaa_.Get() : outline_mask_msaa_.Get();
+        if (!multisampled) {
+            transition(mask, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
+        const auto mask_rtv = rtv_heap_.cpu(multisampled
+            ? (scope ? RtvScopeOutlineMaskMsaa : RtvOutlineMaskMsaa)
+            : (scope ? RtvScopeOutlineMask : RtvOutlineMask));
         constexpr float none[] = {0.0f, 0.0f, 0.0f, 0.0f};
         command_list_->ClearRenderTargetView(mask_rtv, none, 0, nullptr);
         command_list_->OMSetRenderTargets(1, &mask_rtv, FALSE, &dsv);
@@ -2020,10 +2886,18 @@ public:
             ++draws;
             triangles += static_cast<std::uint64_t>(batch.index_count / 3) * count;
         }
-        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-        command_list_->ResourceBarrier(1, &barrier);
+        if (multisampled) {
+            resolve_target(mask_msaa, mask, MaskFormat);
+        } else {
+            transition(mask, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        }
         command_list_->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
         command_list_->SetPipelineState(outline_composite_pipeline_.Get());
+        // An outline is an overlay, not part of the lit scene. In the main view its pixels are
+        // marked with a negative alpha, which nothing else writes, so that bloom and dithering
+        // leave them exactly as authored. The scope's image is a texture whose alpha is used.
+        const DrawConstants overlay{0, 0, 0, scope ? 1.0f : -1.0f, 0, 0};
+        command_list_->SetGraphicsRoot32BitConstants(3, DrawConstantCount, &overlay, 0);
         command_list_->SetGraphicsRootDescriptorTable(1, texture_heap_.gpu(
             scope ? scope_outline_table_slot() : outline_table_slot()));
         command_list_->DrawInstanced(3, 1, 0, 0);
@@ -2046,6 +2920,15 @@ public:
     void set_demo_status(std::wstring text) { demo_status_ = std::move(text); }
     void set_water_time(float time) { water_demo_time_ = time; }
     void set_water_probe(const std::optional<gmod::source::bsp::BspProbe>& probe) { water_probe_ = probe; }
+    // The map's visibility data and where each map prop sits in it (see update_prop_visibility).
+    void set_visibility(const std::optional<gmod::source::bsp::BspProbe>& probe, const PropRenderData& prop_data) {
+        visibility_ = probe;
+        prop_cluster_first_ = prop_data.cluster_first;
+        prop_cluster_ids_ = prop_data.cluster_ids;
+        prop_hidden_.assign(prop_cluster_first_.empty() ? 0 : prop_cluster_first_.size() - 1, 0);
+        visibility_cluster_ = NoCluster;
+        visibility_known_ = visibility_believed_ = false;
+    }
 
     // Source-space point the camera should chase; none = free camera.
     void set_follow(std::optional<std::array<float, 3>> source_position, float height = 60.0f,
@@ -2104,6 +2987,41 @@ public:
         return result;
     }
     // Camera position in Source space: where the viewer hears from.
+    // The moving lights of this frame; the nearest are kept when there are too many.
+    void set_moving_lights(std::vector<MovingBeam> beams, std::vector<MovingLamp> lamps) {
+        const auto eye = listener_source();
+        const auto apart = [&](const float at[3]) {
+            return std::sqrt((at[0]-eye[0])*(at[0]-eye[0])+(at[1]-eye[1])*(at[1]-eye[1])+(at[2]-eye[2])*(at[2]-eye[2]));
+        };
+        std::stable_sort(beams.begin(), beams.end(), [&](const MovingBeam& a, const MovingBeam& b) {
+            return apart(a.at) - a.far_z < apart(b.at) - b.far_z; });
+        std::stable_sort(lamps.begin(), lamps.end(), [&](const MovingLamp& a, const MovingLamp& b) {
+            return apart(a.at) - a.reach < apart(b.at) - b.reach; });
+        if (beams.size() > MovingBeamCount) beams.resize(MovingBeamCount);
+        if (lamps.size() > MovingLampCount) lamps.resize(MovingLampCount);
+        moving_lights_.fill(0.0f);
+        moving_lights_[0] = static_cast<float>(beams.size());
+        moving_lights_[1] = static_cast<float>(lamps.size());
+        // Source (x, y, z) -> renderer (-x, z, -y).
+        const auto put = [](float* out, const float v[3], float last) {
+            out[0] = -v[0]; out[1] = v[2]; out[2] = -v[1]; out[3] = last;
+        };
+        float* out = moving_lights_.data() + 4;
+        for (const auto& beam : beams) {
+            put(out, beam.at, beam.far_z);
+            put(out + 4, beam.ahead, beam.tan_across);
+            put(out + 8, beam.up, beam.tan_up);
+            out[12] = beam.color[0]; out[13] = beam.color[1]; out[14] = beam.color[2]; out[15] = beam.near_z;
+            out += 16;
+        }
+        out = moving_lights_.data() + 4 + MovingBeamCount * 16;
+        for (const auto& lamp : lamps) {
+            put(out, lamp.at, lamp.reach);
+            out[4] = lamp.color[0]; out[5] = lamp.color[1]; out[6] = lamp.color[2]; out[7] = lamp.cos_outer;
+            put(out + 8, lamp.way, lamp.cos_inner);
+            out += 12;
+        }
+    }
     std::array<float, 3> listener_source() const noexcept {
         if (first_person_) return {first_person_->x, first_person_->y, first_person_->z};
         return {-camera_x_, -camera_z_, camera_y_};
@@ -2161,25 +3079,51 @@ public:
         camera_initialized_ = false;
     }
 
-    std::array<int,4> bank_styles() const {
-        return styled_lightmaps_ ? styled_lightmaps_->bank_styles : std::array<int,4>{-1,-1,-1,-1};
+    // The switchable light styles (32 to 63) that reach a lightmapped face of this map.
+    std::vector<int> switchable_styles() const {
+        std::set<int> found;
+        if (styled_lightmaps_)
+            for (const auto& block : styled_lightmaps_->blocks)
+                for (const int style : block.styles) if (style >= 32 && style < 64) found.insert(style);
+        return {found.begin(), found.end()};
     }
-    gmod::source::bsp::BankLightWeights initial_bank_weights() const {
-        gmod::source::bsp::BankLightWeights weights{};
-        if(styled_lightmaps_) for(int slot=0;slot<4;++slot) {
-            const int style=styled_lightmaps_->bank_styles[slot];
-            if(style>=0) weights[slot]=styled_lightmaps_->initial[style];
+    // Shows the cloud domes for a cloud cover of 0..1, with or without the thin high clouds.
+    void set_clouds(float cover, bool high) {
+        cloud_cover_ = cover;
+        high_clouds_ = high;
+        show_clouds();
+    }
+
+    // Also run whenever the instances are loaded: the cover may have been given before that.
+    void show_clouds() {
+        const float cover = cloud_cover_;
+        const int low = cover < 0.4f ? 0 : cover < 0.6f ? 1 : cover < 0.85f ? 2 : 3;
+        for (auto& instance : prop_instances_) {
+            const int place = CloudDomeEntity - instance.map_entity;
+            if (instance.map_entity > CloudDomeEntity) continue;
+            // One low layer for the amount of cloud (none under a clear sky), and the thin
+            // high clouds over it when the weather has them.
+            instance.active = (cover >= 0.1f && place == low) || (place == 4 && high_clouds_);
         }
-        return weights;
     }
-    void set_bank_lighting(const gmod::source::bsp::BankLightWeights& weights) {
-        if(!styled_lightmaps_ || desired_bank_weights_==weights) return;
-        desired_bank_weights_=weights;
+
+    // What the server's day and night script makes of the sky, fog and screen colours now;
+    // nothing when the recording does not say what time it is, and the map's own are shown.
+    void set_day_look(const std::optional<gmod::demo::DayLook>& look) { day_look_ = look; }
+
+    // How lit the demo says each switchable light style (32 to 63) is, 0 to 1; below 0 where
+    // it does not say, and the style is then as the map starts.
+    void set_light_switches(const std::array<float,32>& lit) {
+        if(light_switches_==lit) return;
+        light_switches_=lit;
+        if(styled_lightmaps_) refresh_light_styles();
+    }
+    void refresh_light_styles() {
         desired_light_styles_=styled_lightmaps_->initial;
-        for(int slot=0;slot<4;++slot) if(styled_lightmaps_->bank_styles[slot]>=0)
-            desired_light_styles_[styled_lightmaps_->bank_styles[slot]]=weights[slot];
+        for(int index=0;index<32;++index)
+            if(light_switches_[index]>=0.0f) desired_light_styles_[32+index]=light_switches_[index];
     }
-    std::size_t bank_lightmap_uploads() const { return bank_lightmap_uploads_; }
+    std::size_t lightmap_style_uploads() const { return lightmap_style_uploads_; }
     bool water_reflections_active() const noexcept { return reflection_active_; }
     UINT width() const noexcept { return width_; }
     UINT height() const noexcept { return height_; }
@@ -2197,7 +3141,7 @@ public:
         depth_buffer_.Reset();
         outline_mask_.Reset();
         check_hresult(swap_chain_->ResizeBuffers(FrameCount, width, height,
-                                                 DXGI_FORMAT_R8G8B8A8_UNORM, 0),
+                                                 BackBufferFormat, 0),
                       "Resize swap chain");
         width_ = width;
         height_ = height;
@@ -2297,13 +3241,38 @@ public:
         void* mapped = nullptr;
         D3D12_RANGE range{0, static_cast<SIZE_T>(upload_size)};
         check_hresult(readback->Map(0, &range, &mapped), "Map screenshot readback");
-        write_bmp(path, description.Width, description.Height, mapped,
-                  footprint.Footprint.RowPitch);
+        if (description.Format == SceneFormat) {
+            // An HDR target holds linear light: it is written as the tonemap pass would show it.
+            const auto width = static_cast<UINT>(description.Width);
+            std::vector<std::uint8_t> shown(static_cast<std::size_t>(width) * description.Height * 4);
+            const bool hdr = hdr_look();
+            for (UINT y = 0; y < description.Height; ++y) {
+                const auto* row = reinterpret_cast<const std::uint16_t*>(
+                    static_cast<const std::uint8_t*>(mapped) + static_cast<std::size_t>(y) * footprint.Footprint.RowPitch);
+                for (UINT x = 0; x < width; ++x) {
+                    auto* pixel = shown.data() + (static_cast<std::size_t>(y) * width + x) * 4;
+                    for (int channel = 0; channel < 3; ++channel) {
+                        float value = std::max(half_to_float(row[x * 4 + channel]), 0.0f) * exposure_;
+                        constexpr float knee = 0.6f;
+                        if (hdr && value > knee) {
+                            value = knee + (1.0f - knee) * (1.0f - std::exp(-(value - knee) / (1.0f - knee)));
+                        }
+                        pixel[channel] = static_cast<std::uint8_t>(
+                            std::lround(std::clamp(linear_to_srgb(value), 0.0f, 1.0f) * 255.0f));
+                    }
+                    pixel[3] = 255;
+                }
+            }
+            write_bmp(path, width, description.Height, shown.data(), width * 4);
+        } else {
+            write_bmp(path, description.Width, description.Height, mapped,
+                      footprint.Footprint.RowPitch);
+        }
         readback->Unmap(0, nullptr);
     }
 
 private:
-    static constexpr UINT64 CameraSlotSize = 512;
+    static constexpr UINT64 CameraSlotSize = 2560;
     // Main/skybox, scope-lens, and reflected main/skybox camera pairs.
     static constexpr UINT CameraSlotsPerFrame = 6;
     // Per material: base, $basetexture2, $blendmodulatetexture (slots 0..2 = fallback).
@@ -2318,6 +3287,11 @@ private:
     // lightmap atlas t7, dynamic transforms t8, dynamic ambient cubes t9,
     // per-vertex skin data t10, player bone palettes t11}.
     static constexpr std::size_t InstanceTableSize = 8;
+    // The last slots of the heap: the map's cubemaps (t15 and on).
+    UINT cubemap_slot() const {
+        return static_cast<UINT>(MaterialSlotCount * (world_materials_.size() + 5 + PostTableCount)
+            + FrameCount * InstanceTableSize);
+    }
     UINT instance_table_slot(UINT frame) const {
         return static_cast<UINT>(
             MaterialSlotCount * (world_materials_.size() + 1) + frame * InstanceTableSize);
@@ -2327,6 +3301,48 @@ private:
     UINT scope_table_slot() const { return outline_table_slot()+MaterialSlotCount; }
     UINT scope_outline_table_slot() const { return scope_table_slot()+MaterialSlotCount; }
     UINT water_table_slot() const { return scope_outline_table_slot()+MaterialSlotCount; }
+
+    // The scene is drawn in linear light into float targets; the tonemap pass writes the window.
+    static constexpr DXGI_FORMAT SceneFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    static constexpr DXGI_FORMAT BackBufferFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    static constexpr DXGI_FORMAT MaskFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // What shows where nothing is drawn: the old clear colour, as linear light.
+    static constexpr float SceneClear[4] = {0.0031f, 0.0060f, 0.0137f, 1.0f};
+    static constexpr UINT BloomLevels = 5;
+    static constexpr UINT LuminanceWidth = 64;
+    static constexpr UINT LuminanceHeight = 36;
+    // Render-target views after the back buffers.
+    enum : UINT {
+        RtvOutlineMask = FrameCount, RtvScope, RtvScopeOutlineMask, RtvReflection,
+        RtvScene, RtvSceneMsaa, RtvScopeMsaa, RtvReflectionMsaa,
+        RtvOutlineMaskMsaa, RtvScopeOutlineMaskMsaa, RtvWaterDepth, RtvLuminance,
+        RtvBloom, RtvCount = RtvBloom + BloomLevels };
+    // Descriptor tables of the post-process passes, after the water table. Each is a whole
+    // material-sized table, so every slot a pass could read holds a valid view.
+    enum : UINT {
+        PostTonemap, PostScene, PostSceneMsaa, PostDepthMsaa,
+        PostBloom, PostTableCount = PostBloom + BloomLevels };
+    UINT post_table_slot(UINT table) const {
+        return water_table_slot() + static_cast<UINT>(MaterialSlotCount) * (1 + table);
+    }
+
+    static float srgb_to_linear(float value) {
+        value = std::max(value, 0.0f);
+        return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+    }
+    static float linear_to_srgb(float value) {
+        value = std::max(value, 0.0f);
+        return value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
+    }
+    static float half_to_float(std::uint16_t half) {
+        const std::uint32_t exponent = (half >> 10) & 31u;
+        const std::uint32_t mantissa = half & 1023u;
+        float value;
+        if (exponent == 0) value = std::ldexp(static_cast<float>(mantissa), -24);
+        else if (exponent == 31) value = mantissa ? 0.0f : 65504.0f;  // NaN shows as black
+        else value = std::ldexp(static_cast<float>(mantissa | 1024u), static_cast<int>(exponent) - 25);
+        return (half & 0x8000u) ? -value : value;
+    }
 
     void wait_for_fence(UINT64 value) {
         if (value != 0 && fence_->GetCompletedValue() < value) {
@@ -2494,6 +3510,7 @@ private:
             return;
         }
         apply_dynamic_poses(frame);
+        update_prop_visibility();
         UINT cursor = 0;
         cull_pass(frame, false, view_projection_,
                   {camera_x_, camera_y_, camera_z_}, cursor);
@@ -2502,8 +3519,11 @@ private:
         }
         stats_visible_instances_ = cursor;
         if (reflection_active_) {
+            // Props, cars and players are most of the scene; the water shows them only when
+            // asked for everything. The sky's own few models always belong to its reflection.
             const Float3 eye{camera_x_,2*water_height_-camera_y_,camera_z_};
-            cull_pass(frame,false,reflected_view_projection_,eye,cursor,4);
+            if (gmod::ui::settings().reflections >= 2)
+                cull_pass(frame,false,reflected_view_projection_,eye,cursor,4);
             if (has_sky_camera_) {
                 const Float3 sky_eye{sky_view_position_.x,2*(sky_origin_.y+water_height_/sky_scale_)-sky_view_position_.y,sky_view_position_.z};
                 cull_pass(frame,true,reflected_sky_projection_,sky_eye,cursor,4);
@@ -2544,20 +3564,80 @@ private:
         }
     }
 
+    // The map's own visibility for where the camera is: which map props its cluster of leaves
+    // cannot see at all. Worked out again only when the camera crosses into another cluster.
+    // Outside the map, or on a map without the data, nothing is left out.
+    //
+    // A map with a far clip distance is compiled to call things unseen once they are about that
+    // far from a cluster's openings, whether or not they could be seen; "about" is as loose as
+    // the openings are large, so out of doors the answer is wrong for props well inside the
+    // distance too. There the data is believed only where that cannot matter: when everything
+    // the camera's cluster sees, itself included, ends within half the distance of the camera.
+    // Then every opening on any line of sight is within the distance of every other, nothing
+    // was dropped for being far, and what the data calls unseen is unseen: a room with no view
+    // out.
+    void update_prop_visibility() {
+        if (!visibility_ || prop_cluster_first_.size() < 2) return;
+        const gmod::source::bsp::Vec3 eye{-camera_x_, -camera_z_, camera_y_};
+        const int cluster = visibility_->cluster_at(eye);
+        const float limit = visibility_->visibility_radius();
+        if (cluster != visibility_cluster_) {
+            visibility_cluster_ = cluster;
+            std::fill(prop_hidden_.begin(), prop_hidden_.end(), std::uint8_t{0});
+            visibility_known_ = cluster >= 0 && limit >= 0.0f
+                && visibility_->visible_clusters(cluster, visible_clusters_);
+            if (visibility_known_ && static_cast<std::size_t>(cluster) < visible_clusters_.size())
+                visible_clusters_[static_cast<std::size_t>(cluster)] = 1;
+            for (std::size_t index = 0; visibility_known_ && index + 1 < prop_cluster_first_.size(); ++index) {
+                const auto first = prop_cluster_first_[index], end = prop_cluster_first_[index + 1];
+                if (first == end) continue;
+                bool seen = false;
+                for (auto at = first; at < end && !seen; ++at) {
+                    const auto id = static_cast<std::size_t>(prop_cluster_ids_[at]);
+                    seen = id >= visible_clusters_.size() || visible_clusters_[id] != 0;
+                }
+                prop_hidden_[index] = seen ? 0 : 1;
+            }
+        }
+        // Moving within a cluster changes how far from the camera what it sees reaches.
+        visibility_believed_ = visibility_known_
+            && (limit == 0.0f || visibility_->visible_reach(eye, visible_clusters_) < limit * 0.45f);
+    }
+
+    // Whether the map's visibility lets a map prop be left out of every view from the camera.
+    bool hidden_by_map(std::size_t instance_index) const {
+        return visibility_believed_ && instance_index < prop_hidden_.size() && prop_hidden_[instance_index];
+    }
+
     // Main, lens and reflection cameras each append at most one entry per instance.
     void cull_pass(UINT frame, bool sky, const Matrix4& view_projection,
                    const Float3& eye, UINT& cursor, UINT camera = 0) {
         const auto planes = frustum_planes(view_projection);
         auto* output = visible_mapped_[frame];
+        // A map prop smaller than this on screen is left out: its bounding sphere under two
+        // pixels across in the picture, six in the water's rippled reflection of it.
+        const float smallest = (camera == 4 ? 3.0f : 1.0f) * 2.0f * std::tan(field_of_view() * 0.5f)
+            / static_cast<float>(height_);
+        // (A scope magnifies, so nothing is too small for its view.)
+        const float smallest2 = g_cull_props && camera != 2 ? smallest * smallest : 0.0f;
         for (std::size_t variant_index = 0; variant_index < prop_variants_.size();
              ++variant_index) {
             const auto& variant = prop_variants_[variant_index];
             const UINT start = cursor;
             if (camera != 0 && variant.first_person) continue;
             for (UINT offset = 0; offset < variant.instance_count; ++offset) {
-                const auto& instance = prop_instances_[variant.first_instance + offset];
+                const std::size_t instance_index = variant.first_instance + offset;
+                const auto& instance = prop_instances_[instance_index];
                 if (instance.sky != sky || !instance.active) {
                     continue;
+                }
+                if (!instance.dynamic && g_cull_props) {
+                    const float dx = instance.center[0] - eye.x;
+                    const float dy = instance.center[1] - eye.y;
+                    const float dz = instance.center[2] - eye.z;
+                    const float distance2 = dx * dx + dy * dy + dz * dz;
+                    if (instance.radius * instance.radius < distance2 * smallest2) continue;
+                    if (hidden_by_map(instance_index)) continue;
                 }
                 if (instance.fade_max > 0.0f) {
                     const float dx = instance.origin[0] - eye.x;
@@ -2587,6 +3667,8 @@ private:
         }
     }
     void update_stats(std::size_t draws, std::uint64_t triangles) {
+        last_draws_ = draws;
+        last_triangles_ = triangles;
         ++stats_frames_;
         const auto now = std::chrono::steady_clock::now();
         if (stats_time_.time_since_epoch().count() == 0) {
@@ -2646,9 +3728,11 @@ private:
         const PropRenderData& prop_data) {
         texture_heap_.create(
             device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            static_cast<UINT>(MaterialSlotCount * (materials.size() + 5) + FrameCount * InstanceTableSize),
+            static_cast<UINT>(MaterialSlotCount * (materials.size() + 5 + PostTableCount)
+                + FrameCount * InstanceTableSize + CubemapArrays),
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
         prop_instances_ = prop_data.instances;
+        show_clouds();
         for (std::size_t index = 0; index < prop_instances_.size(); ++index) {
             if (prop_instances_[index].dynamic) {
                 dynamic_instances_.push_back(index);
@@ -2667,6 +3751,7 @@ private:
         upload_texture(FallbackSlot, {1, 1, {200, 200, 200, 255}});
         upload_texture(MissingSlot, {1, 1, {220, 20, 220, 255}});
         upload_texture(WaterSlot, {1, 1, {40, 90, 120, 255}});
+        create_cubemaps(prop_data.cubemaps);
         for (std::size_t slot = MaterialSlotCount; slot < world_textures_.size(); ++slot) {
             bind_texture(slot, FallbackSlot);
         }
@@ -2796,14 +3881,38 @@ private:
 
     // Records the copy for one texture without waiting; the caller submits the
     // batch. Returns the upload buffer, which must outlive the GPU copy.
+    // 8-bit textures are created typeless: the same texture is viewed as sRGB where it holds
+    // colour and as plain numbers where it holds data (see texture_view_format).
     static DXGI_FORMAT texture_dxgi_format(gmod::source::vtf::PixelFormat format) {
         switch (format) {
-        case gmod::source::vtf::PixelFormat::Bc1: return DXGI_FORMAT_BC1_UNORM;
-        case gmod::source::vtf::PixelFormat::Bc2: return DXGI_FORMAT_BC2_UNORM;
-        case gmod::source::vtf::PixelFormat::Bc3: return DXGI_FORMAT_BC3_UNORM;
+        case gmod::source::vtf::PixelFormat::Bc1: return DXGI_FORMAT_BC1_TYPELESS;
+        case gmod::source::vtf::PixelFormat::Bc2: return DXGI_FORMAT_BC2_TYPELESS;
+        case gmod::source::vtf::PixelFormat::Bc3: return DXGI_FORMAT_BC3_TYPELESS;
         case gmod::source::vtf::PixelFormat::Rgb9E5: return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
-        default: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        default: return DXGI_FORMAT_R8G8B8A8_TYPELESS;
         }
+    }
+
+    static DXGI_FORMAT texture_view_format(DXGI_FORMAT format, bool color) {
+        switch (format) {
+        case DXGI_FORMAT_BC1_TYPELESS: return color ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM;
+        case DXGI_FORMAT_BC2_TYPELESS: return color ? DXGI_FORMAT_BC2_UNORM_SRGB : DXGI_FORMAT_BC2_UNORM;
+        case DXGI_FORMAT_BC3_TYPELESS: return color ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return color ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+        default: return format;
+        }
+    }
+
+    // Whether a texture slot is sampled as colour. Shaders light in linear space, so colour is
+    // decoded from sRGB by the sampler; blend-modulation maps and water normal maps are data.
+    bool slot_holds_color(std::size_t slot) const {
+        const std::size_t channel = slot % MaterialSlotCount;
+        if (channel == 2) return false;
+        if (channel != 0 || slot < MaterialSlotCount) return true;
+        const std::size_t material = slot / MaterialSlotCount - 1;
+        return material >= world_materials_.size()
+            || (world_materials_[material].material_flags & 256u) == 0;
     }
 
     // A texture ready to copy: its GPU resource, and an upload buffer already holding its mip
@@ -2931,11 +4040,109 @@ private:
     }
 
     // Uploads the baked lightmap atlas; an empty atlas becomes one white luxel.
+    // The map's cubemaps as arrays of cubes, 32 pixels a side with all their levels, and their
+    // views in the heap's last slots. An array holds 2048 faces at most, so the cubes are
+    // shared out between a few; one black cube when the scene has none.
+    static constexpr UINT CubemapArrays = 4, CubemapsPerArray = 341;
+    void create_cubemaps(const std::shared_ptr<const std::vector<std::uint8_t>>& source) {
+        constexpr UINT Side = 32, Levels = 6;
+        constexpr std::size_t CubeBytes = 48 * 1365;  // six faces, eight bytes a pixel, 1365 pixels
+        const UINT cubes = source ? static_cast<UINT>(std::min<std::size_t>(
+            source->size() / CubeBytes, CubemapArrays * CubemapsPerArray)) : 0u;
+        if (!cubemap_textures_[0] || cubemap_source_ != source) {
+            std::array<ComPtr<ID3D12Resource>, CubemapArrays> textures, uploads;
+            upload_allocator_->Reset();
+            command_list_->Reset(upload_allocator_.Get(), nullptr);
+            for (UINT array = 0; array < CubemapArrays; ++array) {
+                const UINT first = array * CubemapsPerArray;
+                const UINT held = cubes > first ? std::min(cubes - first, CubemapsPerArray) : 0u;
+                if (held == 0 && array != 0) break;
+                const UINT made = std::max(held, 1u);
+                D3D12_RESOURCE_DESC description{};
+                description.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                description.Width = Side;
+                description.Height = Side;
+                description.DepthOrArraySize = static_cast<UINT16>(made * 6);
+                description.MipLevels = Levels;
+                description.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                description.SampleDesc.Count = 1;
+                D3D12_HEAP_PROPERTIES heap{};
+                heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+                check_hresult(device_->CreateCommittedResource(
+                                  &heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_COPY_DEST,
+                                  nullptr, IID_PPV_ARGS(&textures[array])),
+                              "Create cubemap array");
+                const UINT count = made * 6 * Levels;
+                std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(count);
+                UINT64 total = 0;
+                device_->GetCopyableFootprints(&description, 0, count, 0, footprints.data(), nullptr, nullptr, &total);
+                uploads[array] = gmod::dx12::create_buffer(
+                    device_.Get(), total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                std::uint8_t* mapped = nullptr;
+                D3D12_RANGE none{0, 0};
+                check_hresult(uploads[array]->Map(0, &none, reinterpret_cast<void**>(&mapped)), "Map cubemap upload");
+                std::memset(mapped, 0, static_cast<std::size_t>(total));
+                for (UINT cube = 0; cube < held; ++cube) {
+                    const std::uint8_t* from = source->data() + static_cast<std::size_t>(first + cube) * CubeBytes;
+                    for (UINT level = 0; level < Levels; ++level) {
+                        // The file holds its smallest level first.
+                        const std::size_t side = Side >> level;
+                        const std::uint8_t* level_bytes = from + 16 * (side * side - 1);
+                        for (UINT face = 0; face < 6; ++face) {
+                            const auto& footprint = footprints[level + (cube * 6 + face) * Levels];
+                            for (std::size_t row = 0; row < side; ++row)
+                                std::memcpy(mapped + footprint.Offset + row * footprint.Footprint.RowPitch,
+                                            level_bytes + (face * side + row) * side * 8, side * 8);
+                        }
+                    }
+                }
+                uploads[array]->Unmap(0, nullptr);
+                for (UINT index = 0; index < count; ++index) {
+                    D3D12_TEXTURE_COPY_LOCATION from{};
+                    from.pResource = uploads[array].Get();
+                    from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    from.PlacedFootprint = footprints[index];
+                    D3D12_TEXTURE_COPY_LOCATION to{};
+                    to.pResource = textures[array].Get();
+                    to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    to.SubresourceIndex = index;
+                    command_list_->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                }
+                D3D12_RESOURCE_BARRIER barrier{};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barrier.Transition.pResource = textures[array].Get();
+                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                command_list_->ResourceBarrier(1, &barrier);
+            }
+            command_list_->Close();
+            ID3D12CommandList* lists[] = {command_list_.Get()};
+            command_queue_->ExecuteCommandLists(1, lists);
+            wait_for_gpu();
+            cubemap_textures_ = textures;
+            cubemap_source_ = source;
+        }
+        for (UINT array = 0; array < CubemapArrays; ++array) {
+            // An array the scene does not fill has a view of nothing, which reads as black.
+            D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+            view.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+            view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            view.TextureCubeArray.MipLevels = Levels;
+            view.TextureCubeArray.NumCubes = cubemap_textures_[array]
+                ? static_cast<UINT>(cubemap_textures_[array]->GetDesc().DepthOrArraySize / 6) : 1u;
+            device_->CreateShaderResourceView(cubemap_textures_[array].Get(), &view,
+                                              texture_heap_.cpu(cubemap_slot() + array));
+        }
+    }
+
     void create_lightmap_texture(const gmod::source::bsp::LightmapAtlas& atlas) {
         styled_lightmaps_=atlas.styled;
+        // A map with no switchable lightmaps still has its lamps lit, for the props under them.
         uploaded_light_styles_=desired_light_styles_=styled_lightmaps_ ? styled_lightmaps_->initial
-            : gmod::source::bsp::LightStyleWeights{};
-        desired_bank_weights_=initial_bank_weights();
+            : [] { gmod::source::bsp::LightStyleWeights lit; lit.fill(1.0f); return lit; }();
+        if (styled_lightmaps_) refresh_light_styles();
         gmod::source::vtf::Pixels pixels;
         pixels.format = gmod::source::vtf::PixelFormat::Rgb9E5;
         if (atlas.texels.empty()) {
@@ -2994,7 +4201,51 @@ private:
         std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
         command_list_->ResourceBarrier(1,&barrier);
         uploaded_light_styles_=desired_light_styles_;
-        ++bank_lightmap_uploads_;
+        ++lightmap_style_uploads_;
+    }
+
+    // Map props in the light of switchable lamps follow them, as the lightmaps around them do.
+    void record_prop_ambient_updates(UINT frame) {
+        if (prop_switched_ambient_.empty() || !prop_ambient_buffer_
+            || (uploaded_prop_light_styles_ && *uploaded_prop_light_styles_ == desired_light_styles_)) return;
+        const std::size_t count = prop_switched_ambient_.size();
+        // This frame slot's fence has completed before we map or replace its upload.
+        auto& upload = prop_ambient_uploads_[frame];
+        if (!upload || upload->GetDesc().Width < count * sizeof(AmbientGpu)) upload = gmod::dx12::create_buffer(
+            device_.Get(), count * sizeof(AmbientGpu), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        AmbientGpu* mapped = nullptr;
+        D3D12_RANGE empty{0, 0};
+        check_hresult(upload->Map(0, &empty, reinterpret_cast<void**>(&mapped)), "Map switched prop light");
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto& prop = prop_switched_ambient_[index];
+            AmbientGpu lit = prop.base;
+            for (const auto& light : prop.added) {
+                const float weight = desired_light_styles_[static_cast<std::size_t>(light.style)];
+                if (weight <= 0) continue;
+                for (int face = 0; face < 6; ++face)
+                    for (int channel = 0; channel < 3; ++channel)
+                        lit.color[face][channel] += light.color[face][channel] * weight;
+            }
+            mapped[index] = lit;
+        }
+        upload->Unmap(0, nullptr);
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {prop_ambient_buffer_.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
+        command_list_->ResourceBarrier(1, &barrier);
+        // One copy for each run of neighbouring props.
+        for (std::size_t first = 0; first < count;) {
+            std::size_t end = first + 1;
+            while (end < count && prop_switched_ambient_[end].transform == prop_switched_ambient_[end - 1].transform + 1) ++end;
+            command_list_->CopyBufferRegion(
+                prop_ambient_buffer_.Get(), UINT64(prop_switched_ambient_[first].transform) * sizeof(AmbientGpu),
+                upload.Get(), UINT64(first) * sizeof(AmbientGpu), UINT64(end - first) * sizeof(AmbientGpu));
+            first = end;
+        }
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        command_list_->ResourceBarrier(1, &barrier);
+        uploaded_prop_light_styles_ = desired_light_styles_;
     }
 
     // Immediate upload used for the reserved fallback textures at start-up.
@@ -3168,7 +4419,7 @@ private:
         world_textures_[destination] = world_textures_[source];
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
         const auto texture_description = world_textures_[destination]->GetDesc();
-        view.Format = texture_description.Format;
+        view.Format = texture_view_format(texture_description.Format, slot_holds_color(destination));
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         view.Texture2D.MipLevels = texture_description.MipLevels;
@@ -3417,9 +4668,10 @@ private:
         }
         const auto view = camera_view(
             camera_x_, camera_y_, camera_z_, camera_yaw_, camera_pitch_);
-        const auto projection = perspective_matrix(
-            field_of_view(), static_cast<float>(width_) / static_cast<float>(height_),
-            1.0f, initial_camera_far_);
+        const float aspect = static_cast<float>(width_) / static_cast<float>(height_);
+        const auto projection = perspective_matrix(field_of_view(), aspect, 1.0f, draw_distance());
+        // The 3D skybox is never cut short: it is what shows beyond a short draw distance.
+        const auto sky_projection = perspective_matrix(field_of_view(), aspect, 1.0f, initial_camera_far_);
         view_projection_ = matrix_multiply(view, projection);
         reflection_active_ = false;
         float best_water = FLT_MAX;
@@ -3462,14 +4714,14 @@ private:
             const auto sky_view = camera_view(
                 sky_view_position_.x, sky_view_position_.y, sky_view_position_.z,
                 camera_yaw_, camera_pitch_);
-            sky_view_projection_ = matrix_multiply(sky_view, projection);
+            sky_view_projection_ = matrix_multiply(sky_view, sky_projection);
             auto* sky_slot = camera_mapped_ + camera_slot_offset(frame, 1);
             std::memcpy(sky_slot, sky_view_projection_.values,
                         sizeof(sky_view_projection_.values));
             write_frame_constants(sky_slot, true);
         }
         if (scope_fov_ > 0) {
-            const auto scope_projection = perspective_matrix(scope_fov_,1,1,initial_camera_far_);
+            const auto scope_projection = perspective_matrix(scope_fov_,1,1,draw_distance());
             auto* slot = camera_mapped_+camera_slot_offset(frame,2);
             const auto scope_matrix = matrix_multiply(view,scope_projection);
             scope_view_projection_ = scope_matrix;
@@ -3478,7 +4730,8 @@ private:
             if (has_sky_camera_) {
                 const auto sky_view = camera_view(sky_view_position_.x,sky_view_position_.y,
                     sky_view_position_.z,camera_yaw_,camera_pitch_);
-                const auto matrix = matrix_multiply(sky_view,scope_projection);
+                const auto matrix = matrix_multiply(
+                    sky_view,perspective_matrix(scope_fov_,1,1,initial_camera_far_));
                 scope_sky_projection_ = matrix;
                 slot = camera_mapped_+camera_slot_offset(frame,3);
                 std::memcpy(slot,matrix.values,sizeof(matrix.values));
@@ -3506,6 +4759,15 @@ private:
         }
     }
 
+    // How far the cameras draw the map. A map built for a short draw distance says how short:
+    // the game stops there and shows the 3D skybox's small copy of the map beyond it. With
+    // that option off, or on a map that says nothing, everything is drawn.
+    float draw_distance() const {
+        const float limit = gmod::ui::settings().game_draw_distance && has_sky_camera_ && visibility_
+            ? visibility_->visibility_radius() : 0.0f;
+        return limit > 1.0f ? std::min(limit, initial_camera_far_) : initial_camera_far_;
+    }
+
     static UINT64 camera_slot_offset(UINT frame, UINT pass) {
         return (static_cast<UINT64>(frame) * CameraSlotsPerFrame + pass) * CameraSlotSize;
     }
@@ -3514,7 +4776,7 @@ private:
     // sky-ray basis and env_skypaint colours, the sun, and the skybox fog.
     void write_frame_constants(std::uint8_t* slot, bool sky_pass,
                                float lens_fov = 0, float lens_aspect = 1, bool reflected = false) const {
-        float constants[64]{};
+        float constants[84]{};
         const float fov = lens_fov > 0 ? lens_fov : field_of_view();
         const float tan_half = std::tan(fov * 0.5f);
         const float aspect = lens_fov > 0 ? lens_aspect : static_cast<float>(width_) / static_cast<float>(height_);
@@ -3539,7 +4801,21 @@ private:
             }
         };
         if (sky_paint_) {
-            const auto& paint = *sky_paint_;
+            auto paint = *sky_paint_;
+            if (day_look_) {
+                // The script repaints the sky every frame; its colours are light, the map's
+                // display colours.
+                const auto shown = [](float light) {
+                    return light <= 0.0031308f ? light * 12.92f
+                        : 1.055f * std::pow(light, 1.0f / 2.4f) - 0.055f;
+                };
+                for (int channel = 0; channel < 3; ++channel) {
+                    paint.top[channel] = shown(day_look_->top[channel]);
+                    paint.bottom[channel] = shown(day_look_->bottom[channel]);
+                    paint.sun_normal[channel] = day_look_->sun_normal[channel];
+                    paint.sun_color[channel] = day_look_->sun_color[channel];
+                }
+            }
             constexpr float degrees_to_radians = 0.01745329251994329577f;
             const float sun_radius = 0.6f * paint.sun_size * degrees_to_radians;
             float sun[3];
@@ -3561,16 +4837,34 @@ private:
         }
         constants[35] = float((gmod::ui::settings().lighting ? 0u : 1u)
             | (gmod::ui::settings().reflections ? 0u : 2u));
-        if (sky_pass && sky_camera_.fog_enabled && sky_camera_.fog_end > sky_camera_.fog_start) {
+        // The 3D skybox has the sky_camera's fog, the world the env_fog_controller's. Their
+        // colours are display colours; the shader blends them over linear light.
+        const auto write_fog = [&](const float color[3], const float color2[3], bool blend,
+                                   const float direction[3], float max_density, float start, float end) {
             float fog_direction[3];
-            renderer_vector(sky_camera_.fog_direction, fog_direction);
+            renderer_vector(direction, fog_direction);
             const float fog[16]{
-                sky_camera_.fog_color[0], sky_camera_.fog_color[1], sky_camera_.fog_color[2], 1.0f,
-                sky_camera_.fog_color2[0], sky_camera_.fog_color2[1], sky_camera_.fog_color2[2],
-                sky_camera_.fog_blend ? 1.0f : 0.0f,
-                fog_direction[0], fog_direction[1], fog_direction[2], sky_camera_.fog_max_density,
-                sky_camera_.fog_start, sky_camera_.fog_end, 0.0f, 0.0f};
+                srgb_to_linear(color[0]), srgb_to_linear(color[1]), srgb_to_linear(color[2]), 1.0f,
+                srgb_to_linear(color2[0]), srgb_to_linear(color2[1]), srgb_to_linear(color2[2]),
+                blend ? 1.0f : 0.0f,
+                fog_direction[0], fog_direction[1], fog_direction[2], max_density,
+                start, end, 0.0f, 0.0f};
             std::copy(fog, fog + 16, constants + 36);
+        };
+        if (day_look_) {
+            // The script's fog replaces the map's, in the world and in the 3D skybox alike.
+            constexpr float Ahead[3]{1.0f, 0.0f, 0.0f};
+            write_fog(day_look_->fog_color, day_look_->fog_color, false, Ahead, day_look_->fog_density,
+                      0.0f, sky_pass ? day_look_->fog_end / sky_scale_ : day_look_->fog_end);
+        } else if (sky_pass) {
+            if (sky_camera_.fog_enabled && sky_camera_.fog_end > sky_camera_.fog_start) {
+                write_fog(sky_camera_.fog_color, sky_camera_.fog_color2, sky_camera_.fog_blend,
+                          sky_camera_.fog_direction, sky_camera_.fog_max_density,
+                          sky_camera_.fog_start, sky_camera_.fog_end);
+            }
+        } else if (world_fog_) {
+            write_fog(world_fog_->color, world_fog_->color2, world_fog_->blend, world_fog_->direction,
+                      world_fog_->max_density, world_fog_->start, world_fog_->end);
         }
         const Float3 eye = sky_pass
             ? sky_view_position_ : Float3{camera_x_, camera_y_, camera_z_};
@@ -3585,7 +4879,7 @@ private:
         // 1: background/depth snapshot available; 2: planar reflection is available too.
         constants[58] = !sky_pass && !reflected && lens_fov==0 && !water_planes_.empty()
             ? (reflection_active_ ? 2.0f : 1.0f) : 0.0f;
-        constants[59] = initial_camera_far_;
+        constants[59] = sky_pass ? initial_camera_far_ : draw_distance();
         constants[63] = 1;
         if (reflected) {
             constants[1] *= -1;
@@ -3599,7 +4893,28 @@ private:
             constants[61] = 1;
             constants[63] = -plane+0.2f/scale;
         }
+        const bool hdr = hdr_look();
+        constants[64] = exposure_;
+        constants[65] = hdr ? 1.0f : 0.0f;
+        constants[66] = hdr && sky_paint_ && !day_look_ ? sky_paint_->hdr_scale : 1.0f;
+        constants[67] = samples_ > 1 ? 1.0f : 0.0f;
+        constants[72] = constants[73] = constants[74] = constants[75] = constants[76] = 1.0f;
+        constants[83] = 1.0f;
+        if (day_look_) {
+            const auto& look = *day_look_;
+            const float grade[16]{
+                look.grade_add[0], look.grade_add[1], look.grade_add[2], look.grade_brightness,
+                look.grade_mul[0], look.grade_mul[1], look.grade_mul[2], look.grade_contrast,
+                look.grade_colour, 1.0f, look.stars, 0.0f,
+                look.dusk_color[0] * look.dusk_intensity, look.dusk_color[1] * look.dusk_intensity,
+                look.dusk_color[2] * look.dusk_intensity, look.cloud_light};
+            std::copy(grade, grade + 16, constants + 68);
+        }
         std::memcpy(slot + sizeof(Matrix4), constants, sizeof(constants));
+        // The moving lights follow; the 3D skybox is another place and has none.
+        static const decltype(moving_lights_) no_lights{};
+        std::memcpy(slot + sizeof(Matrix4) + sizeof(constants),
+                    sky_pass ? no_lights.data() : moving_lights_.data(), sizeof(moving_lights_));
     }
     void create_world_pipeline(
         const std::vector<gmod::source::bsp::Triangle>& triangles,
@@ -3741,10 +5056,11 @@ private:
                 }
             }
             auto convert = [&](const gmod::source::bsp::Vec3& point, int corner) {
+                float u = triangle.uv[corner][0] * scale_u, v = triangle.uv[corner][1] * scale_v;
+                if (found) found->place(u, v);
                 return WorldVertex{
                     {-point.x, point.z, -point.y},
-                    {triangle.uv[corner][0] * scale_u,
-                     triangle.uv[corner][1] * scale_v},
+                    {u, v},
                     triangle.blend[corner] / 255.0f,
                     {triangle.lightmap_uv[corner][0], triangle.lightmap_uv[corner][1], 0.0f}};
             };
@@ -3781,6 +5097,11 @@ private:
             batch.alpha_mode = material.alpha_mode;
             batch.alpha_ref = material.alpha_ref;
             batch.material_flags = material.material_flags;
+            batch.material_color = material.color;
+            batch.envmap = material.envmap;
+            batch.envmap_tint = material.envmap_tint;
+            batch.detail = material.detail;
+            batch.shine = material.shine;
             vertices.insert(vertices.end(), grouped_vertices.begin(), grouped_vertices.end());
             world_batches_.push_back(std::move(batch));
         }
@@ -3800,26 +5121,21 @@ private:
             sizeof(WorldVertex)};
         world_vertex_count_ = static_cast<UINT>(vertices.size());
 
-        const char* vertex_source = R"(
-            cbuffer Camera : register(b0) {
-                row_major float4x4 viewProjection;
-                float4 forward;
-                float4 right;
-                float4 up;
-                float4 topColor;
-                float4 bottomColor;
-                float4 skySunDirection;
-                float4 skySunColor;
-                float4 lightDirection;
-                float4 lightColor;
-                float4 fogColor;
-                float4 fogColor2;
-                float4 fogDirection;
-                float4 fogParams;
-                float4 eyePosition;
-                float4 waterParameters;
-                float4 waterClipPlane;
-            };            cbuffer Draw : register(b1) {
+        section.next("pipe:pipelines");
+        create_scene_pipelines();
+        section.next("pipe:prop_buffers");
+        create_prop_buffers(materials, prop_data);
+        end_static_uploads();
+        section.next("pipe:views");
+        write_target_views();
+    }
+
+    // Every pipeline that draws into the scene targets. They bake in the targets' format and
+    // sample count, so this runs again when the anti-aliasing setting changes.
+    void create_scene_pipelines() {
+        ProfileScope section("pipe:shader_source");
+        const std::string vertex_source = std::string(SceneShaderCommon) + R"(
+            cbuffer Draw : register(b1) {
                 uint instanceBase;
                 uint useInstances;
                 uint alphaMode;
@@ -3860,6 +5176,12 @@ private:
                 float3 eyeDelta : TEXCOORD4;
                 float3 tint : TEXCOORD5;
                 nointerpolation float4 outline : TEXCOORD6;
+                // A model's own normal, and one more than the cubemap it stands nearest.
+                float4 mirror : TEXCOORD7;
+                // For $phong: the way most of a model's surrounding light comes from, as long
+                // as that light is strong, with whether the sun is seen; and that light's colour.
+                float4 shine : TEXCOORD8;
+                float3 keyColor : TEXCOORD9;
                 float clipDistance : SV_ClipDistance0;
             };
             Output main(Input input, uint instanceId : SV_InstanceID,
@@ -3871,6 +5193,9 @@ private:
                 output.vertexLight = float3(1.0, 1.0, 1.0);
                 output.tint = float3(1.0, 1.0, 1.0);
                 output.outline = float4(0.0, 0.0, 0.0, 0.0);
+                output.mirror = float4(0.0, 0.0, 0.0, 0.0);
+                output.shine = float4(0.0, 0.0, 0.0, 0.0);
+                output.keyColor = float3(0.0, 0.0, 0.0);
                 if (useInstances != 0) {
                     // SV_InstanceID always starts at 0, so the per-draw base
                     // selects this batch's range of visible instances.
@@ -3937,9 +5262,43 @@ private:
                         + weights.y * cube.colors[sourceNormal.y < 0.0 ? 3 : 2].rgb
                         + weights.z * cube.colors[sourceNormal.z < 0.0 ? 5 : 4].rgb;
                     // Direct sun reaches a prop only where its leaf sees the sky.
+                    // The first side's spare number is whether the sun is seen, and twice
+                    // one more than the nearest cubemap's place on top of that.
                     float3 sun = lightColor.rgb * saturate(dot(normal, -lightDirection.xyz))
-                        * cube.colors[0].w;
+                        * fmod(cube.colors[0].w, 2.0);
+                    output.mirror = float4(normal, floor(fmod(cube.colors[0].w, 16384.0) * 0.5));
+                    {
+                        // The lamps around a model are folded into its six-sided light; what
+                        // one side has over its opposite says where they are and how strong.
+                        float3 grey = float3(0.299, 0.587, 0.114);
+                        float3 over0 = cube.colors[0].rgb - cube.colors[1].rgb;
+                        float3 over1 = cube.colors[2].rgb - cube.colors[3].rgb;
+                        float3 over2 = cube.colors[4].rgb - cube.colors[5].rgb;
+                        float3 lean = float3(dot(over0, grey), dot(over1, grey), dot(over2, grey));
+                        float pull = length(lean);
+                        float3 from = pull > 1e-5 ? lean / pull : float3(0.0, 0.0, 1.0);
+                        // The lamp has the colour of the side that faces it, and the strength
+                        // that side has over its opposite. Where the sky is seen the lean is
+                        // sky over ground, which is no lamp and glints on nothing in the game.
+                        float3 facing = from * from;
+                        float3 toward = facing.x * cube.colors[from.x < 0.0 ? 1 : 0].rgb
+                            + facing.y * cube.colors[from.y < 0.0 ? 3 : 2].rgb
+                            + facing.z * cube.colors[from.z < 0.0 ? 5 : 4].rgb;
+                        output.keyColor = cube.colors[0].w >= 16384.0 ? float3(0.0, 0.0, 0.0)
+                            : toward * (pull / max(dot(toward, grey), 1e-4));
+                        output.shine = float4(float3(-from.x, from.z, -from.y) * pull, fmod(cube.colors[0].w, 2.0));
+                    }
                     output.vertexLight = ambient + sun;
+                    if (!dynamicInstance && cube.colors[1].w > 0.5) {
+                        // The map's baked vertex light for this prop: rows of packed colours
+                        // behind the cubes, stored as the engine reads them (gamma, half scale).
+                        uint row = uint(cube.colors[1].w) - 1u;
+                        uint packed = uint(propAmbient[row + vertexId / 24u].colors[(vertexId % 24u) / 4u][vertexId % 4u]);
+                        float3 stored = float3(packed & 255u, (packed >> 8) & 255u, (packed >> 16) & 255u) / 255.0;
+                        // Baked without the lamps that have a light style: such a prop's cube
+                        // holds those lamps' light alone, as lit as their styles are now.
+                        output.vertexLight = pow(stored * 2.0, 2.2) + ambient;
+                    }
                     } else {
                         output.vertexLight = float3(1.0,1.0,1.0);
                     }
@@ -3968,33 +5327,32 @@ private:
                 return output;
             }
         )";
-        const char* pixel_source = R"(
-            cbuffer Camera : register(b0) {
-                row_major float4x4 viewProjection;
-                float4 forward;
-                float4 right;
-                float4 up;
-                float4 topColor;
-                float4 bottomColor;
-                float4 skySunDirection;
-                float4 skySunColor;
-                float4 lightDirection;
-                float4 lightColor;
-                float4 fogColor;
-                float4 fogColor2;
-                float4 fogDirection;
-                float4 fogParams;
-                float4 eyePosition;
-                float4 waterParameters;
-                float4 waterClipPlane;
-            };            cbuffer Draw : register(b1) {
+        const std::string pixel_source = std::string(SceneShaderCommon) + R"(
+            cbuffer Draw : register(b1) {
                 uint instanceBase;
                 uint useInstances;
                 uint alphaMode;
                 float alphaRef;
                 uint materialFlags;
                 uint baseVertex;
+                uint materialColor;  // $color2 as 0x01RRGGBB, 0 for none
+                uint envmap;         // see WorldMaterialTexture::envmap
+                uint envmapTint;
+                uint detail;         // see WorldMaterialTexture::detail
+                float phongExponent; // ShineConstants
+                float phongBoost;
+                float3 phongRanges;
+                uint shineFlags;
+                float3 phongTint;
+                float envFresnel;
+                float3 paintFix;
+                uint shinePad;
             };
+            // The map's cubemaps, 341 to an array.
+            TextureCubeArray cubemaps0 : register(t15);
+            TextureCubeArray cubemaps1 : register(t16);
+            TextureCubeArray cubemaps2 : register(t17);
+            TextureCubeArray cubemaps3 : register(t18);
             Texture2D diffuseTexture : register(t3);
             Texture2D diffuseTexture2 : register(t4);
             Texture2D blendModulate : register(t5);
@@ -4008,11 +5366,43 @@ private:
                         float blend : TEXCOORD1, float3 extra : TEXCOORD2,
                         float3 vertexLight : TEXCOORD3,
                         float3 eyeDelta : TEXCOORD4,
-                        float3 tint : TEXCOORD5) : SV_TARGET {
+                        float3 tint : TEXCOORD5,
+                        nointerpolation float4 outline : TEXCOORD6,
+                        float4 mirror : TEXCOORD7,
+                        float4 shine : TEXCOORD8,
+                        float3 keyColor : TEXCOORD9) : SV_TARGET {
+                // Per-instance colours are authored for display; shading works in linear light.
+                tint = SrgbToLinear(tint);
                 float4 color = diffuseTexture.Sample(diffuseSampler, uv);
+                float baseAlpha = color.a;
+                if ((detail & 15u) != 0u) {
+                    // $detail: a second texture over the first, as Source's TextureCombine
+                    // mixes them. Both are read as linear light, as the game reads them in
+                    // every way but the doubled multiply, whose numbers are the stored ones.
+                    float4 over = diffuseTexture2.Sample(diffuseSampler, uv * (float(detail >> 12) / 1024.0));
+                    float much = float((detail >> 4) & 255u) / 127.0;
+                    uint way = (detail & 15u) - 1u;
+                    if (way == 0u) color.rgb *= lerp(float3(1.0, 1.0, 1.0), 2.0 * LinearToSrgb(over.rgb), much);
+                    else if (way == 1u) color.rgb += much * over.rgb;
+                    else if (way == 2u) color.rgb = lerp(color.rgb, over.rgb, much * over.a);
+                    else if (way == 3u) color = lerp(color, over, much);
+                    else if (way == 4u) color.rgb = lerp(color.rgb, over.rgb, much * (1.0 - color.a));
+                    else if (way == 8u) color = lerp(color, color * over, much);
+                }
+                // How the surface and its texture lie on the screen, for the reflections below.
+                float3 acrossPlace = ddx(eyeDelta), downPlace = ddy(eyeDelta);
+                float2 acrossUv = ddx(uv), downUv = ddy(uv);
+                // $color2: the material's own colour over its texture, authored for display.
+                float3 materialTint = float3(1.0, 1.0, 1.0);
+                if (materialColor != 0u) {
+                    materialTint = SrgbToLinear(float3((materialColor >> 16) & 255u,
+                        (materialColor >> 8) & 255u, materialColor & 255u) / 255.0);
+                }
                 if ((materialFlags & 16u) != 0) {
-                    // $blendtintbybasealpha: the base alpha says how much the colour tints.
-                    color.rgb *= lerp(float3(1.0, 1.0, 1.0), tint, color.a);
+                    // $blendtintbybasealpha: the base alpha says how much the colours tint.
+                    color.rgb *= lerp(float3(1.0, 1.0, 1.0), tint * materialTint, color.a);
+                } else {
+                    color.rgb *= materialTint;
                 }
                 if ((materialFlags & 32u) != 0) {
                     // Vehicle paint: the shared white body texture takes the car's colour.
@@ -4032,18 +5422,122 @@ private:
                     }
                     color = lerp(color, diffuseTexture2.Sample(diffuseSampler, uv), factor);
                 }
-                // Light is linear and textures are gamma encoded, so lighting in
-                // linear space and re-encoding scales the texture by light^(1/2.2).
+                float3 albedo = color.rgb;
+                // Textures are sampled as linear light (sRGB views), so lighting multiplies.
                 float3 light = float3(1.0,1.0,1.0);
                 [branch] if ((uint(lightColor.w) & 1u) == 0u) {
-                    light = vertexLight;
-                    if (useInstances == 0) {
+                    light = (materialFlags & 512u) != 0u ? float3(1.0,1.0,1.0) * duskColor.w : vertexLight;
+                    // The world, and the brush entities drawn as props: their third number
+                    // is 2 where the first two are a place in the lightmap atlas.
+                    if (useInstances == 0 || extra.z > 1.5) {
                         light = extra.x < 0.0 ? float3(1.0,1.0,1.0)
                             : lightmapTexture.Sample(lightmapSampler, extra.xy).rgb;
                     }
                     // The scope render target already contains the scene's lighting.
                     if ((materialFlags & 64u) == 0)
-                        color.rgb *= pow(max(light, 0.0), 1.0 / 2.2);
+                        color.rgb *= max(light, 0.0);
+                }
+)" R"(
+                if ((uint(lightColor.w) & 1u) == 0u && (materialFlags & 588u) == 0u
+                    && movingLights.x + movingLights.y > 0.5) {
+                    // Headlights, placed lamps and the pools that tail and flashing lamps throw.
+                    float3 plane = normalize(cross(acrossPlace, downPlace));
+                    if (dot(plane, eyeDelta) > 0.0) plane = -plane;
+                    bool model = !(useInstances == 0 || extra.z > 1.5);
+                    float3 facing = model && dot(mirror.xyz, mirror.xyz) > 0.25 ? normalize(mirror.xyz) : plane;
+                    color.rgb += albedo * MovingLight(eyePosition.xyz + eyeDelta, facing, !model);
+                }
+)" R"(
+                // A model's material names no cubemap: it mirrors the one its model is nearest.
+                uint mirrorCube = envmap & 4095u;
+                if (mirrorCube == 4095u) mirrorCube = uint(mirror.w + 0.5);
+                bool shiny = (shineFlags & 1u) != 0u && dot(mirror.xyz, mirror.xyz) > 0.25;
+                if ((mirrorCube != 0u || shiny) && (materialFlags & 12u) == 0u && (uint(lightColor.w) & 3u) == 0u) {
+                    // $envmap: the surface mirrors what the nearest env_cubemap saw, by the
+                    // amount its mask gives, as lightmappedgeneric does.
+                    float3 toEye = normalize(-eyeDelta);
+                    float3 face = normalize(cross(acrossPlace, downPlace));
+                    float3 normal = dot(face, toEye) < 0.0 ? -face : face;
+                    if (dot(mirror.xyz, mirror.xyz) > 0.25) {
+                        // A model's smooth normal, on the side of the face that is seen.
+                        float3 smooth = normalize(mirror.xyz);
+                        normal = dot(smooth, normal) < 0.0 ? -smooth : smooth;
+                    }
+                    float3 amount = float3(1.0, 1.0, 1.0);
+                    uint from = (envmap >> 12) & 3u;
+                    if (from == 1u) amount = 1.0 - baseAlpha;
+                    float bumpAlpha = 1.0;
+                    if (from >= 2u || (envmap & 0x4000u) != 0u) {
+                        float4 side = blendModulate.SampleGrad(diffuseSampler, uv, acrossUv, downUv);
+                        if ((envmap & 0x4000u) != 0u) bumpAlpha = side.a;
+                        if (from == 2u) amount = side.a;
+                        if (from == 3u) amount = side.rgb;
+                        if ((envmap & 0x4000u) != 0u) {
+                            // The bump map tilts the mirror: its red runs along the texture,
+                            // its green down it, its blue out of the surface.
+                            float3 downAcross = cross(downPlace, face), acrossDown = cross(face, acrossPlace);
+                            float3 along = downAcross * acrossUv.x + acrossDown * downUv.x;
+                            float3 down = downAcross * acrossUv.y + acrossDown * downUv.y;
+                            float size = rsqrt(max(max(dot(along, along), dot(down, down)), 1e-20));
+                            float3 bump = side.xyz * 2.0 - 1.0;
+                            // A self-shadowed one holds the light from Source's three bump
+                            // directions; their sum weighted by it is the normal.
+                            if ((envmap & 0x8000u) != 0u)
+                                bump = side.x * float3(0.81649658, 0.0, 0.57735027)
+                                    + side.y * float3(-0.40824829, 0.70710678, 0.57735027)
+                                    + side.z * float3(-0.40824829, -0.70710678, 0.57735027);
+                            normal = normalize(along * size * bump.x + down * size * bump.y + normal * bump.z);
+                        }
+                    }
+                    float3 ray = reflect(-toEye, normal);
+                    // $phongfresnelranges: how much shows face on, between, and edge on.
+                    float edge = saturate(1.0 - dot(normal, toEye));
+                    edge *= edge;
+                    float ranged = edge > 0.5 ? lerp(phongRanges.y, phongRanges.z, 2.0 * edge - 1.0)
+                                              : lerp(phongRanges.x, phongRanges.y, 2.0 * edge);
+                    // A car's paint tints its shine by the car's colour, as the game's script does.
+                    float3 paint = LinearToSrgb(tint);
+                    if (mirrorCube != 0u) {
+                    // Cubemaps are in the map's own axes; the renderer's are (-x, z, -y) of them.
+                    uint cube = mirrorCube - 1u;
+                    float4 look = float4(-ray.x, -ray.z, ray.y, float(cube % 341u));
+                    float3 seen = float3(0.0, 0.0, 0.0);
+                    if (cube < 341u) seen = cubemaps0.SampleLevel(diffuseSampler, look, 0).rgb;
+                    else if (cube < 682u) seen = cubemaps1.SampleLevel(diffuseSampler, look, 0).rgb;
+                    else if (cube < 1023u) seen = cubemaps2.SampleLevel(diffuseSampler, look, 0).rgb;
+                    else seen = cubemaps3.SampleLevel(diffuseSampler, look, 0).rgb;
+                    float straight = float((envmap >> 16) & 255u) / 255.0;
+                    float fresnel = pow(1.0 - saturate(dot(normal, toEye)), 5.0) * (1.0 - straight) + straight;
+                    float3 mirrorTint = float3(envmapTint & 1023u, (envmapTint >> 10) & 1023u, (envmapTint >> 20) & 1023u) / 255.0;
+                    if (shiny) {
+                        // The $phong shader masks its reflection by the bump map's alpha (or
+                        // the base's), and by the ranges as far as $envmapfresnel says.
+                        float kept = (shineFlags & 16u) != 0u ? baseAlpha : bumpAlpha;
+                        amount = float3(kept, kept, kept);
+                        fresnel = lerp(1.0, ranged, envFresnel);
+                        if ((shineFlags & 8u) != 0u) mirrorTint = paint * paintFix.x + paintFix.y;
+                    }
+                    float3 mirrored = max(seen, 0.0) * amount * fresnel * mirrorTint;
+                    mirrored = lerp(mirrored, mirrored * mirrored, float((envmap >> 24) & 15u) / 15.0);
+                    float grey = dot(mirrored, float3(0.299, 0.587, 0.114));
+                    mirrored = lerp(float3(grey, grey, grey), mirrored, float(envmap >> 28) / 15.0);
+                    color.rgb += mirrored;
+                    }
+                    if (shiny) {
+                        // $phong: each light glints where the surface mirrors it to the eye.
+                        float mask = (shineFlags & 4u) != 0u ? baseAlpha : bumpAlpha;
+                        float3 toSun = -lightDirection.xyz;
+                        float3 glint = lightColor.rgb * shine.w * pow(saturate(dot(ray, toSun)), phongExponent)
+                            * saturate(dot(normal, toSun));
+                        float pull = length(shine.xyz);
+                        if (pull > 1e-4) {
+                            float3 toKey = shine.xyz / pull;
+                            glint += keyColor * pow(saturate(dot(ray, toKey)), phongExponent) * saturate(dot(normal, toKey));
+                        }
+                        float3 glintTint = (shineFlags & 8u) != 0u ? paint * paintFix.z + paintFix.z + paint : phongTint;
+                        if ((shineFlags & 2u) != 0u) glintTint *= albedo;
+                        color.rgb += min(glint * ranged * mask * phongBoost * glintTint, 16.0);
+                    }
                 }
                 if ((materialFlags & 128u) != 0u && eyePosition.w < 0.5) clip(-1);
                 if ((materialFlags & 4) != 0) {
@@ -4069,9 +5563,11 @@ private:
                     float fresnel = 0.025 + 0.975*pow(1-cosine,5);
                     if ((uint(lightColor.w) & 2u) != 0u) fresnel = 0;
                     float3 reflectedRay = reflect(-toEye,normal);
-                    float3 reflection = lerp(bottomColor.rgb,topColor.rgb,
-                        pow(saturate(reflectedRay.y),max(skySunColor.w,0.01)));
-                    float3 transmission = float3(0.055,0.11,0.14);
+                    // The water's own colours are authored for display. They follow the sky's
+                    // brightness, so they sit in the same range as the lit scene around them.
+                    float3 reflection = SrgbToLinear(lerp(bottomColor.rgb,topColor.rgb,
+                        pow(saturate(reflectedRay.y),max(skySunColor.w,0.01))))*toneParams.z;
+                    float3 transmission = SrgbToLinear(float3(0.055,0.11,0.14))*toneParams.z;
                     float shoreline = 1;
                     if (waterParameters.z > 0.5 && !beneath) {
                         uint width,height;
@@ -4080,53 +5576,70 @@ private:
                         float viewZ = max(dot(eyeDelta,forward.xyz),1);
                         float farZ = waterParameters.w;
                         float background = waterDepth.SampleLevel(lightmapSampler,screenUV,0);
-                        float backgroundZ = farZ/max(farZ-background*(farZ-1),0.001);
+                        float backgroundZ = farZ/(background*(farZ-1)+1);
                         float thickness = max(backgroundZ-viewZ,0)*length(eyeDelta)/viewZ;
                         float depthBelow = thickness*abs(toEye.y);
                         shoreline = smoothstep(0,8,depthBelow);
                         // Distort only underwater pixels; foreground geometry must not smear into the water.
                         float2 refractUV = saturate(screenUV+slope*0.009*saturate(depthBelow/24));
                         float shiftedDepth = waterDepth.SampleLevel(lightmapSampler,refractUV,0);
-                        float shiftedZ = farZ/max(farZ-shiftedDepth*(farZ-1),0.001);
+                        float shiftedZ = farZ/(shiftedDepth*(farZ-1)+1);
                         if (shiftedZ < viewZ) refractUV = screenUV;
                         float3 bed = waterScene.SampleLevel(lightmapSampler,refractUV,0).rgb;
                         // Use the water column's depth for colour absorption. A
                         // long, shallow viewing ray must not turn thin water
                         // into an opaque fog sheet above the visible bed.
                         float3 absorption = exp(-depthBelow*float3(0.0020,0.0013,0.0010));
-                        transmission = bed*absorption+float3(0.055,0.105,0.13)*(1-absorption);
+                        transmission = bed*absorption
+                            +SrgbToLinear(float3(0.055,0.105,0.13))*toneParams.z*(1-absorption);
                         float2 reflectUV = saturate(screenUV+slope*0.025*saturate(1800/viewZ));
                         if (waterParameters.z > 1.5 && abs(world.y-waterParameters.x) <= 2.0)
                             reflection = waterReflection.SampleLevel(lightmapSampler,reflectUV,0).rgb;
+                        // $reflecttint (materialTint, here): how much of it the water gives back.
                         color = float4(lerp(waterScene.SampleLevel(lightmapSampler,screenUV,0).rgb,
-                            lerp(transmission,reflection,fresnel),shoreline),1);
+                            lerp(transmission,reflection*materialTint,fresnel),shoreline),1);
                     } else {
-                        color = float4(lerp(transmission,reflection,fresnel),0.82+0.18*fresnel);
+                        color = float4(lerp(transmission,reflection*materialTint,fresnel),0.82+0.18*fresnel);
                     }
                     float3 sunlight = normalize(-lightDirection.xyz+float3(0,0.00001,0));
                     float glint = pow(saturate(dot(normal,normalize(toEye+sunlight))),160);
                     if ((uint(lightColor.w) & 1u) == 0u)
-                        color.rgb += lightColor.rgb*glint*0.12*shoreline;
+                        color.rgb += lightColor.rgb*glint*0.2*shoreline;
                 } else if ((materialFlags & 8) != 0) {
                     // Privacy/frosted glass: the engine blurs what is behind it.
-                    color = float4(float3(0.82, 0.88, 0.92) * pow(max(light, 0.0), 1.0 / 2.2), 0.78);
+                    color = float4(SrgbToLinear(float3(0.82, 0.88, 0.92)) * max(light, 0.0), 0.78);
                 }
-                if (fogColor.w > 0.5) {
-                    // env sky_camera fog: linear in skybox units, capped at fogmaxdensity.
+                if (fogColor.w > 0.5 && (materialFlags & 512u) == 0u) {
+                    // env_fog_controller in the world, sky_camera fog in the 3D skybox: linear
+                    // with distance and capped at fogmaxdensity.
                     float distance = length(eyeDelta);
                     float amount = saturate((distance - fogParams.x) / (fogParams.y - fogParams.x))
                         * fogDirection.w;
-                    float3 tint = fogColor.rgb;
+                    float3 fog = fogColor.rgb;
                     if (fogColor2.w > 0.5) {
-                        tint = lerp(fogColor.rgb, fogColor2.rgb,
-                                    saturate(dot(eyeDelta / max(distance, 0.001), fogDirection.xyz)));
+                        // The primary colour looking along fogdir, the secondary looking away.
+                        fog = lerp(fogColor2.rgb, fogColor.rgb,
+                            0.5 * dot(eyeDelta / max(distance, 0.001), fogDirection.xyz) + 0.5);
                     }
-                    color.rgb = lerp(color.rgb, tint, amount);
+                    if (alphaMode == 3) {
+                        // Additive surfaces fade out in fog rather than adding its colour.
+                        color.rgb *= 1.0 - amount;
+                    } else {
+                        // A display colour, which the engine blends in after exposure.
+                        color.rgb = lerp(color.rgb, fog / max(toneParams.x, 0.0001), amount);
+                    }
                 }
+                // How far the cutout's edge is from this pixel, in pixels, as coverage.
+                float coverage = saturate((color.a - alphaRef) / max(fwidth(color.a), 0.0001) + 0.5);
                 if (alphaMode == 0) {
                     return float4(color.rgb, 1.0);
                 }
                 if (alphaMode == 1) {
+                    if (toneParams.w > 0.5) {
+                        // Multisampled: the edge is antialiased through alpha-to-coverage.
+                        clip(coverage - 0.01);
+                        return float4(color.rgb, coverage);
+                    }
                     clip(color.a - alphaRef);
                     return float4(color.rgb, 1.0);
                 }
@@ -4134,11 +5647,12 @@ private:
             }
         )";
         section.next("pipe:shaders");
-        const auto vertex_shader = compile_shader(vertex_source, "world_vs", "main", "vs_5_0", "Compile world vertex shader");
-        const auto pixel_shader = compile_shader(pixel_source, "world_ps", "main", "ps_5_0", "Compile world pixel shader");
+        const auto vertex_shader = compile_shader(vertex_source.c_str(), "world_vs", "main", "vs_5_0", "Compile world vertex shader");
+        const auto pixel_shader = compile_shader(pixel_source.c_str(), "world_ps", "main", "ps_5_0", "Compile world pixel shader");
         ComPtr<ID3DBlob> errors;
 
         section.next("pipe:root_signature_and_pso");
+        if (!root_signature_) {
         D3D12_ROOT_SIGNATURE_DESC root_description{};
         D3D12_ROOT_PARAMETER camera_parameter{};
         camera_parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -4203,9 +5717,19 @@ private:
         water_parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         water_parameter.DescriptorTable.NumDescriptorRanges = 1;
         water_parameter.DescriptorTable.pDescriptorRanges = &water_range;
-        D3D12_ROOT_PARAMETER parameters[5]{
-            camera_parameter, texture_parameter, transform_parameter, draw_parameter, water_parameter};
-        root_description.NumParameters = 5;
+        D3D12_DESCRIPTOR_RANGE cubemap_range{};
+        cubemap_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        cubemap_range.NumDescriptors = CubemapArrays;
+        cubemap_range.BaseShaderRegister = 15;
+        D3D12_ROOT_PARAMETER cubemap_parameter{};
+        cubemap_parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        cubemap_parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        cubemap_parameter.DescriptorTable.NumDescriptorRanges = 1;
+        cubemap_parameter.DescriptorTable.pDescriptorRanges = &cubemap_range;
+        D3D12_ROOT_PARAMETER parameters[6]{
+            camera_parameter, texture_parameter, transform_parameter, draw_parameter, water_parameter,
+            cubemap_parameter};
+        root_description.NumParameters = 6;
         root_description.pParameters = parameters;
         root_description.NumStaticSamplers = 2;
         root_description.pStaticSamplers = samplers;
@@ -4220,6 +5744,7 @@ private:
                           0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                           IID_PPV_ARGS(&root_signature_)),
                       "Create world root signature");
+        }
 
         const D3D12_INPUT_ELEMENT_DESC input[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
@@ -4240,18 +5765,21 @@ private:
         pipeline.RasterizerState.DepthClipEnable = TRUE;
         pipeline.DepthStencilState.DepthEnable = TRUE;
         pipeline.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-        pipeline.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        pipeline.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
         pipeline.DSVFormat = DXGI_FORMAT_D32_FLOAT;
         pipeline.BlendState.RenderTarget[0].RenderTargetWriteMask =
             D3D12_COLOR_WRITE_ENABLE_ALL;
         pipeline.SampleMask = UINT_MAX;
         pipeline.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         pipeline.NumRenderTargets = 1;
-        pipeline.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-        pipeline.SampleDesc.Count = 1;
+        pipeline.RTVFormats[0] = SceneFormat;
+        pipeline.SampleDesc.Count = samples_;
+        // Cutout materials share this pass: with multisampling their edges are coverage.
+        pipeline.BlendState.AlphaToCoverageEnable = samples_ > 1;
         check_hresult(device_->CreateGraphicsPipelineState(
                           &pipeline, IID_PPV_ARGS(&pipeline_state_)),
                       "Create world pipeline state");
+        pipeline.BlendState.AlphaToCoverageEnable = FALSE;
         // Translucent and additive passes: depth-tested, no depth writes.
         pipeline.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
         auto& blend = pipeline.BlendState.RenderTarget[0];
@@ -4286,22 +5814,13 @@ private:
         if (sky_paint_) {
             create_sky_pipeline();
         }
-        section.next("pipe:prop_buffers");
-        create_prop_buffers(materials, prop_data);
-        end_static_uploads();
-        section.next("pipe:views");
-        write_outline_view();
-        write_scope_view();
-        write_water_views();
+        section.next("pipe:post_pipelines");
+        create_post_pipelines();
     }
 
     void create_effect_pipelines(D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline) {
-        const char* source = R"(
+        const std::string source = std::string(SceneShaderCommon) + R"(
             cbuffer Flash : register(b1) { float screenOpacity; };
-            cbuffer Camera : register(b0) {
-                row_major float4x4 viewProjection;
-                float4 forward; float4 right; float4 up;
-            };
             Texture2D baseTexture : register(t3);
             SamplerState baseSampler : register(s0);
             struct Vertex { float3 position : POSITION; float2 uv : TEXCOORD0; float opacity : TEXCOORD1; float radius : TEXCOORD2; float3 color : COLOR0; };
@@ -4314,25 +5833,31 @@ private:
                 p.uv = v.uv; p.opacity = v.opacity; p.color = v.color;
                 return p;
             }
+            // Light added by a glowing sprite. Adding in linear light is dimmer than the display
+            // values these were tuned with, and their cores are meant to be brighter than white.
+            static const float GlowScale = 2.5;
             float4 decal(Pixel p) : SV_TARGET {
                 float4 color = baseTexture.Sample(baseSampler,clamp(p.uv,0.001,0.999));
-                return float4(lerp(float3(0.5,0.5,0.5),color.rgb,saturate(p.opacity)),1);
+                // Decals modulate what is under them (dest * src * 2) in display values; the
+                // same darkening of linear light is that factor raised to 2.2.
+                float3 modulate = lerp(float3(0.5,0.5,0.5),LinearToSrgb(color.rgb),saturate(p.opacity));
+                return float4(0.5*pow(2.0*modulate,2.2),1);
             }
             float4 flash(Pixel p) : SV_TARGET {
                 float4 color = baseTexture.Sample(baseSampler,clamp(p.uv,0.001,0.999));
-                return float4(color.rgb*p.color,color.a*saturate(p.opacity));
+                return float4(color.rgb*SrgbToLinear(p.color)*GlowScale,color.a*saturate(p.opacity));
             }
             float4 mist(Pixel p) : SV_TARGET {
                 float4 color = baseTexture.Sample(baseSampler,clamp(p.uv,0.001,0.999));
-                return float4(color.rgb * float3(0.24,0.008,0.004),color.a*saturate(p.opacity));
+                return float4(color.rgb * SrgbToLinear(float3(0.24,0.008,0.004)),color.a*saturate(p.opacity));
             }
             float4 smoke(Pixel p) : SV_TARGET {
                 float4 color = baseTexture.Sample(baseSampler,clamp(p.uv,0.001,0.999));
-                return float4(color.rgb*p.color,color.a*saturate(p.opacity));
+                return float4(color.rgb*SrgbToLinear(p.color),color.a*saturate(p.opacity));
             }
             float4 blast(Pixel p) : SV_TARGET {
                 float radius = length(p.uv * 2 - 1);
-                return float4(p.color, saturate(1 - radius) * saturate(p.opacity));
+                return float4(SrgbToLinear(p.color)*GlowScale, saturate(1 - radius) * saturate(p.opacity));
             }
             Pixel screen(uint id : SV_VertexID) {
                 Pixel p;
@@ -4344,7 +5869,7 @@ private:
             float4 white(Pixel p) : SV_TARGET { return float4(1,1,1,screenOpacity); }
         )";
         auto compile = [&](const char* entry, const char* target) {
-            return compile_shader(source, "combat_effects", entry, target, "Compile combat effect shader");
+            return compile_shader(source.c_str(), "combat_effects", entry, target, "Compile combat effect shader");
         };
         const auto vs = compile("vs","vs_5_0");
         const auto ps = compile("decal","ps_5_0");
@@ -4389,6 +5914,9 @@ private:
         pipeline.PS = {white->GetBufferPointer(),white->GetBufferSize()};
         pipeline.DepthStencilState.DepthEnable = FALSE;
         pipeline.DSVFormat = DXGI_FORMAT_UNKNOWN;
+        // Drawn over the finished frame, on the back buffer.
+        pipeline.RTVFormats[0] = BackBufferFormat;
+        pipeline.SampleDesc.Count = 1;
         check_hresult(device_->CreateGraphicsPipelineState(&pipeline,IID_PPV_ARGS(&white_screen_pipeline_)),
                       "Create PerpHeads WhiteScreen pipeline");
     }
@@ -4463,7 +5991,15 @@ private:
                 return float4(corner * 2.0 - 1.0, 0.0, 1.0);
             }
         )";
-        const char* composite_pixel = R"(
+        const std::string composite_pixel = std::string(SceneShaderCommon) + R"(
+            cbuffer Draw : register(b1) {
+                uint instanceBase;
+                uint useInstances;
+                uint alphaMode;
+                float alphaRef;  // the alpha written with the outline
+                uint materialFlags;
+                uint baseVertex;
+            };
             Texture2D outlineMask : register(t3);
             float4 main(float4 position : SV_POSITION) : SV_TARGET {
                 int2 pixel = int2(position.xy);
@@ -4478,23 +6014,25 @@ private:
                         float4 sample = outlineMask.Load(int3(pixel + int2(dx, dy), 0));
                         if (sample.a > 0.5) {
                             best = distance;
-                            color = sample.rgb;
+                            // A resolved multisample mask holds colour times coverage.
+                            color = sample.rgb / sample.a;
                         }
                     }
                 }
                 if (best >= 1000.0) discard;
-                return float4(color, 1.0);
+                return float4(DisplayToScene(color), alphaRef);
             }
         )";
         ComPtr<ID3DBlob> mask_shader;
         mask_shader = compile_shader(mask_source, "outline_mask_ps", "main", "ps_5_0", "Compile outline mask shader");
         const auto composite_vs = compile_shader(composite_vertex, "outline_vs", "main", "vs_5_0", "Compile outline vertex shader");
-        const auto composite_ps = compile_shader(composite_pixel, "outline_ps", "main", "ps_5_0", "Compile outline pixel shader");
+        const auto composite_ps = compile_shader(composite_pixel.c_str(), "outline_ps", "main", "ps_5_0", "Compile outline pixel shader");
         pipeline.PS = {mask_shader->GetBufferPointer(), mask_shader->GetBufferSize()};
+        pipeline.RTVFormats[0] = MaskFormat;
         pipeline.BlendState.RenderTarget[0].BlendEnable = FALSE;
         pipeline.DepthStencilState.DepthEnable = TRUE;
         pipeline.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-        pipeline.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        pipeline.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
         check_hresult(device_->CreateGraphicsPipelineState(
                           &pipeline, IID_PPV_ARGS(&outline_mask_pipeline_)),
                       "Create outline mask pipeline");
@@ -4515,43 +6053,16 @@ private:
         composite.SampleMask = UINT_MAX;
         composite.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         composite.NumRenderTargets = 1;
-        composite.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-        composite.SampleDesc.Count = 1;
+        composite.RTVFormats[0] = SceneFormat;
+        composite.SampleDesc.Count = samples_;
         check_hresult(device_->CreateGraphicsPipelineState(
                           &composite, IID_PPV_ARGS(&outline_composite_pipeline_)),
                       "Create outline composite pipeline");
     }
 
-    // The mask as t3 of a material-style table (all three slots, so the table is complete).
-    void write_outline_view() {
-        if (!outline_mask_ || !texture_heap_.get()) return;
-        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        view.Texture2D.MipLevels = 1;
-        for (UINT index = 0; index < MaterialSlotCount; ++index) {
-            device_->CreateShaderResourceView(outline_mask_.Get(), &view,
-                                              texture_heap_.cpu(outline_table_slot() + index));
-            if (scope_outline_mask_)
-                device_->CreateShaderResourceView(scope_outline_mask_.Get(), &view,
-                    texture_heap_.cpu(scope_outline_table_slot() + index));
-        }
-    }
-
     // Fullscreen gradient and sun from the map's env_skypaint.
     void create_sky_pipeline() {
-        const char* vertex_source = R"(
-            cbuffer Camera : register(b0) {
-                row_major float4x4 viewProjection;
-                float4 forward;
-                float4 right;
-                float4 up;
-                float4 topColor;
-                float4 bottomColor;
-                float4 sunDirection;
-                float4 sunColor;
-            };
+        const std::string vertex_source = std::string(SceneShaderCommon) + R"(
             struct Output {
                 float4 position : SV_POSITION;
                 float3 direction : TEXCOORD0;
@@ -4565,30 +6076,36 @@ private:
                 return output;
             }
         )";
-        const char* pixel_source = R"(
-            cbuffer Camera : register(b0) {
-                row_major float4x4 viewProjection;
-                float4 forward;
-                float4 right;
-                float4 up;
-                float4 topColor;
-                float4 bottomColor;
-                float4 sunDirection;
-                float4 sunColor;
-            };
+        const std::string pixel_source = std::string(SceneShaderCommon) + R"(
             float4 main(float4 position : SV_POSITION,
                         float3 direction : TEXCOORD0) : SV_TARGET {
                 float3 ray = normalize(direction);
-                float blend = pow(saturate(ray.y), max(sunColor.w, 0.01));
+                float blend = pow(saturate(ray.y), max(skySunColor.w, 0.01));
                 float3 sky = lerp(bottomColor.rgb, topColor.rgb, blend);
-                float alignment = dot(ray, sunDirection.xyz);
-                float disc = smoothstep(sunDirection.w - 0.0004, sunDirection.w + 0.0004, alignment);
+                float alignment = dot(ray, skySunDirection.xyz);
+                float disc = smoothstep(skySunDirection.w - 0.0004, skySunDirection.w + 0.0004, alignment);
                 float glow = pow(saturate(alignment), 200.0) * 0.35;
-                return float4(saturate(sky + sunColor.rgb * (disc + glow)), 1.0);
+                // The painted sky is authored as display colours. With HDR lighting it is scaled
+                // as the engine scales it (hdrscale), and the sun's disc is far brighter than white.
+                float3 color = SrgbToLinear(saturate(sky + skySunColor.rgb * (disc + glow))) * toneParams.z;
+                color += SrgbToLinear(skySunColor.rgb) * disc * 6.0 * toneParams.y;
+                // Dusk and dawn: a band of colour along the horizon.
+                color += duskColor.rgb * pow(1.0 - saturate(abs(ray.y)), 3.0);
+                if (gradeParams.z > 0.0 && ray.y > -0.05) {
+                    // Stars: one point in some of the cells of a grid over the sky.
+                    float3 at = ray * 190.0;
+                    float3 cell = floor(at);
+                    float chance = frac(sin(dot(cell, float3(12.9898, 78.233, 37.719))) * 43758.5453);
+                    float size = length(frac(at) - 0.5);
+                    float star = step(0.9965, chance) * smoothstep(0.22, 0.02, size);
+                    color += star * gradeParams.z * (0.4 + 0.6 * frac(chance * 977.0))
+                        * saturate(ray.y * 6.0 + 0.3);
+                }
+                return float4(color, 1.0);
             }
         )";
-        const auto vertex_shader = compile_shader(vertex_source, "sky_vs", "main", "vs_5_0", "Compile sky vertex shader");
-        const auto pixel_shader = compile_shader(pixel_source, "sky_ps", "main", "ps_5_0", "Compile sky pixel shader");
+        const auto vertex_shader = compile_shader(vertex_source.c_str(), "sky_vs", "main", "vs_5_0", "Compile sky vertex shader");
+        const auto pixel_shader = compile_shader(pixel_source.c_str(), "sky_ps", "main", "ps_5_0", "Compile sky pixel shader");
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
         pipeline.pRootSignature = root_signature_.Get();
         pipeline.VS = {vertex_shader->GetBufferPointer(), vertex_shader->GetBufferSize()};
@@ -4603,11 +6120,205 @@ private:
         pipeline.SampleMask = UINT_MAX;
         pipeline.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         pipeline.NumRenderTargets = 1;
-        pipeline.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-        pipeline.SampleDesc.Count = 1;
+        pipeline.RTVFormats[0] = SceneFormat;
+        pipeline.SampleDesc.Count = samples_;
         check_hresult(device_->CreateGraphicsPipelineState(
                           &pipeline, IID_PPV_ARGS(&sky_pipeline_state_)),
                       "Create sky pipeline state");
+    }
+
+    // The passes between the HDR scene and the window: the multisample resolve, the small
+    // brightness image the exposure is measured from, bloom, and the tonemap that writes the
+    // back buffer. None depends on the anti-aliasing setting, so they are made once.
+    void create_post_pipelines() {
+        if (tonemap_pipeline_) return;
+        const std::string source = std::string(SceneShaderCommon) + R"(
+            // x: exposure, y: bloom strength, z: 1 for the HDR display curve.
+            cbuffer Post : register(b1) { float4 post; float2 postTexel; };
+            Texture2D sourceTexture : register(t3);
+            Texture2D bloomTexture : register(t4);
+            SamplerState linearClamp : register(s1);
+            struct Screen { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
+            Screen screen(uint id : SV_VertexID) {
+                float2 corner = float2((id << 1) & 2, id & 2);
+                Screen output;
+                output.position = float4(corner * 2.0 - 1.0, 0.0, 1.0);
+                output.uv = float2(corner.x, 1.0 - corner.y);
+                return output;
+            }
+            // No negative, undefined or runaway values past this point.
+            float3 Clean(float3 c) { return min(max(c, 0.0), 4096.0); }
+            float3 Tap(float2 uv) { return Clean(sourceTexture.SampleLevel(linearClamp, uv, 0).rgb); }
+
+            // Scene brightness in a small image: each texel averages a grid of taps over the
+            // part of the frame it covers. postTexel is one texel of it, in UV.
+            float4 luminance(Screen input) : SV_TARGET {
+                float sum = 0.0;
+                for (int y = 0; y < 4; ++y) {
+                    for (int x = 0; x < 4; ++x) {
+                        float2 at = input.uv + ((float2(x, y) + 0.5) / 4.0 - 0.5) * postTexel;
+                        sum += dot(Tap(at), float3(0.2126, 0.7152, 0.0722));
+                    }
+                }
+                return float4(sum / 16.0, 0.0, 0.0, 1.0);
+            }
+
+            // What blooms, as in the engine: colour weighted by its own shown brightness raised
+            // to 2.2 (r_bloomtintexponent), so only what is near or above white glows.
+            float3 BloomSource(float3 scene) {
+                float3 shown = min(scene * post.x, 8.0);
+                return shown * pow(saturate(dot(shown, float3(0.3, 0.59, 0.11))), 2.2);
+            }
+            float2 SourceTexel() {
+                float2 size;
+                sourceTexture.GetDimensions(size.x, size.y);
+                return 1.0 / size;
+            }
+            // The four by four block of the scene around this half-size pixel, as four two by two
+            // averages. Overlay pixels (negative alpha: the player outlines) are not part of the
+            // lit scene and never glow.
+            float4 bloom_prefilter(Screen input) : SV_TARGET {
+                uint width, height;
+                sourceTexture.GetDimensions(width, height);
+                int2 last = int2(width, height) - 1;
+                int2 corner = int2(input.uv * float2(width, height)) - 2;
+                float3 sum = float3(0.0, 0.0, 0.0);
+                for (int block = 0; block < 4; ++block) {
+                    int2 first = corner + int2(block & 1, block >> 1) * 2;
+                    float3 lit = float3(0.0, 0.0, 0.0);
+                    float count = 0.0;
+                    for (int index = 0; index < 4; ++index) {
+                        float4 texel = sourceTexture.Load(
+                            int3(clamp(first + int2(index & 1, index >> 1), int2(0, 0), last), 0));
+                        if (texel.a < 0.0) continue;
+                        lit += Clean(texel.rgb);
+                        count += 1.0;
+                    }
+                    if (count > 0.0) sum += BloomSource(lit / count) * count * 0.25;
+                }
+                return float4(sum * 0.25, 1.0);
+            }
+            float4 bloom_down(Screen input) : SV_TARGET {
+                float2 texel = SourceTexel();
+                float3 sum = Tap(input.uv + texel * float2(-1.0, -1.0))
+                    + Tap(input.uv + texel * float2(1.0, -1.0))
+                    + Tap(input.uv + texel * float2(-1.0, 1.0))
+                    + Tap(input.uv + texel * float2(1.0, 1.0));
+                return float4(sum * 0.25, 1.0);
+            }
+            // A 3x3 tent of the smaller level, blended over the level it is drawn into: each
+            // level keeps part of its own detail and takes the rest from the wider glow.
+            float4 bloom_up(Screen input) : SV_TARGET {
+                float2 texel = SourceTexel();
+                float3 sum = Tap(input.uv) * 4.0;
+                sum += (Tap(input.uv + texel * float2(-1.0, 0.0)) + Tap(input.uv + texel * float2(1.0, 0.0))
+                    + Tap(input.uv + texel * float2(0.0, -1.0)) + Tap(input.uv + texel * float2(0.0, 1.0))) * 2.0;
+                sum += Tap(input.uv + texel * float2(-1.0, -1.0)) + Tap(input.uv + texel * float2(1.0, -1.0))
+                    + Tap(input.uv + texel * float2(-1.0, 1.0)) + Tap(input.uv + texel * float2(1.0, 1.0));
+                return float4(sum / 16.0, 0.6);
+            }
+
+            uint Hash(uint x) {
+                x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+                return x;
+            }
+            float Noise(uint2 pixel, uint salt) {
+                return float(Hash(pixel.x + Hash(pixel.y + salt)) & 0xFFFFFFu) / 16777216.0;
+            }
+            float4 tonemap(Screen input) : SV_TARGET {
+                float4 texel = sourceTexture.Load(int3(input.position.xy, 0));
+                // A player outline (negative alpha) is shown exactly as authored: no glow from
+                // the scene around it and no noise.
+                float lit = texel.a < 0.0 ? 0.0 : 1.0;
+                float3 color = Clean(texel.rgb) * post.x
+                    + Clean(bloomTexture.SampleLevel(linearClamp, input.uv, 0).rgb) * post.y * lit;
+                color = post.z > 0.5 ? ToneCurve(color) : saturate(color);
+                float3 encoded = LinearToSrgb(color);
+                if (gradeParams.y > 0.5 && lit > 0.5) {
+                    // The script's screen colours for the time of day (GMod's colour modify).
+                    encoded = (encoded + gradeAdd.rgb) * gradeMul.rgb;
+                    encoded = (encoded - 0.5) * gradeMul.w + 0.5 + gradeAdd.w;
+                    float grey = dot(encoded, float3(0.3, 0.59, 0.11));
+                    encoded = saturate(lerp(float3(grey, grey, grey), encoded, gradeParams.x));
+                }
+                // One 8-bit step of triangular noise, fixed per pixel: gradients in the dark and
+                // in the sky no longer show as bands.
+                uint2 pixel = uint2(input.position.xy);
+                encoded += (Noise(pixel, 0x9e3779b9u) + Noise(pixel, 0x85ebca6bu) - 1.0) / 255.0 * lit;
+                return float4(encoded, 1.0);
+            }
+        )";
+        // Multisampled inputs. A sample is weighted by how bright it will be shown, so one very
+        // bright sample cannot swamp an edge the way a plain average of HDR values lets it.
+        const char* resolve_source = R"(
+            cbuffer Post : register(b1) { float4 post; float2 postTexel; };
+            Texture2DMS<float4> sceneSamples : register(t3);
+            float4 main(float4 position : SV_POSITION) : SV_TARGET {
+                uint width, height, count;
+                sceneSamples.GetDimensions(width, height, count);
+                float3 sum = float3(0.0, 0.0, 0.0);
+                float total = 0.0;
+                float overlay = 0.0;
+                for (uint index = 0; index < count; ++index) {
+                    float4 texel = sceneSamples.Load(int2(position.xy), index);
+                    float3 color = min(max(texel.rgb, 0.0), 4096.0);
+                    float weight = 1.0 / (1.0 + max(color.r, max(color.g, color.b)) * post.x);
+                    sum += color * weight;
+                    total += weight;
+                    if (texel.a < 0.0) overlay += 1.0;
+                }
+                // Negative alpha marks an overlay pixel (a player outline): it stays negative
+                // where most of the pixel's samples carry the mark.
+                return float4(sum / max(total, 0.0001), 1.0 - 2.0 * overlay / float(count));
+            }
+        )";
+        // The first depth sample of each pixel, for the water's depth snapshot.
+        const char* depth_source = R"(
+            Texture2DMS<float> depthSamples : register(t3);
+            float4 main(float4 position : SV_POSITION) : SV_TARGET {
+                return float4(depthSamples.Load(int2(position.xy), 0), 0.0, 0.0, 1.0);
+            }
+        )";
+        const auto compile = [&](const char* entry) {
+            return compile_shader(source.c_str(), "post", entry, "ps_5_0", "Compile post-process shader");
+        };
+        const auto vertex_shader = compile_shader(source.c_str(), "post", "screen", "vs_5_0",
+                                                  "Compile post-process vertex shader");
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
+        pipeline.pRootSignature = root_signature_.Get();
+        pipeline.VS = {vertex_shader->GetBufferPointer(), vertex_shader->GetBufferSize()};
+        pipeline.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pipeline.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pipeline.RasterizerState.DepthClipEnable = TRUE;
+        pipeline.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pipeline.SampleMask = UINT_MAX;
+        pipeline.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pipeline.NumRenderTargets = 1;
+        pipeline.SampleDesc.Count = 1;
+        const auto create = [&](const ComPtr<ID3DBlob>& pixel_shader, DXGI_FORMAT format,
+                                ComPtr<ID3D12PipelineState>& state, const char* what) {
+            pipeline.PS = {pixel_shader->GetBufferPointer(), pixel_shader->GetBufferSize()};
+            pipeline.RTVFormats[0] = format;
+            check_hresult(device_->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(&state)), what);
+        };
+        create(compile_shader(resolve_source, "resolve_ps", "main", "ps_5_0", "Compile resolve shader"),
+               SceneFormat, resolve_pipeline_, "Create resolve pipeline");
+        create(compile_shader(depth_source, "depth_copy_ps", "main", "ps_5_0", "Compile depth copy shader"),
+               DXGI_FORMAT_R32_FLOAT, depth_copy_pipeline_, "Create depth copy pipeline");
+        create(compile("luminance"), DXGI_FORMAT_R32_FLOAT, luminance_pipeline_, "Create luminance pipeline");
+        create(compile("bloom_prefilter"), SceneFormat, bloom_prefilter_pipeline_, "Create bloom prefilter pipeline");
+        create(compile("bloom_down"), SceneFormat, bloom_down_pipeline_, "Create bloom downsample pipeline");
+        auto& blend = pipeline.BlendState.RenderTarget[0];
+        blend.BlendEnable = TRUE;
+        blend.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        blend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        blend.BlendOp = D3D12_BLEND_OP_ADD;
+        blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+        blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+        blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        create(compile("bloom_up"), SceneFormat, bloom_up_pipeline_, "Create bloom upsample pipeline");
+        blend.BlendEnable = FALSE;
+        create(compile("tonemap"), BackBufferFormat, tonemap_pipeline_, "Create tonemap pipeline");
     }
 
     // The prop geometry, transform, ambient and skin buffers. Called inside a static upload
@@ -4661,12 +6372,16 @@ private:
         if (!map_prop_vertex_buffer_ || !prop_transform_buffer_) prop_transform_buffer_ = create_static_buffer(
             prop_data.transforms.data(), transform_bytes,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        if (prop_data.ambient.size() != prop_data.transforms.size()) {
+        // The cubes, one a transform, and behind them the rows of baked vertex light.
+        if (prop_data.ambient.size() < prop_data.transforms.size()) {
             throw std::runtime_error("Static-prop ambient table does not match its transforms.");
         }
         if (!map_prop_vertex_buffer_ || !prop_ambient_buffer_) prop_ambient_buffer_ = create_static_buffer(
             prop_data.ambient.data(), prop_data.ambient.size() * sizeof(AmbientGpu),
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        // Whatever the buffer holds, the first frame writes the lights as they are now.
+        prop_switched_ambient_ = prop_data.switched_ambient;
+        uploaded_prop_light_styles_.reset();
 
         // Per-vertex skin data (t10). Scenes without skinned actors bind a
         // one-element placeholder the shader never reads.
@@ -4839,6 +6554,11 @@ private:
                 batch.alpha_mode = materials[material->second].alpha_mode;
                 batch.alpha_ref = materials[material->second].alpha_ref;
                 batch.material_flags = materials[material->second].material_flags;
+                batch.material_color = materials[material->second].color;
+                batch.envmap = materials[material->second].envmap;
+                batch.envmap_tint = materials[material->second].envmap_tint;
+                batch.detail = materials[material->second].detail;
+                batch.shine = materials[material->second].shine;
             }
             prop_batches_.push_back(std::move(batch));
         }
@@ -4876,7 +6596,7 @@ private:
         DXGI_SWAP_CHAIN_DESC1 description{};
         description.Width = width_;
         description.Height = height_;
-        description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        description.Format = BackBufferFormat;
         description.SampleDesc.Count = 1;
         description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         description.BufferCount = FrameCount;
@@ -4893,7 +6613,7 @@ private:
 
     void create_render_targets() {
         rtv_heap_.create(
-            device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, FrameCount + 4,
+            device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, RtvCount,
             D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
         dsv_heap_.create(
             device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 3,
@@ -4901,7 +6621,79 @@ private:
         create_size_dependent_targets();
     }
 
-    // Back buffers and the depth buffer, at the current width_ x height_.
+    ComPtr<ID3D12Resource> create_target(UINT width, UINT height, DXGI_FORMAT format, UINT samples,
+                                         D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
+                                         const D3D12_CLEAR_VALUE* clear, const char* what) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC description{};
+        description.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        description.Width = width;
+        description.Height = height;
+        description.DepthOrArraySize = 1;
+        description.MipLevels = 1;
+        description.Format = format;
+        description.SampleDesc.Count = samples;
+        description.Flags = flags;
+        ComPtr<ID3D12Resource> target;
+        check_hresult(device_->CreateCommittedResource(
+                          &heap, D3D12_HEAP_FLAG_NONE, &description, state, clear,
+                          IID_PPV_ARGS(&target)),
+                      what);
+        return target;
+    }
+
+    // One view of the scene: the single-sample HDR image it leaves behind, the multisampled
+    // target that image is resolved from when anti-aliasing is on (otherwise the image is drawn
+    // into directly), and the depth buffer.
+    void create_view_targets(UINT width, UINT height, ComPtr<ID3D12Resource>& multisampled,
+                             ComPtr<ID3D12Resource>& image, ComPtr<ID3D12Resource>& depth,
+                             UINT multisampled_rtv, UINT image_rtv, UINT dsv, const char* what) {
+        D3D12_CLEAR_VALUE color_clear{};
+        color_clear.Format = SceneFormat;
+        std::copy(SceneClear, SceneClear + 4, color_clear.Color);
+        image = create_target(width, height, SceneFormat, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &color_clear, what);
+        device_->CreateRenderTargetView(image.Get(), nullptr, rtv_heap_.cpu(image_rtv));
+        multisampled.Reset();
+        if (samples_ > 1) {
+            multisampled = create_target(width, height, SceneFormat, samples_,
+                                         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                         D3D12_RESOURCE_STATE_RENDER_TARGET, &color_clear, what);
+            device_->CreateRenderTargetView(multisampled.Get(), nullptr, rtv_heap_.cpu(multisampled_rtv));
+        }
+        D3D12_CLEAR_VALUE depth_clear{};
+        depth_clear.Format = DXGI_FORMAT_D32_FLOAT;
+        depth_clear.DepthStencil.Depth = 0.0f;
+        // Typeless, so the water pass can read the depth the scene was drawn with.
+        depth = create_target(width, height, DXGI_FORMAT_R32_TYPELESS, samples_,
+                              D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                              D3D12_RESOURCE_STATE_DEPTH_WRITE, &depth_clear, what);
+        D3D12_DEPTH_STENCIL_VIEW_DESC view{};
+        view.Format = DXGI_FORMAT_D32_FLOAT;
+        view.ViewDimension = samples_ > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+        device_->CreateDepthStencilView(depth.Get(), &view, dsv_heap_.cpu(dsv));
+    }
+
+    // An outline mask and, with anti-aliasing, the multisampled mask it is resolved from.
+    void create_mask_targets(UINT width, UINT height, ComPtr<ID3D12Resource>& multisampled,
+                             ComPtr<ID3D12Resource>& mask, UINT multisampled_rtv, UINT mask_rtv,
+                             const char* what) {
+        D3D12_CLEAR_VALUE clear{};
+        clear.Format = MaskFormat;
+        mask = create_target(width, height, MaskFormat, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clear, what);
+        device_->CreateRenderTargetView(mask.Get(), nullptr, rtv_heap_.cpu(mask_rtv));
+        multisampled.Reset();
+        if (samples_ > 1) {
+            multisampled = create_target(width, height, MaskFormat, samples_,
+                                         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                         D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, what);
+            device_->CreateRenderTargetView(multisampled.Get(), nullptr, rtv_heap_.cpu(multisampled_rtv));
+        }
+    }
+
+    // Everything sized by the window or shaped by the anti-aliasing setting.
     void create_size_dependent_targets() {
         for (UINT index = 0; index < FrameCount; ++index) {
             check_hresult(swap_chain_->GetBuffer(
@@ -4910,153 +6702,140 @@ private:
             device_->CreateRenderTargetView(
                 render_targets_[index].Get(), nullptr, rtv_heap_.cpu(index));
         }
-
-        D3D12_HEAP_PROPERTIES depth_heap{};
-        depth_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC depth_description{};
-        depth_description.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        depth_description.Width = width_;
-        depth_description.Height = height_;
-        depth_description.DepthOrArraySize = 1;
-        depth_description.MipLevels = 1;
-        depth_description.Format = DXGI_FORMAT_D32_FLOAT;
-        depth_description.SampleDesc.Count = 1;
-        depth_description.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-        D3D12_CLEAR_VALUE clear{};
-        clear.Format = DXGI_FORMAT_D32_FLOAT;
-        clear.DepthStencil.Depth = 1.0f;
-        check_hresult(device_->CreateCommittedResource(
-                          &depth_heap, D3D12_HEAP_FLAG_NONE, &depth_description,
-                          D3D12_RESOURCE_STATE_DEPTH_WRITE, &clear,
-                          IID_PPV_ARGS(&depth_buffer_)),
-                      "Create depth buffer");
-        D3D12_DEPTH_STENCIL_VIEW_DESC dsv_description{};
-        dsv_description.Format = DXGI_FORMAT_D32_FLOAT;
-        dsv_description.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-        device_->CreateDepthStencilView(
-            depth_buffer_.Get(), &dsv_description, dsv_heap_.cpu());
-
-        D3D12_RESOURCE_DESC mask_description = depth_description;
-        mask_description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        mask_description.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        D3D12_CLEAR_VALUE mask_clear{};
-        mask_clear.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        check_hresult(device_->CreateCommittedResource(
-                          &depth_heap, D3D12_HEAP_FLAG_NONE, &mask_description,
-                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &mask_clear,
-                          IID_PPV_ARGS(&outline_mask_)),
-                      "Create outline mask");
-        device_->CreateRenderTargetView(outline_mask_.Get(), nullptr, rtv_heap_.cpu(FrameCount));
-        write_outline_view();
-        auto lens_depth = depth_description;
-        lens_depth.Width = lens_depth.Height = 512;
-        check_hresult(device_->CreateCommittedResource(
-            &depth_heap,D3D12_HEAP_FLAG_NONE,&lens_depth,D3D12_RESOURCE_STATE_DEPTH_WRITE,
-            &clear,IID_PPV_ARGS(&scope_depth_)),"Create scope depth");
-        device_->CreateDepthStencilView(scope_depth_.Get(),&dsv_description,dsv_heap_.cpu(1));
-        auto lens = mask_description;
-        lens.Width = lens.Height = 512;
-        check_hresult(device_->CreateCommittedResource(
-            &depth_heap,D3D12_HEAP_FLAG_NONE,&lens,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            &mask_clear,IID_PPV_ARGS(&scope_color_)),"Create scope lens");
-        device_->CreateRenderTargetView(scope_color_.Get(),nullptr,rtv_heap_.cpu(FrameCount+1));
-        check_hresult(device_->CreateCommittedResource(
-            &depth_heap,D3D12_HEAP_FLAG_NONE,&lens,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            &mask_clear,IID_PPV_ARGS(&scope_outline_mask_)),"Create scope outline mask");
-        device_->CreateRenderTargetView(scope_outline_mask_.Get(),nullptr,rtv_heap_.cpu(FrameCount+2));
-        write_outline_view();
-        if (texture_heap_.get()) write_scope_view();
-        create_water_targets();
+        create_view_targets(width_, height_, scene_msaa_, scene_color_, depth_buffer_,
+                            RtvSceneMsaa, RtvScene, 0, "Create scene target");
+        create_mask_targets(width_, height_, outline_mask_msaa_, outline_mask_,
+                            RtvOutlineMaskMsaa, RtvOutlineMask, "Create outline mask");
+        create_view_targets(512, 512, scope_msaa_, scope_color_, scope_depth_,
+                            RtvScopeMsaa, RtvScope, 1, "Create scope lens");
+        create_mask_targets(512, 512, scope_outline_mask_msaa_, scope_outline_mask_,
+                            RtvScopeOutlineMaskMsaa, RtvScopeOutlineMask, "Create scope outline mask");
+        create_view_targets(std::max<UINT>(1, width_ / 2), std::max<UINT>(1, height_ / 2),
+                            water_reflection_msaa_, water_reflection_, water_reflection_depth_,
+                            RtvReflectionMsaa, RtvReflection, 2, "Create water reflection");
+        // Snapshots of the scene behind the water: what refracts, and how deep it lies. A
+        // multisampled depth buffer cannot be copied, so its snapshot is drawn instead.
+        water_scene_ = create_target(width_, height_, SceneFormat, 1, D3D12_RESOURCE_FLAG_NONE,
+                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                     "Create water refraction snapshot");
+        water_depth_ = create_target(width_, height_, DXGI_FORMAT_R32_TYPELESS, 1,
+                                     samples_ > 1 ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                                                  : D3D12_RESOURCE_FLAG_NONE,
+                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                     "Create water depth snapshot");
+        if (samples_ > 1) {
+            D3D12_RENDER_TARGET_VIEW_DESC view{};
+            view.Format = DXGI_FORMAT_R32_FLOAT;
+            view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            device_->CreateRenderTargetView(water_depth_.Get(), &view, rtv_heap_.cpu(RtvWaterDepth));
+        }
+        for (UINT level = 0; level < BloomLevels; ++level) {
+            bloom_[level] = create_target(std::max<UINT>(1, width_ >> (level + 1)),
+                                          std::max<UINT>(1, height_ >> (level + 1)), SceneFormat, 1,
+                                          D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                          "Create bloom level");
+            device_->CreateRenderTargetView(bloom_[level].Get(), nullptr, rtv_heap_.cpu(RtvBloom + level));
+        }
+        if (!luminance_) {
+            luminance_ = create_target(LuminanceWidth, LuminanceHeight, DXGI_FORMAT_R32_FLOAT, 1,
+                                       D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                       "Create luminance target");
+            device_->CreateRenderTargetView(luminance_.Get(), nullptr, rtv_heap_.cpu(RtvLuminance));
+            const auto description = luminance_->GetDesc();
+            UINT64 bytes = 0;
+            device_->GetCopyableFootprints(&description, 0, 1, 0, &luminance_footprint_, nullptr, nullptr, &bytes);
+            for (auto& readback : luminance_readback_) {
+                readback = gmod::dx12::create_buffer(device_.Get(), bytes, D3D12_HEAP_TYPE_READBACK,
+                                                     D3D12_RESOURCE_STATE_COPY_DEST);
+            }
+        }
+        write_target_views();
     }
 
-    void create_water_targets() {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC color{};
-        color.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        color.Width = std::max<UINT>(1, width_/2);
-        color.Height = std::max<UINT>(1, height_/2);
-        color.DepthOrArraySize = color.MipLevels = 1;
-        color.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        color.SampleDesc.Count = 1;
-        color.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        D3D12_CLEAR_VALUE clear{};
-        clear.Format = color.Format;
-        check_hresult(device_->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&color,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,&clear,IID_PPV_ARGS(&water_reflection_)),
-            "Create water reflection");
-        device_->CreateRenderTargetView(water_reflection_.Get(),nullptr,rtv_heap_.cpu(FrameCount+3));
-        auto depth = color;
-        depth.Format = DXGI_FORMAT_D32_FLOAT;
-        depth.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-        clear.Format = depth.Format;
-        clear.DepthStencil.Depth = 1;
-        check_hresult(device_->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&depth,
-            D3D12_RESOURCE_STATE_DEPTH_WRITE,&clear,IID_PPV_ARGS(&water_reflection_depth_)),
-            "Create water reflection depth");
-        device_->CreateDepthStencilView(water_reflection_depth_.Get(),nullptr,dsv_heap_.cpu(2));
-        color.Width = depth.Width = width_;
-        color.Height = depth.Height = height_;
-        color.Flags = depth.Flags = D3D12_RESOURCE_FLAG_NONE;
-        depth.Format = DXGI_FORMAT_R32_TYPELESS;
-        check_hresult(device_->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&color,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,nullptr,IID_PPV_ARGS(&water_scene_)),
-            "Create water refraction snapshot");
-        check_hresult(device_->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&depth,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,nullptr,IID_PPV_ARGS(&water_depth_)),
-            "Create water depth snapshot");
-        write_water_views();
+    // Shader views of the targets. A view a shader reads through a material-style table is
+    // written to all three of its slots, so the table is complete.
+    void write_target_views() {
+        if (!texture_heap_.get() || !scene_color_) return;
+        const auto write = [&](ID3D12Resource* resource, DXGI_FORMAT format, UINT slot,
+                               bool multisampled = false) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+            view.Format = format;
+            view.ViewDimension = multisampled ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D;
+            view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            if (!multisampled) view.Texture2D.MipLevels = 1;
+            device_->CreateShaderResourceView(resource, &view, texture_heap_.cpu(slot));
+        };
+        const auto table = [&](ID3D12Resource* resource, DXGI_FORMAT format, UINT first,
+                               bool multisampled = false) {
+            for (UINT index = 0; index < MaterialSlotCount; ++index) {
+                write(resource, format, first + index, multisampled);
+            }
+        };
+        table(outline_mask_.Get(), MaskFormat, outline_table_slot());
+        table(scope_outline_mask_.Get(), MaskFormat, scope_outline_table_slot());
+        table(scope_color_.Get(), SceneFormat, scope_table_slot());
+        write(water_reflection_.Get(), SceneFormat, water_table_slot());
+        write(water_scene_.Get(), SceneFormat, water_table_slot() + 1);
+        write(water_depth_.Get(), DXGI_FORMAT_R32_FLOAT, water_table_slot() + 2);
+        table(scene_color_.Get(), SceneFormat, post_table_slot(PostScene));
+        table(scene_color_.Get(), SceneFormat, post_table_slot(PostTonemap));
+        write(bloom_[0].Get(), SceneFormat, post_table_slot(PostTonemap) + 1);
+        if (samples_ > 1) {
+            table(scene_msaa_.Get(), SceneFormat, post_table_slot(PostSceneMsaa), true);
+            table(depth_buffer_.Get(), DXGI_FORMAT_R32_FLOAT, post_table_slot(PostDepthMsaa), true);
+        } else {
+            // Nothing reads these without anti-aliasing; they still hold valid views.
+            table(scene_color_.Get(), SceneFormat, post_table_slot(PostSceneMsaa));
+            table(scene_color_.Get(), SceneFormat, post_table_slot(PostDepthMsaa));
+        }
+        for (UINT level = 0; level < BloomLevels; ++level) {
+            table(bloom_[level].Get(), SceneFormat, post_table_slot(PostBloom + level));
+        }
     }
 
-    void write_water_views() {
-        if (!texture_heap_.get() || !water_reflection_) return;
-        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        view.Texture2D.MipLevels = 1;
-        device_->CreateShaderResourceView(water_reflection_.Get(),&view,texture_heap_.cpu(water_table_slot()));
-        device_->CreateShaderResourceView(water_scene_.Get(),&view,texture_heap_.cpu(water_table_slot()+1));
-        view.Format = DXGI_FORMAT_R32_FLOAT;
-        device_->CreateShaderResourceView(water_depth_.Get(),&view,texture_heap_.cpu(water_table_slot()+2));
-    }
-
-    void copy_water_background(UINT frame) {
+    // Snapshots the scene drawn so far (colour and depth) for the water to refract.
+    void copy_water_background() {
+        const bool multisampled = samples_ > 1;
         command_list_->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
         // Unbind the water SRVs before the copies, and restore them after transition.
         command_list_->SetGraphicsRootDescriptorTable(4,texture_heap_.gpu(0));
-        D3D12_RESOURCE_BARRIER barriers[4]{};
-        ID3D12Resource* resources[]{render_targets_[frame].Get(),depth_buffer_.Get(),water_scene_.Get(),water_depth_.Get()};
-        const D3D12_RESOURCE_STATES before[]{D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_DEPTH_WRITE,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
-        for (int i=0; i<4; ++i) {
-            barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            auto& transition = barriers[i].Transition;
-            transition.pResource = resources[i];
-            transition.StateBefore = before[i];
-            transition.StateAfter = i<2 ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST;
-            transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        constexpr auto shader_resource = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        if (multisampled) {
+            resolve_target(scene_msaa_.Get(), water_scene_.Get(), SceneFormat);
+            transition(depth_buffer_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, shader_resource);
+            transition(water_depth_.Get(), shader_resource, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            const auto depth_rtv = rtv_heap_.cpu(RtvWaterDepth);
+            command_list_->OMSetRenderTargets(1,&depth_rtv,FALSE,nullptr);
+            command_list_->SetPipelineState(depth_copy_pipeline_.Get());
+            command_list_->SetGraphicsRootDescriptorTable(1,texture_heap_.gpu(post_table_slot(PostDepthMsaa)));
+            command_list_->DrawInstanced(3,1,0,0);
+            transition(water_depth_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, shader_resource);
+            transition(depth_buffer_.Get(), shader_resource, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        } else {
+            D3D12_RESOURCE_BARRIER barriers[4]{};
+            ID3D12Resource* resources[]{scene_color_.Get(),depth_buffer_.Get(),water_scene_.Get(),water_depth_.Get()};
+            const D3D12_RESOURCE_STATES before[]{D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                shader_resource,shader_resource};
+            for (int i=0; i<4; ++i) {
+                barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                auto& change = barriers[i].Transition;
+                change.pResource = resources[i];
+                change.StateBefore = before[i];
+                change.StateAfter = i<2 ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST;
+                change.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            }
+            command_list_->ResourceBarrier(4,barriers);
+            command_list_->CopyResource(water_scene_.Get(),scene_color_.Get());
+            command_list_->CopyResource(water_depth_.Get(),depth_buffer_.Get());
+            for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
+            command_list_->ResourceBarrier(4,barriers);
         }
-        command_list_->ResourceBarrier(4,barriers);
-        command_list_->CopyResource(water_scene_.Get(),render_targets_[frame].Get());
-        command_list_->CopyResource(water_depth_.Get(),depth_buffer_.Get());
-        for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
-        command_list_->ResourceBarrier(4,barriers);
         command_list_->SetGraphicsRootDescriptorTable(4,texture_heap_.gpu(water_table_slot()));
-        const auto rtv = rtv_heap_.cpu(frame);
+        const auto rtv = rtv_heap_.cpu(multisampled ? RtvSceneMsaa : RtvScene);
         const auto dsv = dsv_heap_.cpu();
         command_list_->OMSetRenderTargets(1,&rtv,FALSE,&dsv);
-    }
-
-    void write_scope_view() {
-        if (!scope_color_) return;
-        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        view.Texture2D.MipLevels = 1;
-        for (UINT i = 0; i < MaterialSlotCount; ++i)
-            device_->CreateShaderResourceView(scope_color_.Get(),&view,texture_heap_.cpu(scope_table_slot()+i));
     }
 
     void create_frame_resources() {
@@ -5219,6 +6998,33 @@ private:
     std::optional<gmod::source::bsp::BspProbe> water_probe_;
     Matrix4 reflected_view_projection_, reflected_sky_projection_;
     ComPtr<ID3D12Resource> water_reflection_, water_reflection_depth_, water_scene_, water_depth_;
+    // Multisamples per pixel of the scene targets (1: no anti-aliasing), and the setting they
+    // were last chosen from.
+    UINT samples_ = 1;
+    int antialiasing_setting_ = 1;
+    // The single-sample HDR image of the main view, and the multisampled targets the three
+    // views and their outline masks are resolved from when anti-aliasing is on.
+    ComPtr<ID3D12Resource> scene_color_, scene_msaa_, scope_msaa_, water_reflection_msaa_;
+    ComPtr<ID3D12Resource> outline_mask_msaa_, scope_outline_mask_msaa_;
+    bool hdr_ = false;  // lit with the map's HDR lighting
+    gmod::source::bsp::ToneMap tone_map_{};
+    std::optional<gmod::source::bsp::WorldFog> world_fog_;
+    // What the scene's light is multiplied by to be shown.
+    float exposure_ = 1.0f;
+    float cloud_cover_ = 0.3f;
+    bool high_clouds_ = false;
+    bool exposure_measured_ = false;
+    std::chrono::steady_clock::time_point exposure_time_{};
+    // True for the frames a hidden render draws only to measure its exposure.
+    bool measuring_pass_ = false;
+    std::array<ComPtr<ID3D12Resource>, BloomLevels> bloom_;
+    ComPtr<ID3D12Resource> luminance_;
+    std::array<ComPtr<ID3D12Resource>, FrameCount> luminance_readback_;
+    std::array<bool, FrameCount> luminance_ready_{};
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT luminance_footprint_{};
+    ComPtr<ID3D12PipelineState> resolve_pipeline_, depth_copy_pipeline_, luminance_pipeline_;
+    ComPtr<ID3D12PipelineState> bloom_prefilter_pipeline_, bloom_down_pipeline_, bloom_up_pipeline_;
+    ComPtr<ID3D12PipelineState> tonemap_pipeline_;
     const std::chrono::steady_clock::time_point water_clock_ = std::chrono::steady_clock::now();
     ComPtr<ID3D12RootSignature> root_signature_;
     ComPtr<ID3D12PipelineState> pipeline_state_;
@@ -5226,12 +7032,27 @@ private:
     gmod::dx12::DescriptorHeap texture_heap_;
     std::vector<ComPtr<ID3D12Resource>> world_textures_;
     ComPtr<ID3D12Resource> lightmap_texture_;
+    std::array<ComPtr<ID3D12Resource>, CubemapArrays> cubemap_textures_;
+    std::shared_ptr<const std::vector<std::uint8_t>> cubemap_source_;
     std::shared_ptr<const gmod::source::bsp::StyledLightmaps> styled_lightmaps_;
     gmod::source::bsp::LightStyleWeights uploaded_light_styles_{}, desired_light_styles_{};
-    gmod::source::bsp::BankLightWeights desired_bank_weights_{};
+    std::array<float,32> light_switches_ = [] { std::array<float,32> none; none.fill(-1.0f); return none; }();
     std::array<ComPtr<ID3D12Resource>,FrameCount> lightmap_uploads_;
-    std::size_t bank_lightmap_uploads_=0;
+    std::size_t lightmap_style_uploads_=0;
+    std::size_t last_draws_ = 0;
+    std::uint64_t last_triangles_ = 0;
     ComPtr<ID3D12Resource> prop_ambient_buffer_;
+    std::vector<PropRenderData::SwitchedAmbient> prop_switched_ambient_;
+    static constexpr int NoCluster = -2;
+    std::optional<gmod::source::bsp::BspProbe> visibility_;
+    std::vector<std::uint32_t> prop_cluster_first_;
+    std::vector<int> prop_cluster_ids_;
+    std::vector<std::uint8_t> prop_hidden_, visible_clusters_;
+    int visibility_cluster_ = NoCluster;
+    bool visibility_known_ = false;    // the camera's cluster has a list of what it sees
+    bool visibility_believed_ = false; // and here that list can be trusted (update_prop_visibility)
+    std::optional<gmod::source::bsp::LightStyleWeights> uploaded_prop_light_styles_;
+    std::array<ComPtr<ID3D12Resource>,FrameCount> prop_ambient_uploads_;
     std::array<ComPtr<ID3D12Resource>, FrameCount> dynamic_transform_buffers_;
     std::array<ComPtr<ID3D12Resource>, FrameCount> dynamic_ambient_buffers_;
     ComPtr<ID3D12Resource> prop_skin_buffer_;
@@ -5294,6 +7115,7 @@ private:
     std::size_t texture_stream_full_frames_ = 0;
     std::size_t texture_stream_bytes_ = 0;
     ComPtr<ID3D12Resource> camera_buffer_;
+    std::array<float, 4 + MovingBeamCount * 16 + MovingLampCount * 12> moving_lights_{};
     std::uint8_t* camera_mapped_ = nullptr;
     Matrix4 view_projection_{};
     ComPtr<IDXGIAdapter3> adapter_;
@@ -5350,6 +7172,7 @@ private:
     Float3 sky_view_position_{};
     Matrix4 sky_view_projection_{};
     std::optional<gmod::source::bsp::SkyPaint> sky_paint_;
+    std::optional<gmod::demo::DayLook> day_look_;
     std::optional<gmod::source::bsp::SunLight> sun_;
     gmod::source::bsp::SkyCamera sky_camera_{};
     ComPtr<ID3D12PipelineState> sky_pipeline_state_;
@@ -5408,7 +7231,7 @@ public:
           animator_(std::move(animator)), outfit_(std::move(outfit)),
           audio_assets_(std::move(audio_assets)),
           fallback_model_(fallback_player_model(demo_)),
-          door_ambient_(actors_.size()),
+          placed_ambient_(actors_.size()),
           prop_ambient_(actors_.size()),
           animation_states_(demo_.players.size()),
           animation_time_(demo_.players.size(), -1.0f),
@@ -5522,6 +7345,8 @@ public:
     }
 
     // How far into the recording the viewing policy lets playback go (nothing until cleared).
+    void set_cubemap_places(std::vector<std::array<float, 3>> places) { cubemap_places_ = std::move(places); }
+
     void set_viewable(float seconds) {
         viewable_ = std::max(seconds, 0.0f);
         seek(time_);
@@ -5532,6 +7357,24 @@ public:
         if (player >= 0 && static_cast<std::size_t>(player) < demo_.players.size()) {
             follow_ = player;
             set_free_view(false);
+        }
+    }
+
+    // Follows the first player whose Steam or character name contains `text`, whatever the
+    // case (for automated checks).
+    void follow_named(const std::string& text) {
+        const auto lower = [](std::string value) {
+            std::transform(value.begin(), value.end(), value.begin(),
+                [](unsigned char letter) { return static_cast<char>(std::tolower(letter)); });
+            return value;
+        };
+        const std::string wanted = lower(text);
+        for (std::size_t index = 0; index < demo_.players.size(); ++index) {
+            if (lower(display_name(index)).find(wanted) == std::string::npos
+                && lower(gmod::demo::character_name_at(demo_.players[index], time_)).find(wanted)
+                    == std::string::npos) continue;
+            follow(static_cast<int>(index));
+            return;
         }
     }
 
@@ -6049,52 +7892,40 @@ public:
         std::ofstream(folder/L"bank-shutters-test.txt") << "PASS two bank shutters: open, closing, closed, exact rewind; zero idle palette updates\n";
     }
 
-    void test_baked_bank_lighting(Dx12Foundation& renderer,const std::filesystem::path& folder) {
-        const auto original_keys=demo_.bank_lights;
+    void test_light_switches(Dx12Foundation& renderer,const std::filesystem::path& folder) {
+        const auto original_keys=demo_.light_switches;
         auto& options=gmod::ui::settings();
-        const bool original_bank=options.bank_raid_lighting,original_lighting=options.lighting;
-        options.bank_raid_lighting=options.lighting=true;
-        const auto ids=renderer.bank_styles();
-        if(std::any_of(ids.begin(),ids.end(),[](int id){return id<0;}))
-            throw std::runtime_error("Bank test requires the bank map's lightstyles.");
-        const auto set=[&](const gmod::source::bsp::BankLightWeights& weights) {
-            demo_.bank_lights.clear();
-            for(int i=0;i<4;++i) demo_.bank_lights.push_back({0,ids[i],weights[i]});
+        const bool original_lighting=options.lighting;
+        options.lighting=true;
+        const auto styles=renderer.switchable_styles();
+        if(styles.empty()) throw std::runtime_error("Light switch test requires a map with switchable lights.");
+        const auto set=[&](float value) {
+            demo_.light_switches.clear();
+            for(const int style:styles) demo_.light_switches.push_back({0,style,value});
             update(renderer,0,false);renderer.render();
         };
-        set({1,1,0,0});renderer.capture_bmp((folder/L"bank-baked-normal.bmp").wstring());
-        auto uploads=renderer.bank_lightmap_uploads();
+        set(1);renderer.capture_bmp((folder/L"light-switches-on.bmp").wstring());
+        auto uploads=renderer.lightmap_style_uploads();
         for(int i=0;i<20;++i) { update(renderer,0,false);renderer.render(); }
-        if(renderer.bank_lightmap_uploads()!=uploads) throw std::runtime_error("Steady normal bank lighting uploaded every frame.");
-        set({0,0,1,1});renderer.capture_bmp((folder/L"bank-baked-raid.bmp").wstring());
-        if(renderer.bank_lightmap_uploads()!=uploads+1) throw std::runtime_error("Raid bank lighting did not update exactly once.");
-        uploads=renderer.bank_lightmap_uploads();
+        if(renderer.lightmap_style_uploads()!=uploads) throw std::runtime_error("Steady lit lightmaps uploaded every frame.");
+        set(0);renderer.capture_bmp((folder/L"light-switches-off.bmp").wstring());
+        if(renderer.lightmap_style_uploads()!=uploads+1) throw std::runtime_error("Switching the lights off did not update exactly once.");
+        uploads=renderer.lightmap_style_uploads();
         for(int i=0;i<20;++i) { update(renderer,0,false);renderer.render(); }
-        if(renderer.bank_lightmap_uploads()!=uploads) throw std::runtime_error("Steady raid bank lighting uploaded every frame.");
-        set({1,1,0,0});renderer.capture_bmp((folder/L"bank-baked-restored.bmp").wstring());
+        if(renderer.lightmap_style_uploads()!=uploads) throw std::runtime_error("Steady dark lightmaps uploaded every frame.");
+        set(1);renderer.capture_bmp((folder/L"light-switches-restored.bmp").wstring());
         const auto bytes=[&](const wchar_t* name) {
             std::ifstream file(folder/name,std::ios::binary);
             return std::vector<char>(std::istreambuf_iterator<char>(file),{});
         };
-        const auto normal=bytes(L"bank-baked-normal.bmp");
-        if(normal.empty() || normal!=bytes(L"bank-baked-restored.bmp") || normal==bytes(L"bank-baked-raid.bmp"))
-            throw std::runtime_error("Baked bank rendering/rewind did not restore exactly.");
-        double baseline_ms=0,baked_ms=0;
-        for(int round=0;round<4;++round) for(int pass=0;pass<2;++pass) {
-            const bool enabled=(round+pass)%2;
-            options.bank_raid_lighting=enabled;
-            for(int warm=0;warm<5;++warm) update(renderer,0,false);
-            const auto start=std::chrono::steady_clock::now();
-            for(int frame=0;frame<100;++frame) update(renderer,0,false);
-            const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()/100;
-            (enabled ? baked_ms:baseline_ms)+=elapsed;
-        }
-        demo_.bank_lights=original_keys;
-        options.bank_raid_lighting=original_bank;options.lighting=original_lighting;
+        const auto lit=bytes(L"light-switches-on.bmp");
+        if(lit.empty() || lit!=bytes(L"light-switches-restored.bmp") || lit==bytes(L"light-switches-off.bmp"))
+            throw std::runtime_error("Switched lighting did not restore exactly.");
+        demo_.light_switches=original_keys;
+        options.lighting=original_lighting;
         update(renderer,0,false);renderer.render();
-        std::ofstream report(folder/L"bank-baked-test.txt");
-        report << "PASS normal/raid differ; normal restores exactly; 40 steady frames upload no lightmaps\n";
-        report << "REPLAY_UPDATE baseline_ms=" << baseline_ms/4 << " baked_ms=" << baked_ms/4 << "\n";
+        std::ofstream report(folder/L"light-switch-test.txt");
+        report << "PASS lit/dark differ; lit restores exactly; 40 steady frames upload no lightmaps; styles=" << styles.size() << "\n";
     }
 
     void test_world_sound_resets(Dx12Foundation& renderer) {
@@ -6109,6 +7940,7 @@ public:
         update(renderer, 0.0f, false);
     }
     // Screenshot aids: show the Esc menu or the console in the composited picture.
+    void show_inventory() { inventory_open_ = storage_open_ = true; }
     void preview_menu(bool help = false) {
         preview_menu_ = true;
         if (help) esc_menu_->preview_help();
@@ -6116,6 +7948,400 @@ public:
     void preview_console(const std::wstring& command) {
         preview_console_ = true;
         preview_command_ = command;
+    }
+
+    // The server's chat box as the recording player had it: the last messages, bottom left,
+    // named, tagged and coloured as chatsystem/cl_chat.lua builds them.
+    void paint_chat_box(HDC dc, int width, int height) {
+        constexpr float Shown = 20.0f;  // PerpChat.VISIBLE_TIME and FADE_TIME
+        const auto first = std::lower_bound(demo_.log.begin(), demo_.log.end(), time_ - Shown,
+            [](const gmod::demo::DemoLogLine& line, float time) { return line.time < time; });
+        using gmod::ui::perp::Color;
+        Color citizen{0, 255, 0, 255};
+        if (outfit_) {
+            const auto team = outfit_->registry.teams.find(outfit_->registry.team_citizen);
+            if (team != outfit_->registry.teams.end())
+                citizen = {team->second.color[0], team->second.color[1], team->second.color[2], 255};
+        }
+        std::vector<gmod::ui::perp::ChatMessage> messages;
+        for (auto line = first; line != demo_.log.end() && line->time <= time_; ++line) {
+            if (line->kind == gmod::demo::LogKind::Notify || line->kind == gmod::demo::LogKind::Connection) continue;
+            const auto& style = gmod::demo::chat_style(line->category);
+            gmod::ui::perp::ChatMessage message;
+            message.age = time_ - line->time;
+            message.category = message.text = {style.r, style.g, style.b, 255};
+            message.prefix = to_wide(gmod::demo::chat_label(line->category));
+            message.body = to_wide(line->text);
+            const int speaker = gmod::demo::player_index_at(demo_, line->entity, line->time);
+            switch (line->kind) {
+            case gmod::demo::LogKind::Chat:
+            case gmod::demo::LogKind::Ooc: {
+                std::string who = "?";
+                message.name_color = citizen;
+                if (speaker >= 0) {
+                    const auto index = static_cast<std::size_t>(speaker);
+                    const bool ooc = line->kind == gmod::demo::LogKind::Ooc;
+                    who = ooc ? display_name(index) : person_name(index, line->time);
+                    if (who.empty()) who = person_name(index, line->time);
+                    if (who.empty()) who = "Player #" + std::to_string(line->entity);
+                    if (line->category == 12) {
+                        message.name_color = message.category;  // adverts name their sender in their own colour
+                    } else if (!ooc && outfit_) {
+                        unsigned char rgb[3];
+                        gmod::demo::job_color_at(outfit_->registry, demo_.players[index], line->time, rgb);
+                        message.name_color = {rgb[0], rgb[1], rgb[2], 255};
+                    }
+                }
+                message.name = to_wide(who);
+                break;
+            }
+            case gmod::demo::LogKind::Npc:
+                message.name = to_wide(line->sender);
+                message.name_color = citizen;
+                break;
+            case gmod::demo::LogKind::Announcement:
+                message.name = L"Announcement";
+                message.name_color = citizen;
+                message.prefix = L"OOC";
+                message.category = message.text = {255, 255, 255, 255};
+                break;
+            default: {
+                // Narration arrives as one baked line, "[Prefix] text".
+                message.system = true;
+                message.prefix.clear();
+                const auto close = message.body.find(L']');
+                if (!message.body.empty() && message.body.front() == L'[' && close != std::wstring::npos) {
+                    message.prefix = message.body.substr(1, close - 1);
+                    message.body.erase(0, message.body.find_first_not_of(L' ', close + 1));
+                }
+                break;
+            }
+            }
+            messages.push_back(std::move(message));
+        }
+        // Notifications the server showed (ply:Notify), bottom right for a few seconds.
+        std::vector<gmod::ui::perp::Notice> notices;
+        const auto recent = std::lower_bound(demo_.log.begin(), demo_.log.end(), time_ - 6.0f,
+            [](const gmod::demo::DemoLogLine& line, float time) { return line.time < time; });
+        for (auto line = recent; line != demo_.log.end() && line->time <= time_; ++line)
+            if (line->kind == gmod::demo::LogKind::Notify)
+                notices.push_back({to_wide(line->text), line->category, time_ - line->time});
+        if (!gmod::ui::settings().chat_box) messages.clear();
+        else if (gmod::ui::settings().chat_logs) {
+            // Deaths and knock-outs take their place among the chat.
+            for (const auto& event : feed_events_) {
+                if (event.time > time_ || time_ - event.time > Shown || event.player < 0) continue;
+                gmod::ui::perp::ChatMessage message;
+                message.age = time_ - event.time;
+                message.system = true;
+                message.prefix = L"Log";
+                message.category = message.text = {255, 140, 140, 255};
+                message.body = to_wide(person_name(static_cast<std::size_t>(event.player), event.time))
+                    + L" " + feed_action(event.kind);
+                messages.push_back(std::move(message));
+            }
+            std::stable_sort(messages.begin(), messages.end(),
+                             [](const auto& a, const auto& b) { return a.age > b.age; });
+        }
+        if (!gmod::ui::settings().notifications) notices.clear();
+        if (messages.empty() && notices.empty()) return;
+        if (g_headless)
+            std::cout << "FRAME_CHAT lines=" << messages.size() << " notices=" << notices.size() << '\n';
+        gmod::ui::perp::Canvas canvas(dc, width, height);
+        gmod::ui::perp::paint_chat(canvas, messages);
+        gmod::ui::perp::paint_notices(canvas, notices);
+    }
+
+    // What the recording player carries at this moment, in a window like the server's own
+    // (the I key). Only their own inventory is in a demo.
+    // The stacks an inventory holds at this moment, replayed from the demo's inventory messages.
+    gmod::ui::perp::InventoryView inventory_view(int inventory, int& total, std::vector<int>* kinds = nullptr,
+                                                 int holding = 0, int* held_kind = nullptr) const {
+        using Event = gmod::demo::DemoData::InventoryEvent;
+        struct Stack {
+            int item = 0;
+            std::vector<std::pair<int, int>> ids;  // runs of item ids, first and last
+        };
+        std::vector<std::pair<int, Stack>> stacks;  // by stack id, in the order they arrived
+        const auto find = [&](int id) {
+            return std::find_if(stacks.begin(), stacks.end(), [&](const auto& entry) { return entry.first == id; });
+        };
+        for (const auto& event : demo_.inventory_events) {
+            if (event.time > time_) break;
+            if (event.inventory != inventory || event.values.empty()) {
+                if (event.inventory == inventory && event.op == Event::Unload) stacks.clear();
+                continue;
+            }
+            const auto& values = event.values;
+            if (event.op == Event::Stack && values.size() >= 2) {
+                if (find(values[0]) == stacks.end()) stacks.push_back({values[0], {}});
+                find(values[0])->second.item = values[1];
+            } else if (event.op == Event::Items) {
+                const auto stack = find(values[0]);
+                if (stack == stacks.end()) continue;
+                for (std::size_t at = 1; at + 1 < values.size(); at += 2)
+                    stack->second.ids.push_back({values[at], values[at + 1]});
+            } else if (event.op == Event::RemoveStack) {
+                const auto stack = find(values[0]);
+                if (stack != stacks.end()) stacks.erase(stack);
+            } else if (event.op == Event::RemoveItem) {
+                for (auto stack = stacks.begin(); stack != stacks.end(); ++stack) {
+                    auto& ids = stack->second.ids;
+                    const auto run = std::find_if(ids.begin(), ids.end(), [&](const auto& range) {
+                        return values[0] >= range.first && values[0] <= range.second; });
+                    if (run == ids.end()) continue;
+                    const auto whole = *run;
+                    ids.erase(run);
+                    if (whole.first < values[0]) ids.push_back({whole.first, values[0] - 1});
+                    if (whole.second > values[0]) ids.push_back({values[0] + 1, whole.second});
+                    if (ids.empty()) stacks.erase(stack);
+                    break;
+                }
+            }
+        }
+        gmod::ui::perp::InventoryView view;
+        total = 0;
+        for (const auto& [id, stack] : stacks) {
+            gmod::ui::perp::InventorySlot slot;
+            for (const auto& run : stack.ids) slot.amount += run.second - run.first + 1;
+            if (slot.amount == 0) continue;
+            total += slot.amount;
+            if (kinds) kinds->push_back(stack.item);
+            if (held_kind)
+                for (const auto& run : stack.ids)
+                    if (holding >= run.first && holding <= run.second) *held_kind = stack.item;
+            if (outfit_)
+                if (const auto colour = outfit_->item_colours.find(stack.item); colour != outfit_->item_colours.end())
+                    slot.color = {colour->second[0], colour->second[1], colour->second[2], 255};
+                else slot.color = {200, 200, 200, 255};
+            const auto name = outfit_ ? outfit_->item_names.find(stack.item) : decltype(outfit_->item_names.end()){};
+            slot.name = outfit_ && name != outfit_->item_names.end() ? to_wide(name->second)
+                                                                    : L"Item #" + std::to_wstring(stack.item);
+            if (outfit_)
+                if (const auto icon = outfit_->item_icons.find(stack.item); icon != outfit_->item_icons.end())
+                    slot.icon = &icon->second;
+            view.slots.push_back(std::move(slot));
+        }
+        return view;
+    }
+
+    // What kind of container an inventory is, by what holds it (the `inventoryid` NWVar): a
+    // car holds its trunk, a chest or a workbench its own, and the personal storage is the one
+    // the server names as such. Anything else (each gun has an inventory of its own for its
+    // magazine and attachments) is no container: None.
+    enum class StorageKind { None, Trunk, Chest, Workbench, Personal };
+    StorageKind storage_kind(int inventory) const {
+        if (storage_kinds_.empty() && !demo_.inventory_holders.empty()) {
+            for (const auto& holder : demo_.inventory_holders) {
+                StorageKind kind = StorageKind::Chest;
+                for (const auto& prop : demo_.props) {
+                    if (prop.entity != holder.entity) continue;
+                    std::string model = prop.model >= 0 && static_cast<std::size_t>(prop.model) < demo_.models.size()
+                        ? demo_.models[static_cast<std::size_t>(prop.model)] : std::string();
+                    std::transform(model.begin(), model.end(), model.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    if (prop.vehicle) kind = StorageKind::Trunk;
+                    else if (model.find("workbench") != std::string::npos || model.find("table") != std::string::npos)
+                        kind = StorageKind::Workbench;
+                    if (prop.vehicle) break;
+                }
+                storage_kinds_[holder.inventory] = kind;
+            }
+        }
+        if (inventory != 0 && inventory == demo_.recorder_storage) return StorageKind::Personal;
+        const auto known = storage_kinds_.find(inventory);
+        return known == storage_kinds_.end() ? StorageKind::None : known->second;
+    }
+
+    // The car trunk, chest or personal storage the recording player is using. A car's trunk is sent to its owner
+    // when the car spawns, and opening it afterwards is between the player and the server:
+    // the demo holds only the contents and each item moved in or out. The view cannot turn
+    // while a window is up, so the window is shown around each such move for as long as the
+    // player's view stays put. The T key shows the last storage at will. Returns whether a
+    // window was drawn.
+    bool paint_storage(HDC dc, int width, int height) {
+        using Event = gmod::demo::DemoData::InventoryEvent;
+        const Event* last = nullptr;    // the latest storage message so far: what T shows
+        const Event* before = nullptr;  // the latest item moved so far
+        const Event* after = nullptr;   // the next item moved
+        std::unordered_map<int, float> loaded;
+        for (const auto& event : demo_.inventory_events) {
+            if (event.inventory == demo_.recorder_inventory || event.inventory == 0
+                || storage_kind(event.inventory) == StorageKind::None) continue;
+            const bool past = event.time <= time_;
+            if (event.op == Event::Unload) {
+                if (!past) break;
+                if (last && last->inventory == event.inventory) last = nullptr;
+                if (before && before->inventory == event.inventory) before = nullptr;
+                continue;
+            }
+            if (past) last = &event;
+            if (event.op == Event::Loaded) {
+                loaded[event.inventory] = event.time;
+                continue;
+            }
+            // What arrives with the contents is the server filling the trunk, not the player.
+            const auto filled = loaded.find(event.inventory);
+            if (filled != loaded.end() && event.time - filled->second < 1.0f) continue;
+            if (past) before = &event;
+            else {
+                after = &event;
+                break;
+            }
+        }
+        if (storage_open_) before = last;
+        else if (gmod::ui::settings().storage_windows && demo_.recorder_player >= 0) {
+            const auto still = [&](float from, float to) {
+                if (to - from > 120.0f) return false;
+                float first_pitch = 0.0f, first_yaw = 0.0f, pitch = 0.0f, yaw = 0.0f;
+                if (!gmod::demo::sample_player_look(demo_, demo_.recorder_player, from, first_pitch, first_yaw))
+                    return false;
+                for (float at = from;; at = std::min(at + 0.2f, to)) {
+                    if (!gmod::demo::sample_player_look(demo_, demo_.recorder_player, at, pitch, yaw)
+                        || std::fabs(pitch - first_pitch) > 0.5f
+                        || std::fabs(std::remainder(yaw - first_yaw, 360.0f)) > 0.5f) return false;
+                    if (at >= to) return true;
+                }
+            };
+            if (!(before && still(before->time, time_)))
+                before = after && still(time_, after->time) ? after : nullptr;
+        } else {
+            before = nullptr;
+        }
+        last = before;
+        if (!last) return false;
+        int total = 0;
+        int carried = 0;
+        const StorageKind what = storage_kind(last->inventory);
+        const bool personal = what == StorageKind::Personal;
+        const wchar_t* kind = personal ? L"Storage" : what == StorageKind::Trunk ? L"Trunk"
+            : what == StorageKind::Workbench ? L"Workbench" : L"Chest";
+        gmod::ui::perp::StorageView view;
+        view.title = kind;
+        view.own.heading = L"Inventory";
+        view.own.slots = inventory_view(demo_.recorder_inventory, carried).slots;
+        view.own.note = std::to_wstring(carried) + L" items";
+        view.storage.heading = personal ? L"Personal Storage" : kind;
+        view.storage.slots = inventory_view(last->inventory, total).slots;
+        view.storage.note = std::to_wstring(total) + L" items";
+        view.hint = L"Click to move one, Shift + click to move all, right-click to move 5, or drag items across.";
+        if (g_headless)
+            std::cout << "FRAME_STORAGE kind=" << static_cast<int>(what)
+                      << " stacks=" << view.storage.slots.size() << " items=" << total << '\n';
+        gmod::ui::perp::Canvas canvas(dc, width, height);
+        gmod::ui::perp::paint_storage(canvas, view);
+        return true;
+    }
+
+    // The inventory is opened with a key the demo does not hold, and nothing is sent when it
+    // opens. An item equipped or put away was picked in it, so it shows in the moment before
+    // the server starts that action.
+    WheelPick inventory_inferred() const { return equip_between(time_, time_ + 0.9f); }
+
+    // The item the server says was taken out (or else put away) after `from` and by `to`.
+    WheelPick equip_between(float from, float to) const {
+        using Event = gmod::demo::DemoData::InventoryEvent;
+        WheelPick pick;
+        if (!gmod::ui::settings().storage_windows || demo_.recorder_inventory == 0) return pick;
+        for (const auto& event : demo_.inventory_events) {
+            if (event.time <= from) continue;
+            if (event.time > to) break;
+            if (event.op != Event::Equip || event.inventory != demo_.recorder_inventory || event.values.size() < 2)
+                continue;
+            int total = 0, kind = 0;
+            inventory_view(demo_.recorder_inventory, total, nullptr, event.values[0], &kind);
+            if (kind == 0) continue;
+            // Taking an item out puts away the one in its place first: the one taken out is
+            // the one that was picked.
+            if (event.values[1] != 0) {
+                pick = {kind, true, event.time};
+                break;
+            }
+            if (pick.item == 0) pick = {kind, false, event.time};
+        }
+        return pick;
+    }
+
+    // The bar of a timed action (equipping, opening a trunk), as the server started it.
+    void paint_progress(HDC dc, int width, int height) {
+        if (!gmod::ui::settings().storage_windows) return;
+        for (auto bar = demo_.progress_bars.rbegin(); bar != demo_.progress_bars.rend(); ++bar) {
+            if (bar->time > time_) continue;
+            if (time_ >= bar->time + bar->duration) return;
+            gmod::ui::perp::ProgressView view{to_wide(bar->title),
+                (time_ - bar->time) / std::max(bar->duration, 0.001f), bar->cancellable != 0};
+            if (bar->title == "Equipping" && outfit_) {
+                // The game's bar only says "Equipping"; the item is the one the server marked
+                // as taken out as the bar began.
+                const WheelPick pick = equip_between(bar->time - 0.5f, bar->time + 0.5f);
+                if (pick.item != 0 && pick.taken) {
+                    if (const auto name = outfit_->item_names.find(pick.item); name != outfit_->item_names.end())
+                        view.title += L" " + to_wide(name->second);
+                    if (const auto icon = outfit_->item_icons.find(pick.item); icon != outfit_->item_icons.end())
+                        view.icon = &icon->second;
+                }
+            }
+            if (g_headless) std::cout << "FRAME_PROGRESS title=" << bar->title << " done=" << view.fraction << '\n';
+            gmod::ui::perp::Canvas canvas(dc, width, height);
+            gmod::ui::perp::paint_progress(canvas, view);
+            return;
+        }
+    }
+
+    void paint_inventory(HDC dc, int width, int height) {
+        const WheelPick pick = inventory_open_ ? WheelPick{} : inventory_inferred();
+        if (!inventory_open_ && pick.item == 0) return;
+        int total = 0;
+        std::vector<int> kinds;
+        auto view = inventory_view(demo_.recorder_inventory, total, &kinds);
+        if (demo_.recorder_inventory != 0) {
+            // The wheel has one sector for each kind of item, ordered by colour and then by
+            // name (addsorted in sh_items.lua).
+            gmod::ui::perp::WheelView wheel;
+            std::vector<int> kind_of;
+            for (std::size_t slot = 0; slot < view.slots.size(); ++slot) {
+                const auto same = std::find(kind_of.begin(), kind_of.end(), kinds[slot]);
+                if (same != kind_of.end()) {
+                    wheel.items[static_cast<std::size_t>(same - kind_of.begin())].amount += view.slots[slot].amount;
+                    continue;
+                }
+                kind_of.push_back(kinds[slot]);
+                wheel.items.push_back(view.slots[slot]);
+            }
+            std::vector<std::size_t> order(kind_of.size());
+            for (std::size_t index = 0; index < order.size(); ++index) order[index] = index;
+            const auto value = [&](std::size_t index) {
+                const auto& colour = wheel.items[index].color;
+                return colour.r * 65025 + colour.b * 255 + colour.g;
+            };
+            std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                if (value(a) != value(b)) return value(a) > value(b);
+                return wheel.items[a].name < wheel.items[b].name;
+            });
+            gmod::ui::perp::WheelView sorted;
+            for (const std::size_t index : order) {
+                if (kind_of[index] == pick.item) {
+                    sorted.middle = static_cast<int>(sorted.items.size());
+                    sorted.equipped = !pick.taken;  // before the click: still as it was
+                }
+                sorted.items.push_back(wheel.items[index]);
+            }
+            sorted.total = total;
+            if (g_headless) std::cout << "FRAME_WHEEL kinds=" << sorted.items.size() << " items=" << total
+                                      << " picked=" << pick.item << '\n';
+            gmod::ui::perp::Canvas canvas(dc, width, height);
+            gmod::ui::perp::paint_wheel(canvas, sorted);
+            return;
+        }
+        view.title = L"Inventory";
+        std::wstring owner = demo_.recorder_player >= 0
+            ? to_wide(person_name(static_cast<std::size_t>(demo_.recorder_player), time_)) : std::wstring();
+        if (!owner.empty()) view.title += L"  \x2013  " + owner;
+        view.footer = demo_.recorder_inventory == 0 ? L"This demo holds no inventory."
+            : std::to_wstring(total) + L" items in " + std::to_wstring(view.slots.size()) + L" stacks";
+        if (g_headless) std::cout << "FRAME_INVENTORY stacks=" << view.slots.size() << " items=" << total << '\n';
+        gmod::ui::perp::Canvas canvas(dc, width, height);
+        gmod::ui::perp::paint_inventory(canvas, view);
     }
 
     bool paint_frame_overlays(HDC dc,int width,int height,const Dx12Foundation& renderer) {
@@ -6129,23 +8355,40 @@ public:
             if (g_headless && !tags.empty()) std::cout << "FRAME_ESP labels=" << tags.size() << '\n';
             gmod::ui::NameTags::paint(dc,width,height,tags,renderer.scope_overlay());
         }
-        if (gmod::ui::settings().car_speed) {
+        if (gmod::ui::settings().car_speed && gmod::ui::settings().car_speed_above) {
             const auto cars=build_car_speed_tags(renderer.view_projection(),width,height);
             if (g_headless && !cars.empty()) std::cout << "FRAME_CAR_SPEED labels=" << cars.size() << '\n';
             gmod::ui::NameTags::paint(dc,width,height,cars);
         }
         paint_crosshair(dc,width,height,renderer.view_projection());
         gmod::ui::Hud::paint(dc, width, height, build_hud_state());
+        paint_chat_box(dc, width, height);
+        if (!paint_storage(dc, width, height)) paint_inventory(dc, width, height);
+        paint_progress(dc, width, height);
+        if (gmod::ui::settings().radio_hud) {
+            std::vector<gmod::ui::perp::RadioChannel> channels;
+            for (const auto& channel : build_radio_state().channels) {
+                gmod::ui::perp::RadioChannel shown{channel.name, channel.primary, channel.muted, {}};
+                for (const auto& line : channel.talking)
+                    shown.talking.push_back({line.text,
+                        {GetRValue(line.color), GetGValue(line.color), GetBValue(line.color), 255}});
+                channels.push_back(std::move(shown));
+            }
+            if (!channels.empty()) {
+                gmod::ui::perp::Canvas canvas(dc, width, height);
+                gmod::ui::perp::paint_radio(canvas, channels);
+            }
+        }
         if (!free_view_ && card_player_ >= 0 && card_player_ == follow_) {
             card_player_ = -1;
             last_card_refresh_ = 0;
         }
         if (spectator_card_) {
-            spectator_card_->update(build_card_state(true));
+            spectator_card_->update(shown_card_state(true));
             spectator_card_->paint_frame(dc, width, height);
         }
         if (player_card_) {
-            player_card_->update(build_card_state());
+            player_card_->update(shown_card_state());
             player_card_->paint_frame(dc, width, height);
         }
         if (timeline_ && (timeline_->visible() || preview_timeline_)) {
@@ -6231,11 +8474,13 @@ public:
         if (player_card_) {
             const DWORD now = GetTickCount();
             if (last_card_refresh_ == 0 || now - last_card_refresh_ >= 200) {
-                player_card_->update(build_card_state());
+                player_card_->update(shown_card_state());
                 last_card_refresh_ = now;
             }
         }
-        if (radio_hud_) radio_hud_->update(options.radio_hud ? build_radio_state() : gmod::ui::RadioHudState{});
+        // The radio is drawn with the rest of the server's HUD (paint_radio); its old window
+        // with the mute button stays hidden. H mutes, as in the game.
+        if (radio_hud_) radio_hud_->update(gmod::ui::RadioHudState{});
         if (dialog_hud_) dialog_hud_->update(options.dialogs ? build_dialog_state() : gmod::ui::DialogHudState{});
         if (esc_menu_) esc_menu_->update();
         if (console_) {
@@ -6339,6 +8584,9 @@ private:
                                                                 : "Radio channel " + std::to_string(id);
             }
             channel.name = to_wide(name);
+            channel.primary = outfit_ && outfit_->registry.radio_channels.contains(id);
+            channel.muted = radio_muted_
+                || std::find(sync->muted.begin(), sync->muted.end(), id) != sync->muted.end();
             for (std::size_t index = 0; index < demo_.players.size(); ++index) {
                 const auto& player = demo_.players[index];
                 if (gmod::demo::timed_int_at(player.radio_channel, time_, 0) != id) continue;
@@ -6358,10 +8606,7 @@ private:
                 text = (service && !title.empty() ? title + " | " : std::string()) + who;
                 channel.talking.push_back({to_wide(text), RGB(rgb[0], rgb[1], rgb[2])});
             }
-            if (channel.talking.empty()) continue;
-            if (std::find(sync->muted.begin(), sync->muted.end(), id) != sync->muted.end()) {
-                channel.name += L" (muted)";
-            }
+            if (channel.talking.empty() && !channel.muted) continue;
             state.channels.push_back(std::move(channel));
         }
         return state;
@@ -6473,6 +8718,38 @@ private:
         return gmod::source::model::matrix_from_source_angles(origin,angles.data());
     }
 
+    // The recording player's shots as their view model shows them (its fire sequence
+    // starting). The server sends the shooter neither their own gunshot sounds nor their
+    // tracers, and some weapons never flip the muzzle-flash parity, so these are often the
+    // only record of the recorder firing.
+    const std::vector<float>& recorder_view_shots() {
+        if (view_shots_built_) return view_shots_;
+        view_shots_built_ = true;
+        if (!outfit_) return view_shots_;
+        for (std::size_t i=1;i<demo_.view_model.size();++i) {
+            const auto& key = demo_.view_model[i];
+            const auto& before = demo_.view_model[i-1];
+            if (key.sequence == before.sequence && key.new_sequence == before.new_sequence) continue;
+            const auto path = demo_.model_paths_by_index.find(key.model);
+            if (path == demo_.model_paths_by_index.end()) continue;
+            const auto known = outfit_->view_model_ids.find(normalize_clothing_model_path(path->second));
+            if (known == outfit_->view_model_ids.end()) continue;
+            const auto& asset = outfit_->view_models[static_cast<std::size_t>(known->second)];
+            if (key.sequence == asset.fire || key.sequence == asset.fire_aimed)
+                view_shots_.push_back(key.time);
+        }
+        return view_shots_;
+    }
+
+    // Every shot the recorder fired: muzzle parity and gun sounds, plus the view model's.
+    const std::vector<float>& recorder_shots() {
+        if (recorder_shots_built_) return recorder_shots_;
+        recorder_shots_built_ = true;
+        if (demo_.recorder_player >= 0)
+            recorder_shots_ = gmod::demo::recorded_shot_times(demo_,demo_.recorder_player,recorder_view_shots());
+        return recorder_shots_;
+    }
+
     void build_muzzle_smoke() {
         if (smoke_built_) return;
         smoke_built_ = true;
@@ -6480,25 +8757,10 @@ private:
             std::cerr << "MUZZLE_SMOKE_UNAVAILABLE: player animation skeleton is unavailable.\n";
             return;
         }
-        std::vector<float> view_shots;
-        if (outfit_) {
-            for (std::size_t i=1;i<demo_.view_model.size();++i) {
-                const auto& key = demo_.view_model[i];
-                const auto& before = demo_.view_model[i-1];
-                if (key.sequence == before.sequence && key.new_sequence == before.new_sequence) continue;
-                const auto path = demo_.model_paths_by_index.find(key.model);
-                if (path == demo_.model_paths_by_index.end()) continue;
-                const auto known = outfit_->view_model_ids.find(normalize_clothing_model_path(path->second));
-                if (known == outfit_->view_model_ids.end()) continue;
-                const auto& asset = outfit_->view_models[static_cast<std::size_t>(known->second)];
-                if (key.sequence == asset.fire || key.sequence == asset.fire_aimed)
-                    view_shots.push_back(key.time);
-            }
-        }
         std::size_t unavailable = 0;
         for (std::size_t index=0;index<demo_.players.size();++index) {
             const auto& player = demo_.players[index];
-            for (const float shot : gmod::demo::recorded_shot_times(demo_,static_cast<int>(index),view_shots)) {
+            for (const float shot : gmod::demo::recorded_shot_times(demo_,static_cast<int>(index),recorder_view_shots())) {
                 const auto held = gmod::demo::held_weapon_at(demo_,player,shot);
                 const auto actor = std::find_if(actors_.begin(),actors_.end(),[&](const ActorBinding& value) {
                     return value.kind == 5 && value.index == static_cast<int>(index)
@@ -6540,6 +8802,7 @@ private:
                 effect.origin = {-rendered[0],-rendered[2],rendered[1]};
                 effect.normal = {std::cos(pitch)*std::cos(yaw),std::cos(pitch)*std::sin(yaw),-std::sin(pitch)};
                 effect.scale = 1;
+                effect.entity = static_cast<int>(index);  // the shooter, so their own view can leave it out
                 muzzle_smoke_.push_back(std::move(effect));
             }
         }
@@ -6689,12 +8952,17 @@ private:
                 draws.push_back(std::move(draw));
             }
         }
+        // Seen through a player's own eyes, their own flashes and tracers are not drawn.
+        const int own_shooter = first_person_ && !free_view_ ? follow_ : -1;
         if (gmod::ui::settings().muzzle_flash) {
             for (const auto& muzzle : active_muzzles_) {
+                if (muzzle.player == own_shooter) continue;
                 const auto& player=demo_.players[static_cast<std::size_t>(muzzle.player)];
                 float shot=-1.0f;
-                const auto next=std::upper_bound(player.shots.begin(),player.shots.end(),time_);
-                if (next!=player.shots.begin()) shot=*(next-1);
+                // The recorder's own shots are mostly known only from their view model.
+                const auto& shots=muzzle.player==demo_.recorder_player ? recorder_shots() : player.shots;
+                const auto next=std::upper_bound(shots.begin(),shots.end(),time_);
+                if (next!=shots.begin()) shot=*(next-1);
                 const auto first=std::lower_bound(demo_.gun_sounds.begin(),demo_.gun_sounds.end(),time_-0.06f,
                     [](const auto& sound,float t){return sound.time<t;});
                 for (auto sound=first;sound!=demo_.gun_sounds.end() && sound->time<=time_;++sound) {
@@ -6708,16 +8976,179 @@ private:
                               << " time=" << time_ << " render_point=" << muzzle.point[0] << ","
                               << muzzle.point[1] << "," << muzzle.point[2] << "\n";
                 }
-                const float radius=5.0f;
-                EffectDraw draw{static_cast<UINT>(vertices.size()),6,"effects/muzzleflash1",true};
-                for (const int corner : {0,1,2,0,2,3}) {
-                    const float x=corner==0 || corner==3 ? -1.0f : 1.0f;
-                    const float y=corner<2 ? -1.0f : 1.0f;
-                    vertices.push_back({{muzzle.point[0],muzzle.point[1],muzzle.point[2]},
-                                        {(x+1)*0.5f,(y+1)*0.5f},1.0f-age/0.06f,radius});
+                // SWEP:StartMuzzleFlash / DrawMuzzleFlash: three sprites along the barrel, each
+                // smaller than the one before, for a twentieth of a second.
+                float pitch=0.0f,yaw=0.0f;
+                gmod::demo::sample_player_look(demo_,muzzle.player,time_,pitch,yaw);
+                const float to_radians=3.14159265f/180.0f;
+                const float aim[3]{-std::cos(pitch*to_radians)*std::cos(yaw*to_radians),
+                    -std::sin(pitch*to_radians),-std::cos(pitch*to_radians)*std::sin(yaw*to_radians)};
+                std::uint32_t seed=static_cast<std::uint32_t>(shot*1000.0f)*2654435761u
+                    +static_cast<std::uint32_t>(muzzle.player)*40503u;
+                const auto random=[&] { seed=seed*1664525u+1013904223u; return static_cast<float>(seed>>8)/16777216.0f; };
+                for (int sprite=1;sprite<=3;++sprite) {
+                    std::string material="effects/muzzleflash"+std::to_string(1+static_cast<int>(random()*3.999f));
+                    const auto* found=renderer.effect_material(material);
+                    if (!found || found->vtf.empty()) material="effects/muzzleflash1";
+                    const float along=(static_cast<float>(sprite)-0.5f)*2.5f;
+                    const float radius=(20.0f+10.0f*random())*static_cast<float>(4-sprite)/3.0f*0.5f;
+                    EffectDraw draw{static_cast<UINT>(vertices.size()),6,material,true};
+                    for (const int corner : {0,1,2,0,2,3}) {
+                        const float x=corner==0 || corner==3 ? -1.0f : 1.0f;
+                        const float y=corner<2 ? -1.0f : 1.0f;
+                        vertices.push_back({{muzzle.point[0]+aim[0]*along,muzzle.point[1]+aim[1]*along,
+                                             muzzle.point[2]+aim[2]*along},
+                                            {(x+1)*0.5f,(y+1)*0.5f},1.0f-0.5f*age/0.06f,radius});
+                    }
+                    draws.push_back(std::move(draw));
                 }
+            }
+        }
+        if (gmod::ui::settings().muzzle_flash) {
+            // Bullet tracers (util.Effect("Tracer") from SWEP:BulletTracer), as the engine's
+            // FX_Tracer draws them: a short bright streak from the muzzle to where the bullet
+            // lands, at the speed the effect carries. None for a shot under 256 units.
+            const auto eye = renderer.listener_source();
+            EffectDraw draw{static_cast<UINT>(vertices.size()),0,"",true,false,false,true};
+            const auto first = std::lower_bound(demo_.effects.begin(),demo_.effects.end(),time_-0.6f,
+                [](const auto& effect,float time) { return effect.time < time; });
+            int streaks = 0;
+            // A streak from `from` towards `to` for a bullet fired at `time` at `speed` units a
+            // second; false when it is too short to draw or already past its end.
+            const auto streak = [&](const std::array<float,3>& from,const std::array<float,3>& to,
+                                    float time,float speed) {
+                float along[3]{to[0]-from[0],to[1]-from[1],to[2]-from[2]};
+                const float reach = std::sqrt(along[0]*along[0]+along[1]*along[1]+along[2]*along[2]);
+                if (reach < 256.0f) return false;
+                for (float& value : along) value /= reach;
+                const std::uint32_t seed = static_cast<std::uint32_t>(time*1000.0f)*2654435761u;
+                const float length = 64.0f+64.0f*static_cast<float>(seed>>8)/16777216.0f;
+                const float flown = (time_-time)*speed;
+                const float head = std::min(flown,reach), tail = std::max(flown-length,0.0f);
+                if (tail >= reach) return false;
+                const float a[3]{from[0]+along[0]*tail,from[1]+along[1]*tail,from[2]+along[2]*tail};
+                const float b[3]{from[0]+along[0]*head,from[1]+along[1]*head,from[2]+along[2]*head};
+                const float to_eye[3]{eye[0]-b[0],eye[1]-b[1],eye[2]-b[2]};
+                float side[3]{along[1]*to_eye[2]-along[2]*to_eye[1],along[2]*to_eye[0]-along[0]*to_eye[2],
+                              along[0]*to_eye[1]-along[1]*to_eye[0]};
+                const float side_length = std::sqrt(side[0]*side[0]+side[1]*side[1]+side[2]*side[2]);
+                if (side_length < 0.0001f) return false;
+                const float away = std::sqrt(to_eye[0]*to_eye[0]+to_eye[1]*to_eye[1]+to_eye[2]*to_eye[2]);
+                // The engine's streak is under a unit wide; it is kept at least a pixel or so,
+                // and never wide, wherever the eye is taken to be. Two crossed sheets, so one
+                // always faces the view; the glow fades to their edges and ends.
+                const float half = std::clamp(away*0.0016f,0.7f,2.5f);
+                for (float& value : side) value /= side_length;
+                const float other[3]{along[1]*side[2]-along[2]*side[1],along[2]*side[0]-along[0]*side[2],
+                                     along[0]*side[1]-along[1]*side[0]};
+                const float* const sheets[2]{side,other};
+                for (const float* across : sheets) {
+                    const float w[3]{across[0]*half,across[1]*half,across[2]*half};
+                    const float corners[4][3]{{a[0]-w[0],a[1]-w[1],a[2]-w[2]},{a[0]+w[0],a[1]+w[1],a[2]+w[2]},
+                                              {b[0]+w[0],b[1]+w[1],b[2]+w[2]},{b[0]-w[0],b[1]-w[1],b[2]-w[2]}};
+                    const float uvs[4][2]{{0.0f,0.0f},{1.0f,0.0f},{1.0f,1.0f},{0.0f,1.0f}};
+                    for (const int corner : {0,1,2,0,2,3}) {
+                        const float* p = corners[corner];
+                        vertices.push_back({{-p[0],p[2],-p[1]},{uvs[corner][0],uvs[corner][1]},
+                                            1.0f,0.0f,{1.0f,0.86f,0.55f}});
+                    }
+                }
+                return true;
+            };
+            for (auto effect = first; effect != demo_.effects.end() && effect->time <= time_; ++effect) {
+                if (effect->kind != "dispatch" || effect->name != "Tracer") continue;
+                std::array<float,3> from = effect->start;
+                // The streak leaves the gun, not the eyes it was aimed with.
+                bool own = false, gun = false;
+                float nearest = 80.0f*80.0f;
+                for (const auto& muzzle : active_muzzles_) {
+                    const std::array<float,3> at{-muzzle.point[0],-muzzle.point[2],muzzle.point[1]};
+                    float apart = 0.0f;
+                    for (int axis = 0; axis < 3; ++axis) apart += (at[axis]-effect->start[axis])*(at[axis]-effect->start[axis]);
+                    if (apart < nearest) { nearest = apart; from = at; gun = true; own = muzzle.player == own_shooter; }
+                }
+                if (own_shooter >= 0 && !gun) {
+                    // With no gun to match, a shot is the viewer's own only if it leaves their
+                    // eyes. Two players stand at least 32 units apart, so 16 never takes a
+                    // neighbour's shot.
+                    float apart = 0.0f;
+                    for (int axis = 0; axis < 3; ++axis) apart += (eye[axis]-effect->start[axis])*(eye[axis]-effect->start[axis]);
+                    own = apart < 16.0f*16.0f;
+                }
+                if (own) continue;
+                if (streak(from,effect->origin,effect->time,effect->scale > 1.0f ? effect->scale : 5000.0f)) ++streaks;
+            }
+            // The recorder's own tracers: the server never sends a shooter their own, so each
+            // of their shots gets one from their gun to where their recorded aim meets the world.
+            const int recorder = demo_.recorder_player;
+            const auto muzzle = std::find_if(active_muzzles_.begin(),active_muzzles_.end(),
+                [&](const auto& value) { return value.player == recorder; });
+            if (recorder >= 0 && recorder != own_shooter && muzzle != active_muzzles_.end() && audio_assets_) {
+                const std::array<float,3> from{-muzzle->point[0],-muzzle->point[2],muzzle->point[1]};
+                const auto& shots = recorder_shots();
+                for (auto shot = std::lower_bound(shots.begin(),shots.end(),time_-0.6f);
+                     shot != shots.end() && *shot <= time_; ++shot) {
+                    // A demo that does carry this shot's tracer draws it above.
+                    const auto around = std::lower_bound(first,demo_.effects.end(),*shot-0.05f,
+                        [](const auto& effect,float time) { return effect.time < time; });
+                    const auto past = std::upper_bound(around,demo_.effects.end(),*shot+0.05f,
+                        [](float time,const auto& effect) { return time < effect.time; });
+                    const bool recorded = std::any_of(around,past,[&](const auto& effect) {
+                        if (effect.kind != "dispatch" || effect.name != "Tracer") return false;
+                        float apart = 0.0f;
+                        for (int axis = 0; axis < 3; ++axis) apart += (from[axis]-effect.start[axis])*(from[axis]-effect.start[axis]);
+                        return apart < 80.0f*80.0f;
+                    });
+                    if (recorded) continue;
+                    gmod::demo::CameraKey camera;
+                    float pitch = 0.0f, yaw = 0.0f;
+                    if (!gmod::demo::sample_player_look(demo_,recorder,*shot,pitch,yaw)) continue;
+                    const float to_radians = 3.14159265f/180.0f;
+                    const float aim[3]{std::cos(pitch*to_radians)*std::cos(yaw*to_radians),
+                                       std::cos(pitch*to_radians)*std::sin(yaw*to_radians),-std::sin(pitch*to_radians)};
+                    // Aimed from the eyes, as the bullet was.
+                    std::array<float,3> eyes = from;
+                    gmod::demo::PlayerPose body;
+                    if (gmod::demo::sample_recorder_camera(demo_,*shot,camera) && camera.origin_valid) {
+                        eyes = {camera.x,camera.y,camera.z+gmod::demo::player_eye_height(
+                            gmod::demo::sample_player(demo_.players[static_cast<std::size_t>(recorder)],*shot,body) ? body.flags : 0)};
+                    }
+                    constexpr float Range = 8192.0f;
+                    gmod::source::WorldTrace::Hit hit;
+                    const float distance = audio_assets_->trace.trace(eyes.data(),aim,Range,hit) ? hit.distance : Range;
+                    const std::array<float,3> to{eyes[0]+aim[0]*distance,eyes[1]+aim[1]*distance,eyes[2]+aim[2]*distance};
+                    if (streak(from,to,*shot,5000.0f)) ++streaks;
+                }
+            }
+            draw.count = static_cast<UINT>(vertices.size())-draw.first;
+            if (draw.count) {
+                if (g_headless) std::cout << "COMBAT_TRACERS time=" << time_ << " streaks=" << streaks << "\n";
                 draws.push_back(std::move(draw));
             }
+        }
+        {
+            // A bomb going off ("explosion_car"): the burst of fire, a tenth of a second long.
+            EffectDraw draw{static_cast<UINT>(vertices.size()),0,"",true,false,false,true};
+            const auto first = std::lower_bound(demo_.effects.begin(),demo_.effects.end(),time_-0.2f,
+                [](const auto& effect,float time) { return effect.time < time; });
+            for (auto effect = first; effect != demo_.effects.end() && effect->time <= time_; ++effect) {
+                if (effect->kind != "dispatch" || effect->name != "explosion_car") continue;
+                const float age = time_-effect->time;
+                const float size = std::max(effect->scale,0.05f);
+                if (age >= 0.15f) continue;
+                for (int layer = 0; layer < 3; ++layer) {
+                    const float radius = (120.0f+2600.0f*age)*size*(1.0f-0.25f*static_cast<float>(layer));
+                    for (const int corner : {0,1,2,0,2,3}) {
+                        const float x=corner==0 || corner==3 ? 0.0f : 1.0f;
+                        const float y=corner<2 ? 0.0f : 1.0f;
+                        vertices.push_back({{-effect->origin[0],effect->origin[2]+30.0f*size,-effect->origin[1]},
+                                            {x,y},1.0f-age/0.15f,radius,{1.0f,0.75f,0.53f}});
+                    }
+                }
+                if (g_headless) std::cout << "COMBAT_EXPLOSION event=" << effect->time << " time=" << time_ << "\n";
+            }
+            draw.count = static_cast<UINT>(vertices.size())-draw.first;
+            if (draw.count) draws.push_back(std::move(draw));
         }
         if (gmod::ui::settings().decals && !g_disable_blood_mist) {
             const auto first = std::lower_bound(demo_.effects.begin(),demo_.effects.end(),
@@ -6771,13 +9202,48 @@ private:
             if (gmod::ui::settings().muzzle_flash) {
                 const auto first = std::lower_bound(muzzle_smoke_.begin(),muzzle_smoke_.end(),
                     time_-gmod::demo::SmokeLifetime,[](const auto& effect,float time) { return effect.time < time; });
-                for (auto it=first;it!=muzzle_smoke_.end() && it->time<=time_;++it) append_smoke(*it,true);
+                for (auto it=first;it!=muzzle_smoke_.end() && it->time<=time_;++it)
+                    if (it->entity != own_shooter) append_smoke(*it,true);
             }
             if (gmod::ui::settings().decals) {
                 const auto first = std::lower_bound(demo_.effects.begin(),demo_.effects.end(),
                     time_-gmod::demo::SmokeLifetime,[](const auto& effect,float time) { return effect.time < time; });
                 for (auto it=first;it!=demo_.effects.end() && it->time<=time_;++it)
                     if (gmod::demo::surface_smoke_effect(*it)) append_smoke(*it,false);
+            }
+            {
+                // The smoke a bomb leaves ("explosion_car"): dark puffs thrown out and up, each
+                // twice its size and gone within eight to twenty seconds.
+                const auto first = std::lower_bound(demo_.effects.begin(),demo_.effects.end(),time_-20.0f,
+                    [](const auto& effect,float time) { return effect.time < time; });
+                for (auto it=first;it!=demo_.effects.end() && it->time<=time_;++it) {
+                    if (it->kind != "dispatch" || it->name != "explosion_car") continue;
+                    const float age = time_-it->time;
+                    const float size = std::max(it->scale,0.05f);
+                    std::uint32_t seed = static_cast<std::uint32_t>(it->time*1000.0f)*2654435761u+12345u;
+                    const auto random=[&] { seed=seed*1664525u+1013904223u; return static_cast<float>(seed>>8)/16777216.0f; };
+                    for (int particle=0;particle<28;++particle) {
+                        const float life = 8.0f+12.0f*random();
+                        const float out[3]{random()*2.0f-1.0f,random()*2.0f-1.0f,random()};
+                        const float throw_[3]{(random()*2.0f-1.0f)*2000.0f,(random()*2.0f-1.0f)*2000.0f,
+                                              (random()*2.0f-1.0f)*(0.25f+0.5f*random())*2000.0f};
+                        const float shade = (15.0f+20.0f*random())/255.0f;
+                        const float rise = 20.0f+40.0f*random();
+                        if (age >= life) continue;
+                        // Air resistance stops the throw within a second.
+                        const float travelled = (1.0f-std::exp(-3.0f*age))/3.0f;
+                        gmod::demo::SmokeParticle puff;
+                        puff.position = {it->origin[0]+(out[0]*100.0f+throw_[0]*travelled)*size,
+                                         it->origin[1]+(out[1]*100.0f+throw_[1]*travelled)*size,
+                                         it->origin[2]+(30.0f+out[2]*100.0f+std::fabs(throw_[2])*travelled+rise*age)*size};
+                        puff.color = {shade,shade,shade};
+                        puff.radius = (100.0f+100.0f*age/life)*size;
+                        puff.opacity = 0.7f*(1.0f-age/life);
+                        float distance = 0.0f;
+                        for (int i=0;i<3;++i) distance += (puff.position[i]-listener[i])*(puff.position[i]-listener[i]);
+                        smoke.push_back({puff,distance});
+                    }
+                }
             }
             std::stable_sort(smoke.begin(),smoke.end(),[](const Puff& a,const Puff& b) {
                 return a.distance > b.distance;
@@ -6795,7 +9261,684 @@ private:
             draw.count = static_cast<UINT>(vertices.size())-draw.first;
             if (draw.count) draws.push_back(std::move(draw));
         }
+        add_emergency_lights(renderer, vertices, draws);
         renderer.set_combat_effects(std::move(vertices),std::move(draws));
+    }
+
+    // Where a recorded light bar is, in the map's space: its car's place, that car's
+    // "vehicle_engine" attachment, then the bar's own networked offset from it.
+    std::optional<gmod::source::model::Matrix3x4> light_bar_world(
+        const gmod::demo::DemoProp& bar, const gmod::demo::DemoProp** carrier = nullptr) const {
+        gmod::demo::PropPose local;
+        if (hide_vehicles_ || !gmod::demo::sample_prop(bar, time_, local)) return std::nullopt;
+        int parent = -1;
+        for (const auto& key : bar.keys) {
+            if (key.time > time_ && parent >= 0) break;
+            if (key.parent >= 0) parent = key.parent;
+        }
+        const auto found = prop_by_entity_.find(parent);
+        if (found == prop_by_entity_.end()) return std::nullopt;
+        for (const int index : found->second) {
+            const auto& car = demo_.props[static_cast<std::size_t>(index)];
+            gmod::demo::PropPose pose;
+            if (!car.vehicle || !car.engine_attachment || !gmod::demo::sample_prop(car, time_, pose)) continue;
+            if (gmod::demo::timed_int_at(car.hidden, time_, 0) != 0) return std::nullopt;
+            const float origin[]{pose.x, pose.y, pose.z}, angles[]{pose.pitch, pose.yaw, pose.roll};
+            const float offset[]{local.x, local.y, local.z}, turn[]{local.pitch, local.yaw, local.roll};
+            if (carrier) *carrier = &car;
+            return rigid_compose(rigid_compose(gmod::source::model::matrix_from_source_angles(origin, angles),
+                                               *car.engine_attachment),
+                                 gmod::source::model::matrix_from_source_angles(offset, turn));
+        }
+        return std::nullopt;
+    }
+
+    // What a car's lamps are doing, from its recorded switches (cl_vehicle_lights).
+    struct CarLamps {
+        bool head = false, engine = false, reverse = false, lights_on = false;
+        float brake = 0.0f;            // 0, 1.5 under the foot brake, 2 with the hand brake as well
+        bool indicating = false, hazard = false, side = false, indicator_lit = false;
+        float indicator_level = 0.0f;  // how far its bulbs have lit or faded
+    };
+    CarLamps car_lamps(const gmod::demo::DemoProp& car, const gmod::demo::PropPose& pose, float cycle) const {
+        using gmod::demo::timed_int_at;
+        CarLamps lamps;
+        lamps.head = timed_int_at(car.headlights, time_, 0) != 0;
+        lamps.engine = timed_int_at(car.engine_on, time_, 0) != 0;
+        const bool hand = timed_int_at(car.hand_brake, time_, 0) != 0;
+        if (lamps.engine && timed_int_at(car.foot_brake, time_, 0) != 0) lamps.brake = hand ? 2.0f : 1.5f;
+        gmod::demo::PropPose before;
+        if (!hand && gmod::demo::sample_prop(car, time_ - 0.1f, before)) {
+            // Reversing: moving the way the script calls the car's right, its rear.
+            const float origin[3]{}, angles[]{pose.pitch, pose.yaw, pose.roll};
+            const auto turn = gmod::source::model::matrix_from_source_angles(origin, angles);
+            const float speed = -((pose.x - before.x) * turn[1] + (pose.y - before.y) * turn[5]
+                                  + (pose.z - before.z) * turn[9]) / 0.1f;
+            lamps.reverse = speed > 10.0f && speed < 2000.0f;
+        }
+        lamps.lights_on = lamps.head || ((lamps.brake > 0.0f || lamps.reverse) && lamps.engine);
+        lamps.hazard = timed_int_at(car.hazard, time_, 0) != 0;
+        const auto blinking = [&](float when) {
+            return (timed_int_at(car.engine_on, when, 0) != 0 && timed_int_at(car.indicating, when, 0) != 0)
+                || timed_int_at(car.hazard, when, 0) != 0;
+        };
+        lamps.indicating = blinking(time_);
+        lamps.side = timed_int_at(car.indicator_side, time_, 0) != 0;
+        if (lamps.indicating && cycle > 0.0f) {
+            // The blinking starts when it was switched on: the latest change before which it was off.
+            const auto last = [](const std::vector<gmod::demo::TimedInt>& keys, float when) {
+                float found = -1e30f;
+                for (const auto& key : keys) {
+                    if (key.time > when) break;
+                    found = key.time;
+                }
+                return found;
+            };
+            float start = time_;
+            for (int step = 0; step < 32; ++step) {
+                const float edge = std::max({last(car.engine_on, start - 1e-4f), last(car.indicating, start - 1e-4f),
+                                             last(car.hazard, start - 1e-4f)});
+                if (edge < -1e29f) break;
+                start = edge;
+                if (!blinking(edge - 1e-3f)) break;
+            }
+            const float phase = std::fmod(std::max(time_ - start, 0.0f), cycle * 2.0f);
+            lamps.indicator_lit = phase < cycle;
+            lamps.indicator_level = lamps.indicator_lit ? std::min(phase / 0.04f, 1.0f)
+                : std::clamp(1.0f - (phase - cycle) / std::min(0.15f, cycle), 0.0f, 1.0f);
+        }
+        return lamps;
+    }
+    // Whether the car's lamp texture comes with the masks the game lights its lenses through;
+    // without them it draws its older, larger glows.
+    bool car_has_lens_glow(const gmod::demo::DemoProp&) const { return false; }
+
+    // Emergency lamps, as cl_vehicle_lights draws them while a car's "slights" switch is on:
+    // the lamps its vehicle script lists flash through their patterns, and a light bar's
+    // cells through the pattern its state picks (nobody driving, siren on, or neither).
+    void add_emergency_lights(Dx12Foundation& renderer, std::vector<EffectVertex>& vertices,
+                              std::vector<EffectDraw>& draws) {
+        if (!outfit_) {
+            renderer.set_moving_lights({}, {});
+            return;
+        }
+        const auto eye = renderer.listener_source();
+        const float night = std::clamp(day_twilight_, 0.0f, 1.0f);
+        EffectDraw draw{static_cast<UINT>(vertices.size()),0,"",true,false,false,true};
+        // A glow facing the eye, `wide` by `tall` across, a little towards the eye so the
+        // car's own body does not cut it in half.
+        const auto glow = [&](const float at[3], float wide, float tall, const float rgb[3], float strength) {
+            float to_eye[3]{eye[0]-at[0], eye[1]-at[1], eye[2]-at[2]};
+            const float away = std::sqrt(to_eye[0]*to_eye[0]+to_eye[1]*to_eye[1]+to_eye[2]*to_eye[2]);
+            if (away < 1.0f || strength <= 0.0f) return;
+            for (float& value : to_eye) value /= away;
+            float right[3]{-to_eye[1], to_eye[0], 0.0f};
+            const float flat = std::sqrt(right[0]*right[0]+right[1]*right[1]);
+            if (flat < 0.001f) { right[0] = 1.0f; right[1] = 0.0f; } else { right[0] /= flat; right[1] /= flat; }
+            const float up[3]{to_eye[1]*right[2]-to_eye[2]*right[1], to_eye[2]*right[0]-to_eye[0]*right[2],
+                              to_eye[0]*right[1]-to_eye[1]*right[0]};
+            const float pull = std::min(away*0.5f, 10.0f);
+            const float middle[3]{at[0]+to_eye[0]*pull, at[1]+to_eye[1]*pull, at[2]+to_eye[2]*pull};
+            // The game's glow texture is a small bright middle in a wide faint skirt; the
+            // plain round falloff drawn here is laid three times to that shape.
+            const float layers[3][2]{{0.18f,0.5f},{0.45f,0.07f},{1.0f,0.012f}};
+            for (const auto& layer : layers) {
+                for (const int corner : {0,1,2,0,2,3}) {
+                    const float x = corner == 0 || corner == 3 ? -0.5f : 0.5f, y = corner < 2 ? -0.5f : 0.5f;
+                    const float w = wide*layer[0]*x, h = tall*layer[0]*y;
+                    const float p[3]{middle[0]+right[0]*w+up[0]*h, middle[1]+right[1]*w+up[1]*h,
+                                     middle[2]+right[2]*w+up[2]*h};
+                    vertices.push_back({{-p[0],p[2],-p[1]},{x+0.5f,y+0.5f},strength*layer[1],0.0f,
+                                        {rgb[0]/255.0f,rgb[1]/255.0f,rgb[2]/255.0f}});
+                }
+            }
+        };
+        const auto place = [](const gmod::source::model::Matrix3x4& m, const float at[3], float out[3]) {
+            for (int row = 0; row < 3; ++row)
+                out[row] = m[row*4]*at[0]+m[row*4+1]*at[1]+m[row*4+2]*at[2]+m[row*4+3];
+        };
+        const auto turn = [](const gmod::source::model::Matrix3x4& m, const float way[3], float out[3]) {
+            for (int row = 0; row < 3; ++row) out[row] = m[row*4]*way[0]+m[row*4+1]*way[1]+m[row*4+2]*way[2];
+        };
+        const float white[3]{255.0f,255.0f,255.0f};
+        int lamps = 0, cells = 0;
+        std::vector<MovingBeam> beams;
+        std::vector<MovingLamp> pools;
+        // The script's darkness: night, or how little light falls on the place.
+        const auto dark_at = [&](const float at[3]) {
+            const auto cube = ambient_at(at, 24.0f);
+            float sum[3]{};
+            for (int face = 0; face < 6; ++face)
+                for (int channel = 0; channel < 3; ++channel) sum[channel] += cube.color[face][channel] / 6.0f;
+            const float length = std::sqrt(sum[0]*sum[0]+sum[1]*sum[1]+sum[2]*sum[2]);
+            return std::max(night, 1.0f - std::clamp(length / 0.3f, 0.0f, 1.0f));
+        };
+        const float eye_dark = dark_at(eye.data());
+        const auto distance_to_eye = [&](const float at[3]) {
+            return std::sqrt((at[0]-eye[0])*(at[0]-eye[0])+(at[1]-eye[1])*(at[1]-eye[1])+(at[2]-eye[2])*(at[2]-eye[2]));
+        };
+        // A pool of light on the street: the engine's dynamic light, with a cone when `way` is given.
+        const auto pool = [&](const float at[3], const float* way, float cone, const float rgb[3], float brightness, float reach) {
+            MovingLamp lamp{};
+            for (int axis = 0; axis < 3; ++axis) {
+                lamp.at[axis] = at[axis];
+                lamp.color[axis] = rgb[axis] / 255.0f * brightness;
+                lamp.way[axis] = way ? way[axis] : 0.0f;
+            }
+            lamp.reach = reach;
+            lamp.cos_outer = way ? std::cos(cone * 0.0174533f) : 2.0f;
+            lamp.cos_inner = way ? std::cos(cone * 0.4f * 0.0174533f) : 2.0f;
+            pools.push_back(lamp);
+        };
+        // A projected light, as the game's ProjectedTexture: from `at`, along the first axis of
+        // `turn`, `across` and `tall` degrees wide and high.
+        const auto beam = [&](const gmod::source::model::Matrix3x4& turn, float across, float tall, float near_z, float far_z,
+                              const float rgb[3], float brightness) {
+            MovingBeam light{};
+            for (int axis = 0; axis < 3; ++axis) {
+                light.at[axis] = turn[axis*4+3];
+                light.ahead[axis] = turn[axis*4];
+                light.up[axis] = turn[axis*4+2];
+                light.color[axis] = rgb[axis] / 255.0f * brightness;
+            }
+            light.tan_across = std::tan(across * 0.5f * 0.0174533f);
+            light.tan_up = std::tan(tall * 0.5f * 0.0174533f);
+            light.near_z = near_z;
+            light.far_z = far_z;
+            beams.push_back(light);
+        };
+        // A far lamp shrinks to a few pixels, so the game gives it a corona of fixed size on the
+        // screen: it fades in as the lamp shrinks, with a halo, and by day a centre burnt to yellow.
+        const auto far_corona = [&](const float at[3], float visible, float r, float g, float b) {
+            const float size = distance_to_eye(at) * (16.0f - 4.0f * eye_dark) / 960.0f;
+            if (size <= 0.0f) return;
+            const float fade = std::clamp(2.0f - 8.0f / size, 0.0f, 1.0f) * visible;
+            if (fade <= 0.0f) return;
+            const float peak = std::max({r, g, b, 1.0f});
+            const float core = fade * std::min(1.5f * peak / 255.0f, 1.0f);
+            const float bright[3]{r / peak * 255.0f, g / peak * 255.0f, b / peak * 255.0f};
+            glow(at, size, size, bright, core);
+            glow(at, size * 4.0f, size * 4.0f, bright, core * (0.4f + 0.05f * eye_dark));
+            const float hot = core * (1.0f - eye_dark);
+            const float burnt[3]{bright[0], bright[1] + (255.0f - bright[1]) * 0.7f, bright[2] + (255.0f - bright[2]) * 0.25f};
+            if (hot > 0.0f) glow(at, size * 0.6f, size * 0.6f, burnt, hot);
+        };
+        const auto axis_of = [](const float angles[3], int column, float sign, float out[3]) {
+            const float none[3]{};
+            const auto m = gmod::source::model::matrix_from_source_angles(none, angles);
+            for (int row = 0; row < 3; ++row) out[row] = sign * m[row*4+column];
+        };
+        // Lamps close together share one pool, pushed out in front of them (the script's groupLamps).
+        struct LampGroup { float first[3]; float at[3]{}; float way[3]{}; int count = 0; float spread = 0.0f; bool aimed = false; };
+        const auto grouped = [](const std::vector<std::array<float, 6>>& lamps, float radius, float offset) {
+            std::vector<LampGroup> groups;
+            for (const auto& lamp : lamps) {
+                LampGroup* group = nullptr;
+                float apart = 0.0f;
+                for (auto& other : groups) {
+                    apart = std::sqrt((other.first[0]-lamp[0])*(other.first[0]-lamp[0])+(other.first[1]-lamp[1])*(other.first[1]-lamp[1])
+                                      +(other.first[2]-lamp[2])*(other.first[2]-lamp[2]));
+                    if (apart < radius) { group = &other; break; }
+                }
+                if (!group) {
+                    groups.push_back({});
+                    group = &groups.back();
+                    std::copy_n(lamp.begin(), 3, group->first);
+                    apart = 0.0f;
+                }
+                for (int axis = 0; axis < 3; ++axis) { group->at[axis] += lamp[axis]; group->way[axis] += lamp[axis+3]; }
+                ++group->count;
+                group->spread = std::max(group->spread, apart);
+            }
+            for (auto& group : groups) {
+                for (float& value : group.at) value /= static_cast<float>(group.count);
+                const float length = std::sqrt(group.way[0]*group.way[0]+group.way[1]*group.way[1]+group.way[2]*group.way[2]);
+                group.aimed = length * length >= 0.01f;
+                if (group.aimed)
+                    for (int axis = 0; axis < 3; ++axis) { group.way[axis] /= length; group.at[axis] += group.way[axis] * offset; }
+            }
+            return groups;
+        };
+        int car_lamps_lit = 0, placed_lit = 0;
+        // A car's own lamps: headlights and the beam they throw, tail lights that brighten under
+        // braking and whiten in reverse, and indicators.
+        for (const auto& car : demo_.props) {
+            if (hide_vehicles_ || !car.vehicle
+                || (car.headlights.empty() && car.foot_brake.empty() && car.indicating.empty() && car.hazard.empty())
+                || gmod::demo::timed_int_at(car.hidden, time_, 0) != 0) continue;
+            const auto found = outfit_->registry.vehicle_lights.find(gmod::demo::timed_text_at(car.vehicle_id, time_));
+            gmod::demo::PropPose pose;
+            if (found == outfit_->registry.vehicle_lights.end() || !gmod::demo::sample_prop(car, time_, pose)) continue;
+            const auto& def = found->second;
+            const CarLamps state = car_lamps(car, pose, def.cycle);
+            if (!state.lights_on && !state.indicating) continue;
+            const float origin[]{pose.x, pose.y, pose.z}, angles[]{pose.pitch, pose.yaw, pose.roll};
+            const auto world = gmod::source::model::matrix_from_source_angles(origin, angles);
+            const bool in_range = distance_to_eye(origin) < 1000.0f;
+            const bool cast = in_range && dark_at(origin) > 0.1f;
+            const bool lens = car_has_lens_glow(car);
+            // Where a lamp is, how far, and how the eye's line to it lies against `column` of its turn.
+            const auto seen = [&](const gmod::demo::VehicleLightDef::Lamp& lamp, bool summed, int column, float sign, float at[3], float& away) {
+                place(world, lamp.at.data(), at);
+                float way[3];
+                if (summed) {
+                    // The script adds the lamp's angles to the car's instead of turning by both.
+                    const float sum[3]{lamp.angles[0]+pose.pitch, lamp.angles[1]+pose.yaw, lamp.angles[2]+pose.roll};
+                    axis_of(sum, column, sign, way);
+                } else {
+                    float local[3];
+                    axis_of(lamp.angles.data(), column, sign, local);
+                    turn(world, local, way);
+                }
+                away = distance_to_eye(at);
+                if (away < 1.0f) return -2.0f;
+                return ((at[0]-eye[0])*way[0]+(at[1]-eye[1])*way[1]+(at[2]-eye[2])*way[2]) / away;
+            };
+            if (state.head) {
+                float rgb[3]{def.head_color[0], def.head_color[1], def.head_color[2]};
+                for (const auto& key : car.headlight_colors) {
+                    if (key.time > time_) break;
+                    if (key.r >= 0.0f) { rgb[0] = key.r; rgb[1] = key.g; rgb[2] = key.b; }
+                    else std::copy_n(def.head_color, 3, rgb);
+                }
+                // Both lamps share one beam from between them, tipped 15 degrees down.
+                float middle[3]{};
+                int count = 0;
+                const gmod::demo::VehicleLightDef::Lamp* first = nullptr;
+                for (const auto& lamp : def.head) {
+                    if (lamp.extra) continue;
+                    for (int axis = 0; axis < 3; ++axis) middle[axis] += lamp.at[axis];
+                    if (!first) first = &lamp;
+                    ++count;
+                }
+                if (count > 0 && in_range) {
+                    for (float& value : middle) value /= static_cast<float>(count);
+                    const float tipped[3]{first->angles[0]+15.0f, first->angles[1]+90.0f, first->angles[2]};
+                    beam(rigid_compose(world, gmod::source::model::matrix_from_source_angles(middle, tipped)),
+                         125.0f, 50.0f, 20.0f, 1000.0f, rgb, (night + 0.2f) * 2.0f);
+                }
+                for (const auto& lamp : def.head) {
+                    float at[3], away = 0.0f;
+                    const float dot = seen(lamp, true, 1, -1.0f, at, away);
+                    const float degrees = std::acos(std::clamp(dot, -1.0f, 1.0f)) * 57.29578f;
+                    if (dot < -1.5f || degrees >= 90.0f) continue;
+                    const float facing = 1.0f - std::max(0.0f, degrees - 80.0f) / 10.0f;
+                    ++car_lamps_lit;
+                    if (lens) {
+                        const float half[3]{rgb[0]*0.5f, rgb[1]*0.5f, rgb[2]*0.5f};
+                        const float size = (55.0f * eye_dark + 20.0f) * facing;
+                        if (away < 4000.0f) glow(at, size, size, half, 1.0f);
+                        far_corona(at, facing, (rgb[0]+255.0f)*0.5f, (rgb[1]+255.0f)*0.5f, (rgb[2]+255.0f)*0.5f);
+                    } else if (away < 4000.0f) {
+                        const float wide = (75.0f * night + 50.0f) * facing;
+                        const float tall = wide * (0.5f - night * 0.25f);
+                        glow(at, wide * (1.0f + night / 4.0f), tall, rgb, 1.0f);
+                        glow(at, wide, wide, rgb, 1.0f);
+                        glow(at, wide * 0.25f, tall * 0.25f, white, 100.0f / 255.0f);
+                    }
+                }
+            }
+            if (!def.tail.empty() && state.lights_on) {
+                const float red[3]{255.0f, 65.0f, 50.0f};
+                if (cast) {
+                    std::vector<std::array<float, 6>> list;
+                    for (const auto& lamp : def.tail) {
+                        if (lamp.extra) continue;
+                        float way[3];
+                        axis_of(lamp.angles.data(), 1, 1.0f, way);
+                        list.push_back({lamp.at[0], lamp.at[1], lamp.at[2], way[0], way[1], way[2]});
+                    }
+                    const float brightness = night * (1.5f + (state.reverse ? 1.0f : state.brake)) + 0.5f;
+                    for (const auto& group : grouped(list, 100.0f, 12.0f)) {
+                        float at[3], way[3];
+                        place(world, group.at, at);
+                        turn(world, group.way, way);
+                        pool(at, group.aimed ? way : nullptr, 80.0f, state.reverse ? white : red, brightness,
+                             160.0f + group.spread * 0.5f);
+                    }
+                }
+                for (const auto& lamp : def.tail) {
+                    float at[3], away = 0.0f;
+                    const float dot = seen(lamp, true, 1, -1.0f, at, away);
+                    const float size = dot * 57.29578f;   // the script's own measure of how square on it is seen
+                    if (dot < -1.5f || size < 0.0f) continue;
+                    ++car_lamps_lit;
+                    if (lens) {
+                        const float level = state.brake > 0.0f ? 0.85f : state.head ? 0.6f : 0.0f;
+                        const float much = state.brake > 0.0f ? 1.0f : 0.0f;
+                        if (level > 0.0f) far_corona(at, std::min(size / 20.0f, 1.0f), 255.0f * level, (28.0f + 12.0f * much) * level, (18.0f + 4.0f * much) * level);
+                        else if (state.reverse) far_corona(at, std::min(size / 20.0f, 1.0f), 127.5f, 127.5f, 127.5f);
+                    } else if (away < 4000.0f) {
+                        const float wide = size * night + size * 0.75f + state.brake * size * 0.5f;
+                        const float tall = wide * (0.5f - night * 0.25f);
+                        glow(at, wide * (1.0f + night / 4.0f), tall, red, 1.0f);
+                        glow(at, wide, wide * 0.8f, red, 1.0f);
+                        // Whiter in the middle: the red with a fifth of its saturation taken off.
+                        const float pale[3]{255.0f, 112.0f, 101.0f};
+                        if (state.reverse) glow(at, wide, wide * 0.8f, white, 100.0f / 255.0f);
+                        else glow(at, wide * 0.5f, tall * 0.25f, pale, 1.0f);
+                    }
+                }
+            }
+            if (!def.indicators.empty() && state.indicating) {
+                const float amber[3]{255.0f, 195.0f, 20.0f};
+                // The lamps listed are one side's; the other side's are those mirrored.
+                for (int mirrored = 0; mirrored < 2; ++mirrored) {
+                    if (!(state.hazard || (mirrored == 0) == state.side)) continue;
+                    std::vector<gmod::demo::VehicleLightDef::Lamp> side = def.indicators;
+                    if (mirrored)
+                        for (auto& lamp : side) {
+                            lamp.at[0] = def.mirror_x * 2.0f - lamp.at[0];
+                            lamp.angles[1] = 180.0f - lamp.angles[1];
+                        }
+                    if (cast && state.indicator_level > 0.0f) {
+                        std::vector<std::array<float, 6>> list;
+                        for (const auto& lamp : side) {
+                            float way[3];
+                            axis_of(lamp.angles.data(), 0, -1.0f, way);
+                            list.push_back({lamp.at[0], lamp.at[1], lamp.at[2], way[0], way[1], way[2]});
+                        }
+                        for (const auto& group : grouped(list, 60.0f, 10.0f)) {
+                            float at[3], way[3];
+                            place(world, group.at, at);
+                            turn(world, group.way, way);
+                            pool(at, group.aimed ? way : nullptr, 75.0f, amber, (night * 2.0f + 1.2f) * state.indicator_level,
+                                 120.0f + group.spread * 0.5f);
+                        }
+                    }
+                    if (!state.indicator_lit) continue;
+                    for (const auto& lamp : side) {
+                        float at[3], away = 0.0f;
+                        // Seen from in front of the lamp, which looks back along its own forward.
+                        const float dot = seen(lamp, false, 0, 1.0f, at, away);
+                        if (dot < 0.0f) continue;
+                        ++car_lamps_lit;
+                        if (lens) {
+                            far_corona(at, 1.0f, 255.0f, 105.0f, 0.0f);
+                        } else if (away < 4000.0f) {
+                            const float size = std::clamp((night + 0.1f) * 48.0f, 32.0f, 64.0f);
+                            const float warm[3]{255.0f, 225.0f, 200.0f};
+                            glow(at, size, size * 0.7f, amber, 1.0f);
+                            glow(at, size, size * 0.7f, amber, 1.0f);
+                            glow(at, size * 0.8f, size * 0.5f, warm, 1.0f);
+                            glow(at, size * 0.5f, size * 0.3f, white, 100.0f / 255.0f);
+                        }
+                    }
+                }
+            }
+        }
+        // Lamps players place (prop_lamp, by model, and prop_lamp_spot): a projected light while
+        // "show_spot" is on, and a flare where the bulb is.
+        struct LampLook { const char* model; float at[3]; float angles[3]; float fov, reach; int flare; };  // flare: 0 none, 1 round, 2 the spotlight's
+        static const LampLook Looks[]{
+            {"models/ayjay/props/environment/street_lamp.mdl", {0,0,125}, {90,0,0}, 120, 100, 0},
+            {"models/perpheads/props/furniture_lamp01a.mdl", {0,0,30}, {90,0,0}, 120, 100, 1},
+            {"models/jarheads/props/ceiling_lamp_3.mdl", {0,0,0}, {90,0,0}, 120, 250, 1},
+            {"models/ayjay/props/environment/street/porchlight.mdl", {0,6,-5}, {90,0,0}, 120, 150, 1},
+            {"models/perpheads/props/fluroescent_lightstrip01a.mdl", {0,0,0}, {90,0,0}, 120, 250, 1},
+            {"models/perpheads/props/lamp_ceiling_hanging.mdl", {0,0,0}, {90,0,0}, 120, 250, 1},
+            {"models/perpheads/props/frutiger_light_strip.mdl", {0,0,0}, {90,0,0}, 120, 250, 1},
+            {"models/jarheads/props/woodburner_server.mdl", {12,0,16}, {0,90,0}, 150, 450, 0},
+            {"models/perpheads/props/industrial_lamp.mdl", {0,0,0}, {90,0,0}, 160, 450, 1},
+            {"models/perpheads/props/light_spotlight01_lamp.mdl", {9,0,4}, {0,0,0}, 60, 500, 2},
+        };
+        for (const auto& prop : demo_.props) {
+            if (prop.lamp_on.empty() || gmod::demo::timed_int_at(prop.lamp_on, time_, 0) == 0
+                || gmod::demo::timed_int_at(prop.hidden, time_, 0) != 0) continue;
+            const auto path = demo_.model_paths_by_index.find(prop.model);
+            gmod::demo::PropPose pose;
+            if (path == demo_.model_paths_by_index.end() || !gmod::demo::sample_prop(prop, time_, pose)) continue;
+            std::string model = path->second;
+            for (char& letter : model) letter = letter == '\\' ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+            const LampLook* look = nullptr;
+            for (const auto& known : Looks)
+                if (model == known.model) look = &known;
+            if (!look) {
+                if (g_headless && unknown_lamps_logged_.insert(model).second)
+                    std::cout << "LAMP_MODEL_UNKNOWN " << model << " entity=" << prop.entity << "\n";
+                continue;
+            }
+            // The colour chosen for the lamp, or the colour the entity is drawn with.
+            float rgb[3]{255.0f, 255.0f, 255.0f}, drawn[3]{255.0f, 255.0f, 255.0f};
+            for (const auto& key : prop.render_colors) {
+                if (key.time > time_) break;
+                drawn[0] = key.r; drawn[1] = key.g; drawn[2] = key.b;
+            }
+            std::copy_n(drawn, 3, rgb);
+            for (const auto& key : prop.lamp_colors) {
+                if (key.time > time_) break;
+                if (key.r + key.g + key.b > 0.0f) { rgb[0] = key.r; rgb[1] = key.g; rgb[2] = key.b; }
+                else std::copy_n(drawn, 3, rgb);
+            }
+            const float origin[]{pose.x, pose.y, pose.z}, angles[]{pose.pitch, pose.yaw, pose.roll};
+            const auto world = gmod::source::model::matrix_from_source_angles(origin, angles);
+            const auto aim = rigid_compose(world, gmod::source::model::matrix_from_source_angles(look->at, look->angles));
+            ++placed_lit;
+            const float bulb[3]{aim[3], aim[7], aim[11]};
+            if (distance_to_eye(bulb) < 6000.0f) beam(aim, look->fov, look->fov, 4.0f, look->reach, rgb, 1.0f);
+            if (look->flare == 0) continue;
+            const float local_bulb[3]{look->flare == 2 ? 8.0f : look->at[0], look->at[1], look->at[2]};
+            float at[3];
+            place(world, local_bulb, at);
+            const float view[3]{at[0]-eye[0], at[1]-eye[1], at[2]-eye[2]};
+            const float away = distance_to_eye(at);
+            // The script measures how square on the lamp is seen without making the line to it
+            // one long, so its flare grows with distance until it is as large as it gets.
+            const float along = look->flare == 2
+                ? -(view[0]*world[0]+view[1]*world[4]+view[2]*world[8])
+                : std::fabs(view[0]*world[2]+view[1]*world[6]+view[2]*world[10]);
+            if (along < 0.0f || away < 1.0f) continue;
+            const float size = std::clamp(away * 2.0f * (along / 180.0f), 0.0f, 148.0f);
+            if (size <= 0.0f) continue;
+            const float alpha = 1.5f * std::clamp(1000.0f - std::clamp(away, 32.0f, 800.0f), 30.0f, 60.0f);
+            glow(at, size, size, drawn, alpha / 255.0f);
+            if (look->flare == 2) {
+                glow(at, size * 0.6f, size * 0.3f, drawn, alpha / 255.0f);
+                glow(at, size * 1.5f, size * 0.3f, drawn, std::max(alpha - 50.0f, 0.0f) / 255.0f);
+            } else {
+                glow(at, size * 0.6f, size * 0.6f, drawn, alpha / 255.0f);
+                glow(at, size * 1.8f, size * 0.3f, drawn, std::min(alpha + 50.0f, 255.0f) / 255.0f);
+            }
+        }
+        // The lamps on the car itself.
+        for (const auto& car : demo_.props) {
+            if (hide_vehicles_ || !car.vehicle || car.siren_lights.empty()
+                || gmod::demo::timed_int_at(car.siren_lights, time_, 0) == 0
+                || gmod::demo::timed_int_at(car.hidden, time_, 0) != 0) continue;
+            const auto def = outfit_->registry.vehicle_sirens.find(gmod::demo::timed_text_at(car.vehicle_id, time_));
+            gmod::demo::PropPose pose;
+            if (def == outfit_->registry.vehicle_sirens.end() || def->second.lights.empty()
+                || !gmod::demo::sample_prop(car, time_, pose)) continue;
+            const float origin[]{pose.x, pose.y, pose.z}, angles[]{pose.pitch, pose.yaw, pose.roll};
+            const auto world = gmod::source::model::matrix_from_source_angles(origin, angles);
+            const auto steps = static_cast<long long>(def->second.lights.front().pattern.size());
+            const auto step = static_cast<std::size_t>(
+                ((static_cast<long long>(std::floor(time_/0.055f))+car.entity*7ll)%steps+steps)%steps);
+            for (const auto& light : def->second.lights) {
+                if (step >= light.pattern.size() || !light.pattern[step]) continue;
+                if (light.cast > 0 && static_cast<std::size_t>(light.cast) <= light.positions.size()
+                    && distance_to_eye(origin) < 1000.0f && dark_at(origin) > 0.1f) {
+                    // The pool the flashing lamp throws on the street, from a little above it.
+                    float at[3];
+                    place(world, light.positions[static_cast<std::size_t>(light.cast - 1)].data(), at);
+                    at[2] += 20.0f;
+                    pool(at, nullptr, 0.0f, light.color, night * 1.5f + 2.5f, 400.0f);
+                }
+                for (const auto& local : light.positions) {
+                    float at[3];
+                    place(world, local.data(), at);
+                    if (light.direction != 0) {
+                        // Seen only from the side the lamp faces: the car's front is its +Y.
+                        const float ways[4][3]{{0,-1,0},{0,1,0},{-1,0,0},{1,0,0}};
+                        float into[3];
+                        turn(world, ways[light.direction-1], into);
+                        float view[3]{at[0]-eye[0], at[1]-eye[1], at[2]-eye[2]};
+                        const float away = std::sqrt(view[0]*view[0]+view[1]*view[1]+view[2]*view[2]);
+                        if (away < 1.0f) continue;
+                        const float facing = (view[0]*into[0]+view[1]*into[1]+view[2]*into[2])/away;
+                        if (std::acos(std::clamp(facing,-1.0f,1.0f))*57.29578f > light.cone) continue;
+                    }
+                    const float wide = light.size*night+light.size*0.75f;
+                    const float tall = wide*(light.squish >= 0.0f ? light.squish : 0.4f-night*0.2f);
+                    glow(at, wide*(1.0f+night/4.0f), tall, light.color, 1.0f);
+                    glow(at, wide, wide*0.6f, light.color, 1.0f);
+                    glow(at, wide*0.65f, tall*0.65f, white, 100.0f/255.0f);
+                    ++lamps;
+                }
+            }
+        }
+        // Light bars. A bar's cells, in its own space (sh_vehicles.lua): four along the front
+        // and the rear of each half, counted out from the middle, and three round each end.
+        struct Cell { int side; float column; int row; float at[3]; float normal[3]; };  // row: 0 front, 1 rear, 2 end
+        static const std::vector<Cell> Cells = [] {
+            std::vector<Cell> cells;
+            for (int side = 1; side <= 2; ++side) {
+                const float sign = static_cast<float>(side*2-3);
+                for (int n = 1; n <= 4; ++n) {
+                    const float column = 5.5f+sign*(static_cast<float>(n)-0.5f), x = sign*static_cast<float>(n*6-3);
+                    cells.push_back({side,column,0,{x,7.2f,4.2f},{0,1,0}});
+                    cells.push_back({side,column,1,{x,-7.2f,4.2f},{0,-1,0}});
+                }
+                const float end = side == 1 ? 1.0f : 10.0f;
+                cells.push_back({side,end,0,{sign*26.5f,5.0f,4.2f},{sign*0.7f,0.71f,0}});
+                cells.push_back({side,end,2,{sign*29.2f,-1.0f,4.2f},{sign,0.05f,0}});
+                cells.push_back({side,end,1,{sign*26.5f,-5.9f,4.2f},{sign*0.48f,-0.88f,0}});
+            }
+            return cells;
+        }();
+        // What a cell shows at a step (counted from 1): 0 nothing, 1 its side's colour, 2 white.
+        const auto flash = [](int step, int first, int count) {
+            const int offset = step-first;
+            return offset >= 0 && offset < count*2 && offset%2 == 0;
+        };
+        const auto ring = [](const Cell& cell) { return std::fabs(cell.column-5.5f)+0.5f; };
+        const auto wig_wag = [&](const Cell& cell, int step) { return flash(step, cell.side == 1 ? 1 : 9, 3) ? 1 : 0; };
+        const auto sweep = [&](const Cell& cell, int step, bool outward, float& level) {
+            const float distance = static_cast<float>(outward ? step : 6-step)-ring(cell);
+            if (distance == 0.0f) return 1;
+            if (distance == (outward ? 1.0f : -1.0f)) { level = 0.35f; return 1; }
+            return 0;
+        };
+        for (const auto& bar : demo_.props) {
+            if (!bar.light_bar) continue;
+            const gmod::demo::DemoProp* car = nullptr;
+            const auto world = light_bar_world(bar, &car);
+            if (!world || !car || gmod::demo::timed_int_at(car->siren_lights, time_, 0) == 0) continue;
+            const bool siren = gmod::demo::timed_int_at(car->siren, time_, 0) != 0;
+            const bool loud = siren && gmod::demo::timed_int_at(car->siren_loud, time_, 0) != 0;
+            bool driven = false;
+            for (const auto& owner : car->owners) {
+                if (owner.time > time_) break;
+                driven = owner.owner >= 0;
+            }
+            // 0 pursuit sweep and wig-wag, 1 code 3, 2 takedown with its own rear, 3 parked.
+            const int pattern = loud ? 2 : !driven ? 3 : siren ? 1 : 0;
+            const int counts[4]{26,16,12,8};
+            const float times[4]{0.065f,0.067f,0.033f,0.07f};
+            const auto step_of = [&](float each, int count) {
+                const long long raw = static_cast<long long>(std::floor(time_/each))+car->entity*7ll;
+                return static_cast<int>((raw%count+count)%count)+1;
+            };
+            const int step = step_of(times[pattern], counts[pattern]);
+            const int rear_step = step_of(0.045f, 8);
+            float cast_sum[2][3]{}, cast_weight[2]{};
+            const auto colors = outfit_->registry.vehicle_sirens.find(gmod::demo::timed_text_at(car->vehicle_id, time_));
+            const float fallback[2][3]{{20.0f,155.0f,255.0f},{247.0f,68.0f,79.0f}};
+            const auto& sides = colors == outfit_->registry.vehicle_sirens.end() ? fallback : colors->second.bar_colors;
+            for (const auto& cell : Cells) {
+                float level = 1.0f;
+                int shown = 0;
+                if (pattern == 0) {
+                    shown = step <= 5 ? sweep(cell, step, true, level)
+                        : step <= 10 ? sweep(cell, step-5, false, level) : wig_wag(cell, step-10);
+                } else if (pattern == 1) {
+                    shown = cell.row != 1 ? (flash(step, cell.side == 1 ? 1 : 9, 4) ? 1 : 0)
+                        : (flash((step-1)%8+1, ring(cell) >= 3.0f ? 1 : 5, 2) ? 1 : 0);
+                } else if (pattern == 2) {
+                    if (cell.row == 1) {
+                        shown = flash(rear_step, static_cast<int>(cell.column)%2 == 1 ? 1 : 5, 2) ? 1 : 0;
+                    } else if (cell.row == 0 && ring(cell) <= 2.0f && (step == 5 || step == 11)) shown = 2;
+                    else shown = flash(step, cell.side == 1 ? 1 : 7, 2) ? 1 : 0;
+                } else {
+                    shown = flash(step, (cell.side == 1) == (cell.row != 1) ? 1 : 5, 2) ? 1 : 0;
+                }
+                if (shown == 0) continue;
+                const float soft[3]{200.0f,200.0f,200.0f};
+                const float* rgb = shown == 2 ? soft : sides[cell.side-1];
+                if (cell.row != 1) {
+                    for (int channel = 0; channel < 3; ++channel) cast_sum[cell.side-1][channel] += rgb[channel] * level;
+                    cast_weight[cell.side-1] += level;
+                }
+                float at[3], normal[3];
+                place(*world, cell.at, at);
+                turn(*world, cell.normal, normal);
+                const float length = std::sqrt(normal[0]*normal[0]+normal[1]*normal[1]+normal[2]*normal[2]);
+                float to_eye[3]{eye[0]-at[0], eye[1]-at[1], eye[2]-at[2]};
+                const float away = std::sqrt(to_eye[0]*to_eye[0]+to_eye[1]*to_eye[1]+to_eye[2]*to_eye[2]);
+                if (away < 1.0f || length < 0.001f) continue;
+                const float facing = (to_eye[0]*normal[0]+to_eye[1]*normal[1]+to_eye[2]*normal[2])/(away*length);
+                // Cells seen side on still glare a little, cells facing away not at all.
+                const float strength = std::clamp(facing*2.0f+0.2f, 0.0f, 1.0f)*level;
+                if (strength <= 0.0f) continue;
+                ++cells;
+                // The lit cell itself, where the game adds its colour to the bar's own material.
+                if (facing > 0.0f) {
+                    const float along_local[3]{cell.normal[1], -cell.normal[0], 0.0f};
+                    float along[3], up[3];
+                    const float up_local[3]{0.0f,0.0f,1.0f};
+                    turn(*world, along_local, along);
+                    turn(*world, up_local, up);
+                    for (int pass = 0; pass < 1; ++pass) {
+                        for (const int corner : {0,1,2,0,2,3}) {
+                            const float x = corner == 0 || corner == 3 ? -1.0f : 1.0f, y = corner < 2 ? -1.0f : 1.0f;
+                            float p[3];
+                            for (int axis = 0; axis < 3; ++axis)
+                                p[axis] = at[axis]+normal[axis]/length*0.5f+along[axis]*3.4f*x+up[axis]*2.0f*y;
+                            vertices.push_back({{-p[0],p[2],-p[1]},{(x+1)*0.5f,(y+1)*0.5f},level*0.7f,0.0f,
+                                                {rgb[0]/255.0f,rgb[1]/255.0f,rgb[2]/255.0f}});
+                        }
+                    }
+                }
+                // Its glare, and far off a corona that keeps its size on the screen.
+                const float glare = 45.0f*(night+0.4f)*strength;
+                glow(at, glare, glare, rgb, 0.35f);
+                const float corona = away*(night > 0.5f ? 12.0f : 16.0f)/960.0f;
+                const float fade = std::clamp(2.0f-8.0f/corona, 0.0f, 1.0f)*strength;
+                if (fade > 0.0f) {
+                    const float peak = std::max({rgb[0], rgb[1], rgb[2], 1.0f});
+                    const float bright[3]{rgb[0]/peak*255.0f, rgb[1]/peak*255.0f, rgb[2]/peak*255.0f};
+                    const float core = fade*std::min(1.5f*peak/255.0f, 1.0f);
+                    glow(at, corona, corona, bright, core);
+                    glow(at, corona*4.0f, corona*4.0f, bright, core*(0.4f+0.05f*night));
+                }
+            }
+            // The pools the bar throws: one from each half, in the colour its lit cells mix to.
+            const float bar_at[3]{(*world)[3], (*world)[7], (*world)[11]};
+            if (distance_to_eye(bar_at) < 1000.0f && dark_at(bar_at) > 0.1f) {
+                for (int half = 0; half < 2; ++half) {
+                    if (cast_weight[half] <= 0.0f) continue;
+                    const float mixed[3]{cast_sum[half][0]/cast_weight[half], cast_sum[half][1]/cast_weight[half],
+                                         cast_sum[half][2]/cast_weight[half]};
+                    const float local[3]{half == 0 ? -14.0f : 14.0f, 0.0f, 4.0f};
+                    float at[3];
+                    place(*world, local, at);
+                    at[2] += 20.0f;
+                    pool(at, nullptr, 0.0f, mixed, (night * 1.5f + 2.5f) * std::min(cast_weight[half] / 4.0f, 1.0f), 400.0f);
+                }
+            }
+        }
+        draw.count = static_cast<UINT>(vertices.size())-draw.first;
+        if (draw.count) draws.push_back(std::move(draw));
+        if (g_headless && !car_lamps_logged_ && (car_lamps_lit > 0 || placed_lit > 0)) {
+            car_lamps_logged_ = true;
+            std::cout << "CAR_LAMPS time=" << time_ << " lamps=" << car_lamps_lit << " placed=" << placed_lit
+                << " beams=" << beams.size() << " pools=" << pools.size() << "\n";
+        }
+        renderer.set_moving_lights(std::move(beams), std::move(pools));
+        if (g_headless && !lamps_logged_ && (lamps > 0 || cells > 0)) {
+            lamps_logged_ = true;
+            std::cout << "EMERGENCY_LIGHTS time=" << time_ << " lamps=" << lamps << " bar_cells=" << cells << "\n";
+        }
     }
 
     // Gunfire at every networked shot and footsteps for players on the move. Both follow the
@@ -6832,6 +9975,16 @@ private:
         const auto flash_begin = std::upper_bound(demo_.effects.begin(),demo_.effects.end(),previous,
             [](float time,const auto& effect) { return time < effect.time; });
         for (auto effect = flash_begin; effect != demo_.effects.end() && effect->time <= time_; ++effect) {
+            if (effect->kind == "dispatch" && effect->name == "explosion_car") {
+                // The effect's own sounds, made only by a full-size blast.
+                if (effect->scale < 0.99f) continue;
+                audio.elapsed = std::max(0.0f,time_ - effect->time);
+                const float origin[3]{effect->origin[0],effect->origin[1],effect->origin[2]};
+                audio.one_shot("ambient/explosions/explode_3.wav",origin,6,sound_radius(80,6000),rate);
+                audio.one_shot("ambient/explosions/explode_9.wav",origin,8,sound_radius(100,16000),rate);
+                std::cout << "BOMB_EXPLOSION time=" << effect->time << "\n";
+                continue;
+            }
             if (!gmod::demo::flashbang_effect(*effect)) continue;
             audio.elapsed = std::max(0.0f,time_ - effect->time);
             float origin[3]{effect->origin[0],effect->origin[1],effect->origin[2] - 5};
@@ -7237,6 +10390,8 @@ private:
         }
         sink.time = time_;
         sink.demo_rate = kSpeeds[speed_index_];
+        // Sounds already playing follow a change of speed.
+        if (sink.audio) sink.audio->world_set_rate(sink.demo_rate);
         return sink;
     }
 
@@ -7357,6 +10512,40 @@ private:
         auto it = std::upper_bound(demo_.sounds.begin(), demo_.sounds.end(), previous, after);
         for (; it != demo_.sounds.end() && it->time <= time_; ++it) apply_world_sound(renderer, *it, true);
 
+        // Sirens are not sounds the server sends: the game's own script loops one on a car while
+        // its "siren" switch is on, the faster tone while "siren_loud" is on with it.
+        if (outfit_) {
+            for (const auto& car : demo_.props) {
+                if (!car.vehicle || car.siren.empty()) continue;
+                const std::uint64_t key = 0xF51E000000000000ull | static_cast<std::uint64_t>(car.entity);
+                std::string file;
+                gmod::demo::PropPose pose;
+                if (gmod::demo::timed_int_at(car.siren, time_, 0) != 0 && gmod::demo::sample_prop(car, time_, pose)) {
+                    const auto def = outfit_->registry.vehicle_sirens.find(gmod::demo::timed_text_at(car.vehicle_id, time_));
+                    if (def != outfit_->registry.vehicle_sirens.end()) {
+                        const bool loud = gmod::demo::timed_int_at(car.siren_loud, time_, 0) != 0;
+                        file = world_sound_file(loud && !def->second.alt.empty() ? def->second.alt : def->second.noise);
+                    }
+                }
+                const auto found = active_loops_.find(key);
+                if (file.empty()) {
+                    if (found != active_loops_.end()) {
+                        if (found->second.playing) audio.loop_stop(found->second.id);
+                        active_loops_.erase(found);
+                    }
+                    continue;
+                }
+                auto& loop = found != active_loops_.end() ? found->second : active_loops_[key];
+                if (loop.id == 0) loop.id = next_loop_id_++;
+                loop.entity = car.entity;
+                loop.file = file;
+                loop.gain = 0.5f;
+                loop.radius = sound_radius(77, 4000.0f);  // the script's SetSoundLevel(77)
+                loop.rate = 1.0f;
+                loop.last_event = time_;
+                loop.origin[0] = pose.x; loop.origin[1] = pose.y; loop.origin[2] = pose.z;
+            }
+        }
         // Loops follow the entity that carries them.
         const DWORD now = GetTickCount();
         if (now - last_loop_move_ >= 100) {
@@ -7480,6 +10669,26 @@ public:
         return tags;
     }
 
+    // The name of a player's job (team.SetUp in jobs/sh_jobs.lua); empty when unknown.
+    std::string team_name(const gmod::demo::DemoPlayer& player) const {
+        if (!outfit_) return {};
+        const auto team = outfit_->registry.teams.find(
+            gmod::demo::timed_int_at(player.job_team, time_, outfit_->registry.team_citizen));
+        return team == outfit_->registry.teams.end() ? std::string() : team->second.name;
+    }
+
+    // Whether the player whose eyes the viewer has (the followed one, else the recorder) is
+    // in a government job (team.SetIsGovernment in jobs/sh_jobs.lua).
+    bool viewer_government() const {
+        const int viewer = follow_ >= 0 && !free_view_ ? follow_ : demo_.recorder_player;
+        if (viewer < 0 || static_cast<std::size_t>(viewer) >= demo_.players.size()) return false;
+        const std::string name = team_name(demo_.players[static_cast<std::size_t>(viewer)]);
+        for (const char* government : {"Police Officer", "Firefighter", "Medic", "Secret Service Agent",
+                                       "Police Dispatcher", "Training", "Mayor"})
+            if (name == government) return true;
+        return false;
+    }
+
     std::vector<gmod::ui::NameTag> build_tags(const Matrix4& view_projection, int width = 0,
                                               int height = 0) const {
         std::vector<gmod::ui::NameTag> tags;
@@ -7501,6 +10710,18 @@ public:
             const float cy = world[0] * m[1] + world[1] * m[5] + world[2] * m[9] + m[13];
             const float cw = world[0] * m[3] + world[1] * m[7] + world[2] * m[11] + m[15];
             if (cw <= 1.0f || cw > TagRange) continue;
+            if (candidate.body && !options.names_on_bodies) continue;
+            // Without ESP a name shows as far as the game shows one (guicore/cl_hud.lua: the
+            // chat radius, fading out over its outer half; 40% of that for a crouching player).
+            float opacity = 1.0f;
+            if (!options.esp_through_walls() && options.name_range_as_game) {
+                const float dx = candidate.x - camera_position_[0], dy = candidate.y - camera_position_[1],
+                            dz = candidate.z + candidate.head - camera_position_[2];
+                const float range = candidate.head == 54.0f ? NameRange * 0.4f : NameRange;
+                const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (distance >= range) continue;
+                opacity = std::min(1.0f, (range - distance) / (range * 0.5f));
+            }
             const float nx = cx / cw;
             const float ny = cy / cw;
             if (nx < -1.1f || nx > 1.1f || ny < -1.1f || ny > 1.1f) continue;
@@ -7516,6 +10737,7 @@ public:
             tag.x = (nx * 0.5f + 0.5f) * static_cast<float>(width);
             tag.y = (1.0f - (ny * 0.5f + 0.5f)) * static_cast<float>(height);
             tag.depth = cw;
+            tag.opacity = opacity;
             tag.name = to_wide(name);
             // The parser garbles some Steam names; showing mojibake is worse than nothing.
             const auto steam_wide = to_wide(steam);
@@ -7523,9 +10745,19 @@ public:
                 [](wchar_t ch) { return ch == L'\xFFFD' || ch < L' '; });
             if (!garbled && steam != name && options.steam_names) tag.steam = steam_wide;
             if (outfit_) {
-                tag.job = to_wide(gmod::demo::job_title_at(outfit_->registry, player, time_));
+                // playercore/cl_player.lua: only government players see who is Secret Service;
+                // to everyone else an agent's name carries the citizens' colour.
+                const bool undercover = options.hide_secret_service
+                    && team_name(player) == "Secret Service Agent" && !viewer_government();
+                if (options.tag_job && !undercover)
+                    tag.job = to_wide(gmod::demo::job_title_at(outfit_->registry, player, time_));
                 unsigned char rgb[3];
                 gmod::demo::job_color_at(outfit_->registry, player, time_, rgb);
+                if (undercover) {
+                    const auto citizen = outfit_->registry.teams.find(outfit_->registry.team_citizen);
+                    const unsigned char green[3]{0, 255, 0};
+                    std::copy_n(citizen != outfit_->registry.teams.end() ? citizen->second.color : green, 3, rgb);
+                }
                 tag.color = RGB(rgb[0], rgb[1], rgb[2]);
             }
             if (options.steam_ids && !player.steam_id.empty()) tag.steam_id = to_wide(player.steam_id);
@@ -7609,6 +10841,7 @@ private:
             if (tag.x < -50.0f || tag.y < -50.0f || tag.x > width + 50.0f || tag.y > height + 50.0f) continue;
             tag.name = std::to_wstring(display_speed(*speed)) + L' ' + speed_unit();
             tag.color = RGB(255, 255, 255);
+            tag.plain = true;
             tags.push_back(std::move(tag));
         }
         return tags;
@@ -7978,7 +11211,7 @@ private:
         const auto ray = gmod::ui::picking_ray(view_projection.values, x, y, width, height);
         for (std::size_t index = 0; index < demo_.props.size(); ++index) {
             const auto& prop = demo_.props[index];
-            if (prop.seat || prop.back_gun || prop.brush || prop.map_attached || prop.model < 0
+            if (prop.seat || prop.back_gun || prop.light_bar || prop.brush || prop.map_attached || prop.model < 0
                 || (prop.vehicle && hide_vehicles_)) continue;
             if (gmod::demo::timed_int_at(prop.hidden, time_, 0) != 0) continue;
             gmod::demo::PropPose pose;
@@ -8160,6 +11393,13 @@ private:
         return state;
     }
 
+    // What a card on screen shows: nothing in the Cinematic view, which writes nothing over
+    // the picture. A click still selects, and a double-click still follows.
+    gmod::ui::PlayerCardState shown_card_state(bool spectator = false) const {
+        if (gmod::ui::settings().view_mode() == gmod::ui::ViewMode::Cinematic) return {};
+        return build_card_state(spectator);
+    }
+
     // Everything the demo knows about the player in the info card.
     gmod::ui::PlayerCardState build_card_state(bool spectator = false) const {
         const bool spectating = spectator && !free_view_ && follow_ >= 0;
@@ -8277,6 +11517,7 @@ public:
 
 private:
     static constexpr float TagRange = 2500.0f;
+    static constexpr float NameRange = 600.0f;  // ChatRadius_Local: how far a name shows without ESP
 
     static std::wstring weapon_label(const std::string& weapon) {
         std::string label = weapon;
@@ -8474,6 +11715,11 @@ private:
             }
         };
         actions.get_crosshair = [] { return gmod::ui::settings().crosshair; };
+        actions.get_view_mode = [] { return static_cast<int>(gmod::ui::settings().view_mode()); };
+        actions.set_view_mode = [](int mode) {
+            gmod::ui::settings().set_view_mode(static_cast<gmod::ui::ViewMode>(mode));
+            gmod::ui::settings().save();
+        };
         actions.set_crosshair = [](int mode) {
             auto& options = gmod::ui::settings();
             const int previous = options.crosshair;
@@ -8688,6 +11934,15 @@ private:
         static const std::vector<SettingName> names{
             {L"names", &gmod::ui::ViewerSettings::names},
             {L"steam_names", &gmod::ui::ViewerSettings::steam_names},
+            {L"steam_ids", &gmod::ui::ViewerSettings::steam_ids},
+            {L"tag_job", &gmod::ui::ViewerSettings::tag_job},
+            {L"names_on_bodies", &gmod::ui::ViewerSettings::names_on_bodies},
+            {L"chat_box", &gmod::ui::ViewerSettings::chat_box},
+            {L"notifications", &gmod::ui::ViewerSettings::notifications},
+            {L"storage_windows", &gmod::ui::ViewerSettings::storage_windows},
+            {L"name_range_as_game", &gmod::ui::ViewerSettings::name_range_as_game},
+            {L"hide_secret_service", &gmod::ui::ViewerSettings::hide_secret_service},
+            {L"chat_logs", &gmod::ui::ViewerSettings::chat_logs},
             {L"names_through_walls", &gmod::ui::ViewerSettings::names_through_walls},
             {L"outline_all_players", &gmod::ui::ViewerSettings::outline_all_players},
             {L"car_speed", &gmod::ui::ViewerSettings::car_speed},
@@ -8917,7 +12172,8 @@ public:
                 state.speed_unit = speed_unit();
             }
         }
-        if (options.kill_feed) {
+        // With the log lines in the chat box, they are the feed: it is not shown twice.
+        if (options.kill_feed && !(options.chat_logs && options.chat_box)) {
             for (auto it = feed_events_.rbegin(); it != feed_events_.rend() && state.feed.size() < 6; ++it) {
                 if (it->time > time_) continue;
                 if (time_ - it->time > 10.0f) break;
@@ -9006,6 +12262,11 @@ private:
         if (esc_open_) return;
         if (edge('C') && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && player_card_) player_card_->copy_selection();
         if (edge('F')) set_free_view(!free_view_);
+        // The server's own keys (its keybindings module): Q shows the inventory, T is the
+        // trunk, H mutes the radio.
+        if (edge('Q')) inventory_open_ = !inventory_open_;
+        if (edge('H')) radio_muted_ = !radio_muted_;
+        if (edge('T')) storage_open_ = !storage_open_;
         if (edge('R')) {
             update_vehicle_view();
             vehicle_camera_.toggle(first_person_);
@@ -9078,12 +12339,80 @@ private:
         }
     }
 
+    gmod::source::bsp::AmbientCube light_sample(const gmod::source::bsp::Vec3& point) const {
+        return probe_.sample(point);
+    }
+
+    // What the shader reads beside the sun flag: twice one more than the nearest cubemap.
+    float mirror_number(float x, float y, float z) const {
+        const int nearest = nearest_cubemap_place(cubemap_places_, x, y, z);
+        return nearest < 0 ? 0.0f : 2.0f * static_cast<float>(nearest + 1);
+    }
+
+    // The light on something that may stand between two rooms, such as a door in its doorway:
+    // each of its six sides takes the light of the open space just beyond that side. A side
+    // with a wall beyond it, and one whose space has no light of its own, takes the light at
+    // the middle, or failing that the light the other sides found. `matrix` places the thing;
+    // `center` and `extent` are the middle and half the size of its box in its own space.
+    AmbientGpu ambient_around(const std::array<float,12>& matrix, const float center[3], const float extent[3]) const {
+        if (!gmod::ui::settings().lighting) return {};
+        using gmod::source::bsp::Vec3;
+        constexpr float Beyond = 12.0f;
+        float middle[3], reach[3];
+        for (int row = 0; row < 3; ++row) {
+            middle[row] = matrix[row*4]*center[0]+matrix[row*4+1]*center[1]+matrix[row*4+2]*center[2]+matrix[row*4+3];
+            reach[row] = std::fabs(matrix[row*4])*extent[0]+std::fabs(matrix[row*4+1])*extent[1]
+                +std::fabs(matrix[row*4+2])*extent[2];
+        }
+        const Vec3 at{middle[0],middle[1],middle[2]};
+        const bool buried = probe_.is_solid(at);
+        const auto inside = buried ? gmod::source::bsp::AmbientCube{} : light_sample(at);
+        AmbientGpu gpu;
+        bool lit[6]{};
+        bool sun = inside.found && inside.sunlit;
+        float shared[3]{};
+        int sides = 0;
+        for (int face = 0; face < 6; ++face) {
+            const int axis = face / 2;
+            float beyond[3]{middle[0],middle[1],middle[2]};
+            beyond[axis] += (face % 2 ? -1.0f : 1.0f) * (reach[axis] + Beyond);
+            const Vec3 side{beyond[0],beyond[1],beyond[2]};
+            if (probe_.is_solid(side) || (!buried && !probe_.clear_path(at,side))) continue;
+            const auto cube = light_sample(side);
+            if (!cube.found) continue;
+            lit[face] = true;
+            ++sides;
+            if (!inside.found) sun = sun || cube.sunlit;
+            for (int channel = 0; channel < 3; ++channel) {
+                gpu.color[face][channel] = cube.color[face][channel];
+                shared[channel] += cube.color[face][channel];
+            }
+        }
+        if (!inside.found && sides == 0 && g_headless
+            && missing_ambient_logged_.insert({std::lround(at.x/16),std::lround(at.y/16),std::lround(at.z/16)}).second)
+            std::cout << "AMBIENT_MISSING at=" << at.x << "," << at.y << "," << at.z << '\n';
+        for (int face = 0; face < 6; ++face) {
+            if (lit[face]) continue;
+            for (int channel = 0; channel < 3; ++channel)
+                gpu.color[face][channel] = inside.found ? inside.color[face][channel]
+                    : sides > 0 ? shared[channel] / static_cast<float>(sides) : 0.6f;
+        }
+        gpu.color[0][3] = (sun ? 1.0f : 0.0f) + mirror_number(at.x, at.y, at.z)
+            + (inside.sun_visible ? 16384.0f : 0.0f);
+        return gpu;
+    }
+
     AmbientGpu ambient_at(const float position[3], float height) const {
         if (!gmod::ui::settings().lighting) return {};
         const gmod::source::bsp::Vec3 point{position[0],position[1],position[2]+height};
-        const auto cube = gmod::ui::settings().bank_raid_lighting ? probe_.sample(point,bank_weights_) : probe_.sample(point);
+        const auto cube = light_sample(point);
+        if (!cube.found && g_headless
+            && missing_ambient_logged_.insert({std::lround(point.x/16),std::lround(point.y/16),std::lround(point.z/16)}).second)
+            std::cout << "AMBIENT_MISSING at=" << point.x << "," << point.y << "," << point.z << '\n';
         AmbientGpu gpu;
-        gpu.color[0][3] = cube.sun_visible ? 1.0f : 0.0f;
+        // 16384 more where the leaf sees the sky: the shader's lamp glint is for rooms only.
+        gpu.color[0][3] = (cube.sunlit ? 1.0f : 0.0f) + mirror_number(point.x, point.y, point.z)
+            + (cube.sun_visible ? 16384.0f : 0.0f);
         for (int face = 0; face < 6; ++face) {
             for (int channel = 0; channel < 3; ++channel) {
                 gpu.color[face][channel] = cube.found ? cube.color[face][channel] : 0.6f;
@@ -9154,10 +12483,32 @@ private:
             input.driver = (player.flags & gmod::demo::PlayerFlagDriver) != 0;
             // The stance comes from the weapon's networked hold type; "normal" (keys,
             // hands) and weapons that never networked one are unarmed.
+            const auto stance_at = [&](float at) {
+                const auto weapon = gmod::demo::held_weapon_at(demo_, demo_.players[index], at);
+                std::string hold = weapon.hold_type;
+                if (hold.empty() && weapon.class_name == "weapon_physgun") hold = "physgun";
+                return hold == "normal" ? std::string() : hold;
+            };
             const auto held = gmod::demo::held_weapon_at(demo_, demo_.players[index], time_);
-            std::string hold = held.hold_type;
-            if (hold.empty() && held.class_name == "weapon_physgun") hold = "physgun";
-            if (hold != "normal") input.hold = std::move(hold);
+            input.hold = stance_at(time_);
+            {
+                // The stance last changed when the player switched weapons or the weapon's
+                // hold type changed (raised or lowered); the body eases over from the old one.
+                float changed = -1.0f;
+                const auto& switches = demo_.players[index].active_weapon;
+                const auto active = std::upper_bound(switches.begin(), switches.end(), time_,
+                    [](float value, const auto& key) { return value < key.time; });
+                if (active != switches.begin()) changed = std::prev(active)->time;
+                if (const auto weapon = demo_.weapons.find(held.handle); weapon != demo_.weapons.end()) {
+                    const auto& holds = weapon->second.hold_type;
+                    const auto hold = std::upper_bound(holds.begin(), holds.end(), time_,
+                        [](float value, const auto& key) { return value < key.time; });
+                    if (hold != holds.begin()) changed = std::max(changed, std::prev(hold)->time);
+                }
+                if (changed >= 0.0f && time_ - changed < gmod::demo::WeaponBlendSeconds) {
+                    input.previous_hold = stance_at(changed - 0.001f);
+                    input.hold_blend = (time_ - changed) / gmod::demo::WeaponBlendSeconds;                }
+            }
             const auto* melee_attack=gmod::demo::player_attack_at(demo_.players[index],time_);
             if(held.class_name=="roleplay_fists" && melee_attack && time_-melee_attack->time<1.0f) input.hold="fist";
             // Firing gesture after each networked shot.
@@ -9734,31 +13085,69 @@ private:
 
     // The server's clothing data for the player at the current demo time; before the
     // first record the earliest known outfit applies.
-    bool outfit_part_worn(std::size_t player, int part) const {
-        if (!outfit_ || player >= outfit_->by_player.size()) return false;
+    const OutfitData::Key* outfit_worn(std::size_t player) const {
+        if (!outfit_ || player >= outfit_->by_player.size()) return nullptr;
         const auto& keys = outfit_->by_player[player];
-        if (keys.empty()) return false;
+        if (keys.empty()) return nullptr;
         auto it = std::upper_bound(
             keys.begin(), keys.end(), time_,
             [](float time, const OutfitData::Key& key) { return time < key.time; });
         if (it != keys.begin()) --it;
-        return std::find(it->parts.begin(), it->parts.end(), part) != it->parts.end();
+        return &*it;
+    }
+
+    bool outfit_part_worn(std::size_t player, int part) const {
+        const auto* worn = outfit_worn(player);
+        return worn && std::find(worn->parts.begin(), worn->parts.end(), part) != worn->parts.end();
     }
 
     void apply(Dx12Foundation& renderer) {
         const auto& options=gmod::ui::settings();
-        const auto weights=options.bank_raid_lighting
-            ? gmod::demo::bank_lighting_at(demo_,time_,renderer.bank_styles(),renderer.initial_bank_weights())
-            : renderer.initial_bank_weights();
-        if (options.lighting!=lighting_enabled_ || options.bank_raid_lighting!=bank_lighting_enabled_
-            || weights!=bank_weights_) {
+        if (options.lighting!=lighting_enabled_) {
             lighting_enabled_=options.lighting;
-            bank_lighting_enabled_=options.bank_raid_lighting;
-            bank_weights_=weights;
             for (auto& cached:prop_ambient_) cached.reset();
-            for (auto& cached:door_ambient_) cached.reset();
+            for (auto& cached:placed_ambient_) cached.reset();
         }
-        renderer.set_bank_lighting(weights);
+        {
+            // The lights the server has switched on or off (the demo's lightstyles table).
+            const auto lit = gmod::demo::light_switches_at(demo_, time_);
+            renderer.set_light_switches(lit);
+            // The lamps' own light on props and people follows the same switches.
+            if (!probe_start_styles_) probe_start_styles_ = probe_.light_styles();
+            auto styles = *probe_start_styles_;
+            for (std::size_t index = 0; index < 32; ++index)
+                if (lit[index] >= 0.0f) styles[32 + index] = lit[index];
+            if (styles != probe_.light_styles()) {
+                probe_.set_light_styles(styles);
+                for (auto& cached:prop_ambient_) cached.reset();
+                for (auto& cached:placed_ambient_) cached.reset();
+            }
+        }
+        if (demo_.day_clock.known) {
+            // The server's time of day: its sun, sky, fog and screen colours.
+            const auto look = gmod::demo::day_look_at(demo_.day_clock, time_);
+            renderer.set_day_look(look);
+            day_twilight_ = look.twilight;
+            if (!day_logged_) {
+                day_logged_ = true;
+                const int minutes = static_cast<int>(std::fmod(look.game_seconds, 86400.0) / 60.0);
+                std::wcout << L"Day clock: " << minutes / 60 << L":" << (minutes % 60 < 10 ? L"0" : L"")
+                           << minutes % 60 << L" sun " << look.sun_degrees << L" degrees from overhead, twilight "
+                           << look.twilight << L"\n";
+            }
+        } else {
+            renderer.set_day_look(std::nullopt);
+        }
+        {
+            const auto now = [&](const std::vector<gmod::demo::TimedInt>& keys, int otherwise) {
+                return gmod::demo::timed_int_at(keys, time_, keys.empty() ? otherwise : keys.front().value);
+            };
+            const std::array<int, 2> clouds{now(demo_.cloud_cover, 300), now(demo_.high_clouds, 0)};
+            if (clouds != clouds_) {
+                clouds_ = clouds;
+                renderer.set_clouds(static_cast<float>(clouds[0]) / 1000.0f, clouds[1] > 0);
+            }
+        }
         rendered_arm_parts_=0;
         rendered_plate_poses_.clear();
         rendered_badge_parts_.clear();
@@ -9775,7 +13164,8 @@ private:
         // by the gun and the attachments fitted to it. Null when it is not drawn.
         const auto back_gun_world = [&](const gmod::demo::DemoProp& gun, int& player_index,
                                         gmod::demo::PlayerPose& player) -> std::optional<gmod::source::model::Matrix3x4> {
-            player_index = gmod::demo::back_gun_player_at(demo_,gun,time_,hide_followed?follow_:-1);
+            player_index = gmod::demo::back_gun_player_at(demo_,gun,time_,hide_followed?follow_:-1,
+                outfit_ ? &outfit_->weapon_world_models : nullptr);
             if (player_index<0 || !outfit_ || !gmod::demo::sample_player(demo_.players[player_index],time_,player))
                 return std::nullopt;
             const int model=player.model>=0?player.model:fallback_model_;
@@ -9818,6 +13208,12 @@ private:
             if (actor.kind == 1) {
                 gmod::demo::PlayerPose player;
                 const auto player_index = static_cast<std::size_t>(actor.index);
+                // A body is there once for each face its player has in the demo.
+                const auto* outfit_now = outfit_worn(player_index);
+                if (actor.entry != (outfit_now ? outfit_now->face : 0)) {
+                    renderer.set_dynamic_pose(slot, pose);
+                    continue;
+                }
                 if (ragdolled_[player_index]) {
                     // The ragdoll's bones carry absolute positions; the body sits at its pelvis.
                     if (actor.model >= 0 && static_cast<std::size_t>(actor.model) < demo_.models.size()
@@ -9837,6 +13233,11 @@ private:
                         candidate.y = origin[1];
                         candidate.z = origin[2];
                         candidate.head = 40.0f;
+                        {
+                            // Knocked out with health left is not a dead body.
+                            const auto* info = gmod::demo::player_info_at(demo_.players[player_index], time_);
+                            candidate.body = !(info && info->health > 0);
+                        }
                         tag_candidates_.push_back(candidate);
                         if (actor.index == follow_) {
                             follow_position = std::array<float, 3>{origin[0], origin[1], origin[2]};
@@ -9878,7 +13279,9 @@ private:
                         pose.ambient.color[5][3]=outline_color(static_cast<std::size_t>(player_index));
                         any_outline=any_outline || pose.ambient.color[5][3]>0.5f;
                         if(g_headless) std::cout << "BACK_GUN entity=" << gun.entity << " player=" << demo_.players[player_index].name
-                            << " time=" << time_ << " position=" << world[3] << "," << world[7] << "," << world[11] << "\n";
+                            << " time=" << time_ << " position=" << world[3] << "," << world[7] << "," << world[11]
+                            << " swep=" << gmod::demo::timed_int_at(gun.back_weapon,time_,-1)
+                            << " held=" << gmod::demo::held_weapon_at(demo_,demo_.players[player_index],time_).class_name << "\n";
                     }
                 }
             } else if (actor.kind == 15) {
@@ -9916,6 +13319,29 @@ private:
                         pose.ambient.color[5][3]=outline_color(static_cast<std::size_t>(player_index));
                     }
                 }
+            } else if (actor.kind == 16) {
+                // A plant in a planter's pot: there while the pot holds this kind of plant, and
+                // as big as it has grown (simpleGrow in the server's plant list).
+                const auto& planter = demo_.props.at(static_cast<std::size_t>(actor.index));
+                const auto& plant = outfit_->plants.at(static_cast<std::size_t>(actor.entry));
+                const auto now = [&](const std::vector<std::pair<float, float>>& keys) {
+                    const auto next = std::upper_bound(keys.begin(), keys.end(), time_,
+                        [](float time, const auto& key) { return time < key.first; });
+                    return next == keys.begin() ? 0.0f : std::prev(next)->second;
+                };
+                const float progress = now(plant.progress);
+                const float size = plant.scale * (plant.poppy ? std::clamp(progress / 0.5f, 0.0f, 1.0f)
+                                                              : std::min(progress, 1.0f));
+                const auto world = recorded_prop_matrix(demo_, static_cast<std::size_t>(actor.index), time_);
+                if (world && size > 0.001f && static_cast<int>(now(plant.kind)) == plant.type
+                    && gmod::demo::timed_int_at(planter.hidden, time_, 0) == 0) {
+                    const auto placed = rigid_compose(*world, plant.local);
+                    pose.active = true;
+                    pose.transform = prop_transform(placed);
+                    for (const int at : {0, 1, 2, 4, 5, 6, 8, 9, 10}) pose.transform.values[at] *= size;
+                    const float origin[]{placed[3], placed[7], placed[11]};
+                    pose.ambient = ambient_at(origin, 8.0f);
+                }
             } else if (actor.kind == 13) {
                 const auto& vehicle = demo_.props.at(static_cast<std::size_t>(actor.index));
                 const auto& plate = outfit_->plates.at(static_cast<std::size_t>(actor.entry));
@@ -9936,6 +13362,13 @@ private:
                         std::cout << "LICENSE_PLATE entity=" << vehicle.entity
                             << " registration=" << plate.state.registration << " time=" << time_
                             << " position=" << world[3] << "," << world[7] << "," << world[11] << "\n";
+                }
+            } else if (actor.kind == 2 && demo_.props[static_cast<std::size_t>(actor.index)].light_bar) {
+                if (const auto world = light_bar_world(demo_.props[static_cast<std::size_t>(actor.index)])) {
+                    pose.active = true;
+                    pose.transform = prop_transform(*world);
+                    const float origin[]{(*world)[3], (*world)[7], (*world)[11]};
+                    pose.ambient = ambient_at(origin, 4.0f);
                 }
             } else if (actor.kind == 2) {
                 gmod::demo::PropPose prop;
@@ -9985,8 +13418,14 @@ private:
                 const auto matrix = recorded.value_or(
                     gmod::source::model::matrix_from_source_angles(actor.origin,actor.angles));
                 pose.transform = prop_transform(matrix);
-                const float origin[3]{matrix[3],matrix[7],matrix[11]};
-                pose.ambient = ambient_at(origin,0.0f);
+                if (actor.scale != 1.0f)
+                    for (const int at : {0, 1, 2, 4, 5, 6, 8, 9, 10}) pose.transform.values[at] *= actor.scale;
+                // Most of these never move: the light is looked up again only for one that has.
+                auto& cached = placed_ambient_[slot];
+                if (!cached || cached->matrix != matrix) {
+                    cached = PlacedAmbient{matrix,ambient_around(matrix,actor.light_center,actor.light_extent)};
+                }
+                pose.ambient = cached->ambient;
                 if(actor.palette>=0 && !prop.animations.empty()) update_bank_shutter_palette(renderer,actor,prop);
             } else if (actor.kind == 5 || actor.kind == 10) {
                 gmod::demo::PlayerPose player;
@@ -10042,10 +13481,13 @@ private:
                 }
                 pose.active = true;
                 pose.transform = prop_transform(actor.origin, angles.data());
-                if (!door_ambient_[slot]) {
-                    door_ambient_[slot] = ambient_at(actor.origin, 50.0f);
+                // A door is lit as it stands: swung open, both its sides are in one room.
+                const auto placed = gmod::source::model::matrix_from_source_angles(actor.origin,angles.data());
+                auto& cached = placed_ambient_[slot];
+                if (!cached || cached->matrix != placed) {
+                    cached = PlacedAmbient{placed,ambient_around(placed,actor.light_center,actor.light_extent)};
                 }
-                pose.ambient = *door_ambient_[slot];
+                pose.ambient = cached->ambient;
             } else if (actor.kind == 6 || actor.kind == 11) {
                 if (vm_id_ >= 0 && actor.entry == vm_id_
                     && gmod::source::weapon_material_visible(actor.weapon_material_variant,vm_player_,demo_.recorder_player)) {
@@ -10259,6 +13701,12 @@ private:
         return wearer_copies_.contains({static_cast<int>(player), part, model});
     }
     gmod::source::bsp::BspProbe probe_;
+    std::optional<gmod::source::bsp::LightStyleWeights> probe_start_styles_;
+    bool day_logged_ = false;
+    float day_twilight_ = 0.0f;  // 0 by day to 1 at night, as the lamps' script takes it
+    bool lamps_logged_ = false;
+    bool car_lamps_logged_ = false;
+    std::unordered_set<std::string> unknown_lamps_logged_;
     std::shared_ptr<gmod::source::model::PlayerAnimator> animator_;
     std::shared_ptr<OutfitData> outfit_;
     std::shared_ptr<DemoAudioAssets> audio_assets_;
@@ -10294,9 +13742,15 @@ private:
     std::map<int,std::pair<int,float>> bank_shutter_palettes_;
     std::size_t bank_shutter_palette_updates_=0;
     bool lighting_enabled_ = true;
-    bool bank_lighting_enabled_ = true;
-    gmod::source::bsp::BankLightWeights bank_weights_{};
-    std::vector<std::optional<AmbientGpu>> door_ambient_;
+    mutable std::set<std::array<long,3>> missing_ambient_logged_;  // hidden runs report each once
+    std::vector<std::array<float, 3>> cubemap_places_;
+    // Doors, brushes and parented map models: the light found for one where it last stood.
+    struct PlacedAmbient {
+        std::array<float,12> matrix;
+        AmbientGpu ambient;
+    };
+    std::vector<std::optional<PlacedAmbient>> placed_ambient_;
+    std::array<int, 2> clouds_{-1, -1};
     struct CachedAmbient {
         float origin[3];
         AmbientGpu ambient;
@@ -10318,6 +13772,8 @@ private:
     };
     std::vector<ActiveMuzzle> active_muzzles_;
     bool smoke_built_ = false;
+    std::vector<float> view_shots_, recorder_shots_;
+    bool view_shots_built_ = false, recorder_shots_built_ = false;
     std::vector<gmod::demo::DemoEffect> muzzle_smoke_;
     std::vector<RecordedDecal> decals_;
     std::set<std::pair<std::size_t,int>> missing_ragdolls_logged_;
@@ -10334,6 +13790,9 @@ private:
     std::unique_ptr<gmod::ui::PlayerListPanel> player_list_;
     bool player_list_open_ = false;
     bool controls_open_ = false;
+    bool inventory_open_ = false;
+    mutable std::unordered_map<int, StorageKind> storage_kinds_;  // by inventory, from who holds it
+    bool storage_open_ = false;  // T: the last storage's contents, whatever the player is doing
     bool controls_recapture_ = false;  // free-view mouse look to restore when the bar closes
     DWORD shift_down_at_ = 0;          // when Shift went down (0 = up)
     bool shift_spoiled_ = false;       // Shift was used with another key, so it is not a tap
@@ -10346,6 +13805,7 @@ private:
     struct TagCandidate {
         int player = -1;
         float x = 0.0f, y = 0.0f, z = 0.0f, head = 84.0f;
+        bool body = false;  // a dead body (the game draws no name on one)
     };
     std::vector<TagCandidate> tag_candidates_;
     std::unique_ptr<gmod::ui::RadioHud> radio_hud_;
@@ -10465,9 +13925,11 @@ LoadedScene load_scene(
                                  + " was not found in Garry's Mod. Is the PERP Workshop content downloaded?");
     }
     if (cache) cache->begin_load();
+    // HDR selects which lighting lumps are read, so it is part of what a prepared map is.
+    const bool prefer_hdr = gmod::ui::settings().hdr;
     std::string retained_key;
     if (retained) {
-        retained_key = cache->source_key(bsp_path);
+        retained_key = cache->source_key(bsp_path) + (prefer_hdr ? "|hdr" : "");
         for (const auto& root : content.roots) retained_key += "|" + root.lexically_normal().string();
         if (!retained->scene || retained->key != retained_key || !cache->sources_current()) {
             std::cout << "RETAINED_MAP_REBUILD reason="
@@ -10487,11 +13949,11 @@ LoadedScene load_scene(
     auto* brush_demo = demo;
     if (preparing_map) demo = nullptr;
     loading.begin_stage(1, map_scene ? L"Binding demo to the open map" : L"Reading BSP world geometry and displacements", 0);
-    gmod::source::bsp::BspReader local_bsp(bsp_path);
+    gmod::source::bsp::BspReader local_bsp(bsp_path, prefer_hdr);
     gmod::source::bsp::StaticPropsReader local_props(bsp_path);
     gmod::source::bsp::BspSummary summary;
     gmod::source::bsp::StaticPropsSummary prop_summary;
-    const auto map_key = cache ? cache->source_key(bsp_path) : std::string();
+    const auto map_key = cache ? cache->source_key(bsp_path) + (prefer_hdr ? "|hdr" : "") : std::string();
     const auto map = cache ? cache->maps.find(map_key) : std::map<std::string, CpuAssetCache::Map>::iterator{};
     auto& bsp = map_scene ? cache->maps.at(map_key).bsp : local_bsp;
     auto& static_props = map_scene ? cache->maps.at(map_key).props : local_props;
@@ -10526,7 +13988,7 @@ LoadedScene load_scene(
     std::future<gmod::source::bsp::BspProbe> probe_future;
     if (!map_scene) {
         audio_scene_future = std::async(std::launch::async, [&] { return bsp.audio_scene(); });
-        probe_future = std::async(std::launch::async, [&] { return bsp.make_probe(true); });
+        probe_future = std::async(std::launch::async, [&] { return bsp.make_probe(); });
     }
     ProfileScope bind_section("bind:vehicle_seats");
     if (demo) {
@@ -10536,11 +13998,17 @@ LoadedScene load_scene(
             int model = -1;
             gmod::source::ModelDependencyStatus status;
             std::optional<std::array<float,12>> attachment;
+            std::optional<std::array<float,12>> engine;  // "vehicle_engine": what a light bar hangs from
         };
+        std::set<int> barred;  // cars that carry a light bar
+        for (const auto& prop : demo->props) {
+            if (!prop.light_bar) continue;
+            for (const auto& key : prop.keys) if (key.parent >= 0) barred.insert(key.parent);
+        }
         std::vector<Seat> seats;
         std::map<int, std::size_t> seat_of_model;
         for (const auto& prop : demo->props) {
-            if (!prop.vehicle || prop.model < 0 || prop.owners.empty()) continue;
+            if (!prop.vehicle || prop.model < 0 || (prop.owners.empty() && !barred.contains(prop.entity))) continue;
             if (seat_of_model.try_emplace(prop.model, seats.size()).second)
                 seats.push_back({prop.model, assets.resolve_model(demo->models[static_cast<std::size_t>(prop.model)]), {}});
         }
@@ -10559,6 +14027,15 @@ LoadedScene load_scene(
                         rigid_inverse(bones[static_cast<std::size_t>(entry->bone)].pose_to_bone),
                         entry->local);
                 }
+                const auto engine = std::find_if(entries.begin(),entries.end(),[](const auto& value) {
+                    return value.name == "vehicle_engine";
+                });
+                if (engine != entries.end() && engine->bone >= 0
+                    && static_cast<std::size_t>(engine->bone) < bones.size()) {
+                    seat.engine = rigid_compose(
+                        rigid_inverse(bones[static_cast<std::size_t>(engine->bone)].pose_to_bone),
+                        engine->local);
+                }
             }));
         }
         for (auto& read : reads) read.get();
@@ -10574,8 +14051,29 @@ LoadedScene load_scene(
             }
         }
         for (auto& prop : demo->props) {
-            if (!prop.vehicle || prop.model < 0 || prop.owners.empty()) continue;
-            prop.driver_attachment = seats[seat_of_model.at(prop.model)].attachment;
+            if (!prop.vehicle || prop.model < 0 || (prop.owners.empty() && !barred.contains(prop.entity))) continue;
+            if (!prop.owners.empty()) prop.driver_attachment = seats[seat_of_model.at(prop.model)].attachment;
+            prop.engine_attachment = seats[seat_of_model.at(prop.model)].engine;
+        }
+        // Where each kind of car carries its passenger seats, once per car model and place.
+        std::set<std::string> seat_lines;
+        for (const auto& prop : demo->props) {
+            if (!prop.seat) continue;
+            for (const auto& key : prop.keys) {
+                if (!key.present || !key.has_position || key.parent < 0) continue;
+                const auto car = std::find_if(demo->props.begin(), demo->props.end(), [&](const auto& other) {
+                    return other.vehicle && other.entity == key.parent;
+                });
+                if (car == demo->props.end() || car->model < 0) break;
+                std::ostringstream line;
+                line << "PASSENGER_SEAT car=" << demo->models[static_cast<std::size_t>(car->model)]
+                     << " seat=" << (prop.model >= 0 ? demo->models[static_cast<std::size_t>(prop.model)] : "?")
+                     << " local=" << std::lround(key.x) << "," << std::lround(key.y) << "," << std::lround(key.z)
+                     << " angles=" << std::lround(key.pitch) << "," << std::lround(key.yaw) << ","
+                     << std::lround(key.roll);
+                if (seat_lines.insert(line.str()).second) log << line.str() << "\n";
+                break;
+            }
         }
         bind_section.next("bind:rebind_seats");
         gmod::demo::rebind_vehicle_seats(*demo);
@@ -10646,6 +14144,9 @@ LoadedScene load_scene(
         prop_data.variants = source.variants;
         prop_data.batches = source.batches;
         prop_data.ambient = source.ambient;
+        prop_data.switched_ambient = source.switched_ambient;
+        prop_data.cluster_first = source.cluster_first;
+        prop_data.cluster_ids = source.cluster_ids;
         prop_data.actors = source.actors;
         prop_data.palette_players = source.palette_players;
         prop_data.map_vertices = source.vertices.size();
@@ -10653,6 +14154,20 @@ LoadedScene load_scene(
     }
     std::set<std::string> prop_material_names;
     std::vector<gmod::source::bsp::Vec3> ambient_points{{0.0f, 0.0f, 0.0f}};
+    // The middle of each of those props: where the light straight from the lamps is taken.
+    std::vector<gmod::source::bsp::Vec3> lit_points{{0.0f, 0.0f, 0.0f}};
+    std::vector<float> lit_radii{0.0f};  // and how far each reaches from there
+    // Map props the map may hold baked vertex light for: transform, number in the map's list
+    // of static props, and the mesh drawn.
+    struct BakedProp {
+        UINT transform;
+        std::size_t number;
+        const gmod::source::model::StaticPropMeshResult* mesh;
+    };
+    std::vector<BakedProp> baked_props;
+    // What the lamps of each light style add to each of those props; the renderer weighs them
+    // by the demo's light switches.
+    std::vector<std::vector<gmod::source::bsp::SwitchedLight>> switched_lights;
     if (!map_scene) prop_data.transforms.push_back(Matrix4{{1.0f, 0.0f, 0.0f, 0.0f,
                                              0.0f, 1.0f, 0.0f, 0.0f,
                                              0.0f, 0.0f, 1.0f, 0.0f,
@@ -10679,17 +14194,38 @@ LoadedScene load_scene(
     std::unordered_map<std::string, std::filesystem::path> source_file_memo;
     std::mutex source_file_memo_mutex;  // models and materials resolve on worker threads
     const gmod::source::vfs::RootSet root_set(content_roots);
+    // The winter map's trees name leaf textures that the night map's addon has too, with autumn
+    // leaves instead of bare branches, and it is that addon's the game shows.
+    std::optional<gmod::source::vfs::RootSet> night_map_files;
+    if (bsp_path.filename().string().find("_winter") != std::string::npos)
+        for (const auto& root : content_roots)
+            if (root.string().find("3583696319") != std::string::npos)
+                night_map_files.emplace(std::vector<std::filesystem::path>{root});
     auto find_source_file = [&](std::string relative) -> std::filesystem::path {
         {
             std::lock_guard lock(source_file_memo_mutex);
             const auto remembered = source_file_memo.find(relative);
             if (remembered != source_file_memo.end()) return remembered->second;
         }
-        auto found = root_set.find(relative);
+        std::filesystem::path found;
+        if (night_map_files && (relative.find("foliage/maple/maplebranch19") != std::string::npos
+                || relative.find("foliage/oak/oakbranch20") != std::string::npos))
+            found = night_map_files->find(relative);
+        if (found.empty()) found = root_set.find(relative);
         std::lock_guard lock(source_file_memo_mutex);
         source_file_memo.emplace(std::move(relative), found);
         return found;
     };
+    // The server's own interface fonts, for the chat box and the menus drawn like its own.
+    for (const wchar_t* font : {L"phroboto-regular.ttf", L"phroboto-medium.ttf", L"phroboto-bold.ttf"}) {
+        if (gmod::ui::perp::has_font(font)) continue;
+        const auto file = find_source_file("resource/fonts/" + std::filesystem::path(font).string());
+        if (file.empty()) continue;
+        try {
+            gmod::ui::perp::add_font(font, gmod::source::vfs::read(file));
+        } catch (const std::exception&) {
+        }
+    }
     bind_section.next("bind:map_brush_actors");
     LoadedScene scene;
     if (map_scene && demo) {
@@ -10823,6 +14359,7 @@ LoadedScene load_scene(
             if (parsed.base_texture2.empty()) {
                 parsed.base_texture2 = parent.base_texture2;
             }
+            if (parsed.iris.empty()) parsed.iris = parent.iris;
             if (parsed.blend_modulate_texture.empty()) {
                 parsed.blend_modulate_texture = parent.blend_modulate_texture;
             }
@@ -10832,22 +14369,63 @@ LoadedScene load_scene(
             if (parsed.dudv_map.empty()) {
                 parsed.dudv_map = parent.dudv_map;
             }
+            if (parsed.envmap.empty()) parsed.envmap = parent.envmap;
+            if (parsed.detail.empty()) {
+                parsed.detail = parent.detail;
+                parsed.detail_blend_mode = parent.detail_blend_mode;
+                parsed.detail_blend_factor = parent.detail_blend_factor;
+                parsed.detail_scale = parent.detail_scale;
+            }
+            if (parsed.envmap_mask.empty()) parsed.envmap_mask = parent.envmap_mask;
+            if (parsed.bump_map.empty()) parsed.bump_map = parent.bump_map;
+            {
+                const unsigned inherited = parent.states_envmap & ~parsed.states_envmap;
+                if (inherited & 1u) std::copy(std::begin(parent.envmap_tint), std::end(parent.envmap_tint), std::begin(parsed.envmap_tint));
+                if (inherited & 2u) parsed.envmap_contrast = parent.envmap_contrast;
+                if (inherited & 4u) parsed.envmap_saturation = parent.envmap_saturation;
+                if (inherited & 8u) parsed.fresnel_reflection = parent.fresnel_reflection;
+                if (inherited & 16u) parsed.base_alpha_envmap_mask = parent.base_alpha_envmap_mask;
+                if (inherited & 32u) parsed.normal_alpha_envmap_mask = parent.normal_alpha_envmap_mask;
+                if (inherited & 64u) parsed.self_shadowed_bump = parent.self_shadowed_bump;
+                parsed.states_envmap |= parent.states_envmap;
+            }
             parsed.water_above = parsed.water_above && parent.water_above;
-            parsed.translucent = parsed.translucent || parent.translucent;
-            parsed.alpha_test = parsed.alpha_test || parent.alpha_test;
-            parsed.additive = parsed.additive || parent.additive;
-            parsed.no_cull = parsed.no_cull || parent.no_cull;
+            // A flag the patch states itself wins, cleared as well as set; the rest come from
+            // the included material.
+            const auto inherit = [](bool& value, bool& stated, bool parent_value, bool parent_stated) {
+                if (!stated) value = parent_value;
+                stated = stated || parent_stated;
+            };
+            inherit(parsed.translucent, parsed.states_translucent, parent.translucent, parent.states_translucent);
+            inherit(parsed.alpha_test, parsed.states_alpha_test, parent.alpha_test, parent.states_alpha_test);
+            inherit(parsed.additive, parsed.states_additive, parent.additive, parent.states_additive);
+            inherit(parsed.no_cull, parsed.states_no_cull, parent.no_cull, parent.states_no_cull);
             if (parsed.surface_prop.empty()) parsed.surface_prop = parent.surface_prop;
-            parsed.blend_tint_by_base_alpha = parsed.blend_tint_by_base_alpha
-                || parent.blend_tint_by_base_alpha;
+            inherit(parsed.blend_tint_by_base_alpha, parsed.states_blend_tint_by_base_alpha,
+                    parent.blend_tint_by_base_alpha, parent.states_blend_tint_by_base_alpha);
+            if (!parsed.states_color2 && parent.states_color2) {
+                std::copy(std::begin(parent.color2), std::end(parent.color2), std::begin(parsed.color2));
+                parsed.states_color2 = true;
+            }
+            if (!parsed.states_reflect_tint && parent.states_reflect_tint) {
+                std::copy(std::begin(parent.reflect_tint), std::end(parent.reflect_tint),
+                          std::begin(parsed.reflect_tint));
+                parsed.states_reflect_tint = true;
+            }
+            if (!parsed.states_base_transform && parent.states_base_transform) {
+                std::copy(std::begin(parent.base_transform), std::end(parent.base_transform),
+                          std::begin(parsed.base_transform));
+                parsed.states_base_transform = true;
+            }
             if (parsed.alpha_test_reference <= 0.0f) {
                 parsed.alpha_test_reference = parent.alpha_test_reference;
             }
         }
         // Some materials name their texture with backslashes, a leading "materials/" or a
         // file extension; the engine accepts all of them.
-        for (std::string* texture : {&parsed.base_texture, &parsed.base_texture2,
-                                     &parsed.blend_modulate_texture, &parsed.normal_map, &parsed.dudv_map}) {
+        for (std::string* texture : {&parsed.base_texture, &parsed.base_texture2, &parsed.iris,
+                                     &parsed.blend_modulate_texture, &parsed.normal_map, &parsed.dudv_map,
+                                     &parsed.envmap, &parsed.envmap_mask, &parsed.bump_map, &parsed.detail}) {
             std::replace(texture->begin(), texture->end(), '\\', '/');
             while (texture->find("//") != std::string::npos) texture->erase(texture->find("//"), 1);
             if (texture->rfind("materials/", 0) == 0) texture->erase(0, 10);
@@ -10903,7 +14481,10 @@ LoadedScene load_scene(
     // Doors, prop_dynamic and physics props come from the entity lump and are
     // drawn exactly like static props, at their spawn position.
     std::vector<gmod::source::bsp::StaticProp> entity_props;
-    entity_props.reserve(bsp.entity_models().size());
+    entity_props.reserve(bsp.entity_models().size() + std::size(CloudTextures));
+    const bool cloud_domes = bsp.sky_camera() && bsp_path.filename().string().find("_night") == std::string::npos
+        && !find_source_file("models/jarheads/props/dome.mdl").empty();
+    bool hung_clouds = false;
     std::map<const gmod::source::bsp::StaticProp*, int> map_entity_ids;
     std::set<std::string> unrecorded_scenes;
     if (demo) {
@@ -10947,6 +14528,10 @@ LoadedScene load_scene(
             }
             continue;
         }
+        if (cloud_domes && entity.model == "models/props_infra/sky/sky_dome_1024.mdl") {
+            hung_clouds = true;
+            continue;
+        }
         gmod::source::bsp::StaticProp prop;
         prop.model = entity.model;
         prop.origin[0] = entity.origin.x;
@@ -10957,6 +14542,7 @@ LoadedScene load_scene(
         prop.angles[2] = entity.angles.z;
         prop.skin = entity.skin;
         prop.body = entity.body;
+        prop.scale = entity.scale;
         prop.hardware = entity.hardware;
         prop.is_door = entity.classname == "prop_door_rotating";
         prop.door_distance = entity.door_distance;
@@ -11016,6 +14602,24 @@ LoadedScene load_scene(
     std::size_t matched_doors = 0;
     std::string weapon_log;
     auto outfit = std::make_shared<OutfitData>();
+    if (hung_clouds) {
+        for (int place = 0; place < static_cast<int>(std::size(CloudTextures)); ++place) {
+            outfit->remaps.push_back({{"models/jarheads/skybox/clouds/dome", CloudTextures[place]}});
+            gmod::source::bsp::StaticProp prop;
+            prop.model = "models/jarheads/props/dome.mdl";
+            prop.skin = static_cast<int>(outfit->remaps.size()) << 8;
+            const auto& camera = *bsp.sky_camera();
+            prop.origin[0] = camera.origin.x;
+            prop.origin[1] = camera.origin.y;
+            prop.origin[2] = camera.origin.z;
+            prop.scale = 300.0f;
+            entity_props.push_back(std::move(prop));
+            map_entity_ids.emplace(&entity_props.back(), CloudDomeEntity - place);
+        }
+    }
+    std::size_t brush_baked_vertices = 0, brush_vertices = 0;
+    // Pictures of the items in the demo's inventories, drawn alongside the rest of the loading.
+    std::future<std::unordered_map<int, gmod::ui::perp::Icon>> item_icons_task;
     if (demo) {
         const int fallback = fallback_player_model(*demo);
         // What every character wears is composed from the server's clothing-data store
@@ -11030,6 +14634,37 @@ LoadedScene load_scene(
             try {
                 outfit->registry = gmod::demo::load_perpheads_registry(
                     demo->perp_data.empty() ? shared : demo->perp_data);
+                // items.tsv: id, name, world model.
+                std::ifstream items((demo->perp_data.empty() ? shared : demo->perp_data) / L"items.tsv");
+                for (std::string line; std::getline(items, line);) {
+                    const auto first = line.find('\t');
+                    if (first == std::string::npos) continue;
+                    const auto second = line.find('\t', first + 1);
+                    const int item = std::atoi(line.c_str());
+                    outfit->item_names[item] = line.substr(first + 1,
+                        second == std::string::npos ? std::string::npos : second - first - 1);
+                    // Then: world model, inventory model, camera and what it looks at, field
+                    // of view, skin.
+                    std::vector<std::string> columns;
+                    for (std::size_t from = second; from != std::string::npos;) {
+                        const auto next = line.find('\t', from + 1);
+                        columns.push_back(line.substr(from + 1, next == std::string::npos ? next : next - from - 1));
+                        from = next;
+                    }
+                    columns.resize(6);
+                    if (int r = 0, g = 0, b = 0; std::sscanf(columns[5].c_str(), "%d %d %d", &r, &g, &b) == 3)
+                        outfit->item_colours[item] = {static_cast<unsigned char>(r), static_cast<unsigned char>(g),
+                                                      static_cast<unsigned char>(b)};
+                    ItemLook look;
+                    look.model = columns[1].empty() ? columns[0] : columns[1];
+                    std::istringstream numbers(columns[2]);
+                    look.has_camera = static_cast<bool>(numbers >> look.camera[0] >> look.camera[1] >> look.camera[2]
+                        >> look.look_at[0] >> look.look_at[1] >> look.look_at[2]);
+                    if (const float fov = static_cast<float>(std::atof(columns[3].c_str())); fov >= 1.0f && fov < 170.0f)
+                        look.fov = fov;
+                    look.skin = std::atoi(columns[4].c_str());
+                    if (!look.model.empty()) outfit->item_looks[item] = std::move(look);
+                }
             } catch (const std::exception&) {
                 if (demo->perp_data.empty()) throw;
                 outfit->registry = gmod::demo::load_perpheads_registry(shared);
@@ -11040,6 +14675,67 @@ LoadedScene load_scene(
                 << "REGISTRY_FAILED " << error.what() << "\n";
         }
         outfit->by_player.resize(demo->players.size());
+        {
+            std::unordered_map<int, ItemLook> looks;
+            for (const auto& event : demo->inventory_events) {
+                if (event.op != gmod::demo::DemoData::InventoryEvent::Stack || event.values.size() < 2) continue;
+                const auto look = outfit->item_looks.find(event.values[1]);
+                if (look != outfit->item_looks.end()) looks.emplace(look->first, look->second);
+            }
+            if (!looks.empty())
+                item_icons_task = std::async(std::launch::async, [&assets, &find_source_file, looks = std::move(looks)] {
+                    std::unordered_map<int, gmod::ui::perp::Icon> icons;
+                    const gmod::source::model::StaticPropMeshImporter importer;
+                    std::unordered_map<std::string, IconTexture> textures;
+                    for (const auto& [item, look] : looks) {
+                        try {
+                            const auto status = assets.resolve_model(look.model);
+                            if (!status.has_mdl || !status.has_vvd || !status.has_vtx) continue;
+                            const auto mesh = importer.read(look.model, status.mdl, status.vvd, status.vtx, look.skin);
+                            std::vector<IconTexture> batch_textures;
+                            for (const auto& batch : mesh.batches) {
+                                std::string material = batch.material;
+                                for (const auto& candidate : batch.material_candidates)
+                                    if (!find_source_file("materials/" + candidate + ".vmt").empty()) {
+                                        material = candidate;
+                                        break;
+                                    }
+                                auto known = textures.find(material);
+                                if (known == textures.end()) {
+                                    IconTexture texture;
+                                    try {
+                                        // The texture is the material's own or, for a patch, its parent's.
+                                        std::string file = "materials/" + material + ".vmt", base;
+                                        bool alpha_test = false, translucent = false;
+                                        for (int depth = 0; depth < 6 && !file.empty(); ++depth) {
+                                            const auto path = find_source_file(file);
+                                            if (path.empty()) break;
+                                            const auto parsed = gmod::source::vmt::VmtReader(path).read();
+                                            if (base.empty()) base = parsed.base_texture;
+                                            alpha_test = alpha_test || parsed.alpha_test;
+                                            translucent = translucent || parsed.translucent;
+                                            file = parsed.include_path;
+                                        }
+                                        const auto vtf = base.empty() ? std::filesystem::path()
+                                            : find_source_file("materials/" + base + ".vtf");
+                                        if (!vtf.empty())
+                                            texture = icon_texture(gmod::source::vtf::VtfReader(vtf).read_top_mip(), 256);
+                                        texture.alpha_test = alpha_test;
+                                        texture.translucent = translucent && !alpha_test;
+                                    } catch (const std::exception&) {
+                                    }
+                                    known = textures.emplace(material, std::move(texture)).first;
+                                }
+                                batch_textures.push_back(known->second);
+                            }
+                            auto icon = render_item_icon(mesh, batch_textures, look, 96);
+                            if (icon.size > 0) icons.emplace(item, std::move(icon));
+                        } catch (const std::exception&) {
+                        }
+                    }
+                    return icons;
+                });
+        }
         if(animator) {
             std::set<int> models;
             for(const auto& player:demo->players) for(const auto& key:player.samples) if(key.model>=0) models.insert(key.model);
@@ -11124,6 +14820,26 @@ LoadedScene load_scene(
         }
         // Material replacements differ per clothing skin; each distinct table is a variant.
         std::map<std::vector<std::pair<std::string, std::string>>, int> remap_ids;
+        // The face number picks the letter of the face texture (each model has its own neck).
+        for (std::size_t index = 0; index < demo->players.size(); ++index) {
+            std::size_t next = 0;
+            for (const auto& key : demo->players[index].outfit) {
+                const auto found = demo->clothing_records.find(key.value);
+                if (found == demo->clothing_records.end()) continue;
+                auto& worn = outfit->by_player[index][next++];
+                const auto& record = found->second;
+                if (record.face < 2 || record.face > 26 || record.model < 1 || record.model > 99) continue;
+                const std::string sex = record.female ? "female" : "male";
+                const std::string number = (record.model < 10 ? "0" : "") + std::to_string(record.model);
+                const std::string face = "models/jarheads/shared/" + sex + "/" + sex + "_" + number;
+                const std::string texture = face + static_cast<char>('a' + record.face - 1);
+                if (find_source_file("materials/" + texture + ".vtf").empty()) continue;
+                std::vector<std::pair<std::string, std::string>> materials{{face + "a", texture}};
+                const auto inserted = remap_ids.emplace(materials, static_cast<int>(outfit->remaps.size()) + 1);
+                if (inserted.second) outfit->remaps.push_back(std::move(materials));
+                worn.face = inserted.first->second;
+            }
+        }
         for (std::size_t index = 0; index < demo->players.size(); ++index) {
             std::set<int> seen;
             for (const auto& key : outfit->by_player[index]) {
@@ -11133,7 +14849,7 @@ LoadedScene load_scene(
                     int remap = 0;
                     if (!part.sub_materials.empty()) {
                         const auto inserted = remap_ids.emplace(
-                            part.sub_materials, static_cast<int>(remap_ids.size()) + 1);
+                            part.sub_materials, static_cast<int>(outfit->remaps.size()) + 1);
                         if (inserted.second) outfit->remaps.push_back(part.sub_materials);
                         remap = inserted.first->second;
                     }
@@ -11202,7 +14918,15 @@ LoadedScene load_scene(
                 prop.actor_kind = 1;
                 prop.actor_index = static_cast<int>(index);
                 prop.actor_model = model;
-                actor_props.push_back(std::move(prop));
+                std::set<int> faces;
+                if (outfit && index < outfit->by_player.size())
+                    for (const auto& key : outfit->by_player[index]) faces.insert(key.face);
+                if (faces.empty()) faces.insert(0);
+                for (const int face : faces) {
+                    prop.actor_entry = face;
+                    prop.skin = face << 8;
+                    actor_props.push_back(prop);
+                }
             }
         }
         // Vehicles are skinned to their own skeleton (palettes after the players and view
@@ -11219,6 +14943,17 @@ LoadedScene load_scene(
             prop.actor_entry = demo_prop.vehicle ? 1 : -1;
             prop.skin = demo_prop.skin;
             prop.body = demo_prop.body;
+            if (g_headless && demo_prop.vehicle) {
+                std::cout << "VEHICLE_BODY entity=" << demo_prop.entity << " model=" << prop.model
+                          << " body=" << demo_prop.body << " skin=" << demo_prop.skin;
+                for (const auto& key : demo_prop.keys)
+                    if (key.present && key.has_position) {
+                        std::cout << " first=" << key.time << " at=" << key.x << "," << key.y << "," << key.z
+                                  << " last=" << demo_prop.keys.back().time;
+                        break;
+                    }
+                std::cout << std::endl;
+            }
             if (demo_prop.vehicle && animator) {
                 const auto key = normalize_clothing_model_path(prop.model);
                 auto known = outfit->vehicle_ids.find(key);
@@ -11285,7 +15020,7 @@ LoadedScene load_scene(
                     }
                 }
                 const auto appearance = gmod::demo::plate_appearance(outfit->registry, state);
-                const auto inserted = remap_ids.emplace(appearance.materials, static_cast<int>(remap_ids.size()) + 1);
+                const auto inserted = remap_ids.emplace(appearance.materials, static_cast<int>(outfit->remaps.size()) + 1);
                 if (inserted.second) outfit->remaps.push_back(appearance.materials);
                 for (const auto& placement : placements) {
                     gmod::source::bsp::StaticProp plate;
@@ -11298,6 +15033,194 @@ LoadedScene load_scene(
                     actor_props.push_back(std::move(plate));
                 }
             }
+        }
+        // Plants in planters (ent_planter_base): client-side models the server's Lua stands on
+        // the planter's "PlantN" attachments, sized by how far each has grown.
+        if (!demo->planter_keys.empty()) {
+            struct Kind { const char* model; int skin; float scale; bool poppy; };
+            // PlantSystem's ids, in the order the plants are registered (the first is 2).
+            static const std::map<int, Kind> Kinds{
+                {2, {"models/perpheads/props/plant_weed.mdl", 0, 1.0f, false}},
+                {3, {"models/perpheads/props/plant_weed.mdl", 1, 1.0f, false}},
+                {4, {"models/jarheads/props/christmastree/christmastreedecorated.mdl", 1, 0.1f, false}},
+                {5, {"models/perpheads/props/plant_poppy.mdl", 0, 1.0f, true}},
+                {6, {"models/perpheads/props/ephedra.mdl", 0, 1.0f, false}}};
+            using Track = std::vector<std::pair<float, float>>;
+            // By planter (its place in the demo's props), then pot, then what.
+            std::map<std::size_t, std::array<std::array<Track, 3>, 6>> tracks;
+            for (const auto& key : demo->planter_keys) {
+                std::size_t owner = demo->props.size();
+                for (std::size_t index = 0; index < demo->props.size(); ++index) {
+                    const auto& prop = demo->props[index];
+                    if (prop.entity != key.entity || prop.model < 0 || prop.keys.empty()
+                        || prop.keys.front().time > key.time + 0.5f) continue;
+                    if (owner == demo->props.size()
+                        || prop.keys.front().time > demo->props[owner].keys.front().time) owner = index;
+                }
+                if (owner == demo->props.size() || key.slot < 1 || key.slot > 5 || key.what < 0 || key.what > 2) continue;
+                tracks[owner][static_cast<std::size_t>(key.slot)][static_cast<std::size_t>(key.what)]
+                    .push_back({key.time, key.value});
+            }
+            std::size_t placed = 0;
+            for (const auto& [index, pots] : tracks) {
+                try {
+                    const auto status = assets.resolve_model(demo->models.at(static_cast<std::size_t>(demo->props[index].model)));
+                    if (!status.has_mdl) continue;
+                    const auto bones = gmod::source::model::read_bones(status.mdl);
+                    const auto attachments = gmod::source::model::read_attachments(status.mdl);
+                    for (int slot = 1; slot <= 5; ++slot) {
+                        const auto wanted = "plant" + std::to_string(slot);
+                        const auto pot = std::find_if(attachments.begin(), attachments.end(), [&](const auto& entry) {
+                            std::string name = entry.name;
+                            std::transform(name.begin(), name.end(), name.begin(),
+                                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                            return name == wanted;
+                        });
+                        if (pot == attachments.end() || pot->bone < 0
+                            || static_cast<std::size_t>(pot->bone) >= bones.size()) continue;
+                        // Angle(90, 90, 0) stands the plant up on the pot; each is turned some
+                        // way about its stem (at random in the game).
+                        const float none[3]{}, stand[3]{90.0f, 90.0f, 0.0f};
+                        const float turn = static_cast<float>((demo->props[index].entity * 37 + slot * 101) % 360)
+                            * 3.14159265f / 180.0f;
+                        const std::array<float, 12> about_stem{std::cos(turn), 0.0f, std::sin(turn), 0.0f,
+                                                               0.0f, 1.0f, 0.0f, 0.0f,
+                                                               -std::sin(turn), 0.0f, std::cos(turn), 0.0f};
+                        // Where the pot is on the planter as it is drawn (its mesh is baked
+                        // with its idle pose). The plant stands straight up from there.
+                        const auto pot_place = rigid_compose(gmod::source::model::plain_prop_pose(status.mdl),
+                            rigid_compose(rigid_inverse(bones[static_cast<std::size_t>(pot->bone)].pose_to_bone), pot->local));
+                        (void)about_stem; (void)none; (void)stand;
+                        const std::array<float, 12> local{std::cos(turn), -std::sin(turn), 0.0f, pot_place[3],
+                                                          std::sin(turn), std::cos(turn), 0.0f, pot_place[7],
+                                                          0.0f, 0.0f, 1.0f, pot_place[11]};
+                        std::set<int> types;
+                        for (const auto& [time, value] : pots[static_cast<std::size_t>(slot)][0])
+                            types.insert(static_cast<int>(value));
+                        for (const int type : types) {
+                            const auto kind = Kinds.find(type);
+                            if (kind == Kinds.end()) continue;
+                            gmod::source::bsp::StaticProp plant;
+                            plant.model = kind->second.model;
+                            plant.skin = kind->second.skin;
+                            plant.actor_kind = 16;
+                            plant.actor_index = static_cast<int>(index);
+                            plant.actor_entry = static_cast<int>(outfit->plants.size());
+                            outfit->plants.push_back({local, type, kind->second.scale, kind->second.poppy,
+                                                      pots[static_cast<std::size_t>(slot)][0],
+                                                      pots[static_cast<std::size_t>(slot)][1]});
+                            actor_props.push_back(std::move(plant));
+                            ++placed;
+                        }
+                    }
+                } catch (const std::exception&) {
+                }
+            }
+            std::cout << "PLANTER_PLANTS planters=" << tracks.size() << " plants=" << placed << "\n";
+        }
+        if (!demo->table_attachments.empty()) {
+            // ent_chemical_table: what stands on each of its two stations. Every piece is a
+            // model of its own (AttachmentSystem:RegisterCSModel) on one of the table's
+            // attachment points, or on the "Item" point of the piece it stands on. The ids
+            // are the order the pieces are registered in.
+            struct Piece { const char* model; const char* point[2]; int parent; };
+            static const Piece Pieces[10]{{"", {"", ""}, 0},
+                {"models/jarheads/props/propane_canister.mdl", {"left_propane", "right_propane"}, 0},
+                {"models/perpheads/props/cooker.mdl", {"left", "right"}, 0},
+                {"models/perpheads/props/dish_pyrex.mdl", {"item", "item"}, 2},
+                {"models/perpheads/props/distillation_kit.mdl", {"item", "item"}, 2},
+                {"models/perpheads/props/flask_erlenmeyer.mdl", {"item", "item"}, 4},
+                {"models/perpheads/props/beaker.mdl", {"item", "item"}, 2},
+                {"models/perpheads/props/beaker.mdl", {"left", "right"}, 0},
+                {"models/perpheads/props/saucepan.mdl", {"item", "item"}, 2},
+                {"models/perpheads/props/chemfilter.mdl", {"left", "right"}, 0}};
+            // Where an attachment point is on a model as it is drawn; what goes there stands
+            // upright, turned the way the point faces.
+            const auto point_on = [&](const std::filesystem::path& mdl, const std::string& wanted)
+                -> std::optional<std::array<float, 12>> {
+                const auto bones = gmod::source::model::read_bones(mdl);
+                const auto attachments = gmod::source::model::read_attachments(mdl);
+                for (const auto& entry : attachments) {
+                    std::string name = entry.name;
+                    std::transform(name.begin(), name.end(), name.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    if (name != wanted || entry.bone < 0 || static_cast<std::size_t>(entry.bone) >= bones.size()) continue;
+                    const auto place = rigid_compose(gmod::source::model::plain_prop_pose(mdl),
+                        rigid_compose(rigid_inverse(bones[static_cast<std::size_t>(entry.bone)].pose_to_bone), entry.local));
+                    const float flat = std::hypot(place[0], place[4]);
+                    const float c = flat > 0.3f ? place[0] / flat : 1.0f, s = flat > 0.3f ? place[4] / flat : 0.0f;
+                    return std::array<float, 12>{c, -s, 0.0f, place[3], s, c, 0.0f, place[7], 0.0f, 0.0f, 1.0f, place[11]};
+                }
+                return std::nullopt;
+            };
+            using Events = std::vector<const gmod::demo::DemoData::TableAttachments*>;
+            std::map<std::pair<std::size_t, int>, Events> stations;  // by table (its place in the props) and side
+            for (const auto& event : demo->table_attachments) {
+                std::size_t owner = demo->props.size();
+                for (std::size_t index = 0; index < demo->props.size(); ++index) {
+                    const auto& prop = demo->props[index];
+                    if (prop.entity != event.entity || prop.model < 0 || prop.keys.empty()
+                        || demo->models.at(static_cast<std::size_t>(prop.model)).find("station_table") == std::string::npos)
+                        continue;
+                    // The list is sent whether or not the table is in view: it belongs to the
+                    // table there at the time, or else to the next one to come into view.
+                    if (owner == demo->props.size()) { owner = index; continue; }
+                    const float start = prop.keys.front().time, best = demo->props[owner].keys.front().time;
+                    const bool here = start <= event.time + 0.5f, best_here = best <= event.time + 0.5f;
+                    if ((here && (!best_here || start > best)) || (!here && !best_here && start < best)) owner = index;
+                }
+                if (owner != demo->props.size() && (event.side == 0 || event.side == 1))
+                    stations[{owner, event.side}].push_back(&event);
+            }
+            std::size_t placed = 0;
+            for (const auto& [station, events] : stations) {
+                try {
+                    const auto status = assets.resolve_model(
+                        demo->models.at(static_cast<std::size_t>(demo->props[station.first].model)));
+                    if (!status.has_mdl) continue;
+                    std::array<std::optional<std::array<float, 12>>, 10> where;
+                    for (int type = 1; type <= 9; ++type) {  // a piece's id is above that of what it stands on
+                        std::vector<std::pair<float, float>> there;
+                        bool ever = false;
+                        for (const auto* event : events) {
+                            const bool on = std::find(event->attached.begin(), event->attached.end(), type)
+                                != event->attached.end();
+                            ever = ever || on;
+                            there.push_back({event->time, on ? static_cast<float>(type) : 0.0f});
+                        }
+                        if (!ever) continue;
+                        const Piece& piece = Pieces[type];
+                        if (piece.parent == 0) {
+                            where[static_cast<std::size_t>(type)] = point_on(status.mdl, piece.point[station.second]);
+                        } else if (where[static_cast<std::size_t>(piece.parent)]) {
+                            const auto parent = assets.resolve_model(Pieces[piece.parent].model);
+                            if (parent.has_mdl)
+                                if (const auto on = point_on(parent.mdl, piece.point[station.second]))
+                                    where[static_cast<std::size_t>(type)] =
+                                        rigid_compose(*where[static_cast<std::size_t>(piece.parent)], *on);
+                        }
+                        if (!where[static_cast<std::size_t>(type)]) continue;
+                        gmod::source::bsp::StaticProp shown;
+                        shown.model = piece.model;
+                        shown.actor_kind = 16;
+                        shown.actor_index = static_cast<int>(station.first);
+                        shown.actor_entry = static_cast<int>(outfit->plants.size());
+                        outfit->plants.push_back({*where[static_cast<std::size_t>(type)], type, 1.0f, false,
+                                                  std::move(there), {{-1.0e9f, 1.0f}}});
+                        actor_props.push_back(std::move(shown));
+                        ++placed;
+                    }
+                } catch (const std::exception&) {
+                }
+            }
+            std::cout << "TABLE_PIECES stations=" << stations.size() << " pieces=" << placed << "\n";
+        }
+        {
+            std::cout << "PROGRESS_BARS count=" << demo->progress_bars.size();
+            for (std::size_t bar = 0; bar < demo->progress_bars.size() && bar < 12; ++bar)
+                std::cout << " [" << demo->progress_bars[bar].time << "s " << demo->progress_bars[bar].duration
+                          << "s " << demo->progress_bars[bar].title << "]";
+            std::cout << "\n";
         }
         // Held weapons are bonemerged onto the player's hand like clothing.
         std::map<std::string, std::string> weapon_models;
@@ -11329,6 +15252,7 @@ LoadedScene load_scene(
                     continue;
                 }
                 weapon_log += "WEAPON_MODEL class=" + weapon + " model=" + found->second + "\n";
+                outfit->weapon_world_models[weapon] = normalize_clothing_model_path(found->second);
                 gmod::source::bsp::StaticProp prop;
                 prop.model = found->second;
                 prop.actor_kind = 5;
@@ -11677,9 +15601,11 @@ LoadedScene load_scene(
         if (prop.actor_kind == 2 && prop.actor_entry == 1) {
             // A vehicle with its own skeleton is animated live; one without is baked at rest.
             body_code |= prop.actor_palette >= 0 ? VehicleSkinFlag : VehiclePoseFlag;
-        } else if (prop.actor_kind == 2 && prop.body > 0) {
-            body_code |= prop.body * 16 * 2;  // bodygroup of a placed prop
         }
+        // Bodygroups as the server networked them: a placed prop's, or a car's body kit
+        // (bumpers, skirts, spoiler). They share the code's low bits, below the flags.
+        if (prop.actor_kind == 2 && prop.body > 0 && prop.body < (1 << 16))
+            body_code |= prop.body * 16 * 2;
         // View models are skinned to their own skeleton, never shared with other actors.
         if (prop.actor_kind == 6 || prop.actor_kind == 11) body_code |= ViewModelFlag;
         prop_variants[{prop.model, prop.skin, body_code, prop.actor_parent_model, prop.actor_sequence}].push_back(&prop);
@@ -11776,6 +15702,7 @@ LoadedScene load_scene(
         std::shared_ptr<gmod::source::WorldTrace> trace;
         ImportJob* leader = nullptr;  // the job that imports this mesh key; this one copies it
         std::array<float, 3> center{};
+        std::array<float, 3> extent{};
         float radius = 0.0f;
         std::exception_ptr error;
     };
@@ -12246,6 +16173,7 @@ LoadedScene load_scene(
                     std::pair<std::string, bool> resolved{batch.material, false};
                     for (const auto& candidate : batch.material_candidates) {
                         if (((variant_code & CustomWeaponFlag) != 0 && !custom_weapons.find_override(candidate).empty())
+                            || !character_face_material(candidate).empty() || is_cloud_material(candidate)
                             || !find_source_file("materials/" + candidate + ".vmt").empty()) {
                             resolved = {candidate, true};
                             break;
@@ -12280,7 +16208,10 @@ LoadedScene load_scene(
                         high[axis] = std::max(high[axis], vertex.position[axis]);
                     }
                 }
-                for (int axis = 0; axis < 3; ++axis) job.center[axis] = (low[axis] + high[axis]) * 0.5f;
+                for (int axis = 0; axis < 3; ++axis) {
+                    job.center[axis] = (low[axis] + high[axis]) * 0.5f;
+                    job.extent[axis] = (high[axis] - low[axis]) * 0.5f;
+                }
                 float radius_squared = 0.0f;
                 for (const auto& vertex : mesh.vertices) {
                     const float dx = vertex.position[0] - job.center[0];
@@ -12487,6 +16418,7 @@ LoadedScene load_scene(
                 instances.front()->actor_kind == 6 || instances.front()->actor_kind == 7
                     || instances.front()->actor_kind == 11,
                 model_traces.contains(model_path) ? model_traces.at(model_path) : nullptr});
+            prop_data.variants.back().model = model_path;
             for (const auto* prop : instances) {
                 if (prop->actor_kind != 0) {
                     // Pose comes from the demo every frame; nothing static to store.
@@ -12524,6 +16456,8 @@ LoadedScene load_scene(
                     binding.weapon_material_variant = prop->weapon_material_variant;
                     binding.model_path = prop->model;
                     binding.initial_hidden = prop->start_hidden;
+                    binding.scale = prop->scale;
+                    instance.radius *= prop->scale;
                     std::copy(prop->origin, prop->origin + 3, binding.origin);
                     std::copy(prop->angles, prop->angles + 3, binding.angles);
                     binding.door_distance = prop->door_distance;
@@ -12531,6 +16465,12 @@ LoadedScene load_scene(
                     binding.open_dir = prop->open_dir;
                     binding.muzzle_bone = muzzle_bone;
                     binding.muzzle_point = muzzle_point;
+                    if (binding.kind == 3 || binding.kind == 9) {
+                        for (int axis = 0; axis < 3; ++axis) {
+                            binding.light_center[axis] = job.center[axis] * prop->scale;
+                            binding.light_extent[axis] = job.extent[axis] * prop->scale;
+                        }
+                    }
                     prop_data.actors.push_back(binding);
                     prop_data.instances.push_back(instance);
                     continue;
@@ -12541,7 +16481,7 @@ LoadedScene load_scene(
                 if (entity_id != map_entity_ids.end()) instance.map_entity = entity_id->second;
                 instance.transform = static_cast<UINT>(prop_data.transforms.size());
                 transform_point(transform, center, instance.center);
-                instance.radius = radius;
+                instance.radius = radius * prop->scale;
                 std::copy(center,center+3,instance.local_center);
                 instance.origin[0] = transform.values[12];
                 instance.origin[1] = transform.values[13];
@@ -12550,6 +16490,13 @@ LoadedScene load_scene(
                 prop_data.transforms.push_back(transform);
                 prop_data.instances.push_back(instance);
                 ambient_points.push_back({prop->origin[0], prop->origin[1], prop->origin[2]});
+                lit_points.push_back({-instance.center[0], -instance.center[2], instance.center[1]});
+                lit_radii.push_back(instance.radius);
+                if (mesh.baked_count > 0 && mesh.baked_index.size() == mesh.vertices.size()
+                    && !static_props.props().empty() && prop >= static_props.props().data()
+                    && prop < static_props.props().data() + static_props.props().size())
+                    baked_props.push_back({instance.transform,
+                        static_cast<std::size_t>(prop - static_props.props().data()), &mesh});
             }
             section.next("prop:batch_materials");
             for (std::size_t batch_index = 0; batch_index < mesh.batches.size(); ++batch_index) {
@@ -12602,8 +16549,49 @@ LoadedScene load_scene(
     // Static props are lit from the baked leaf ambient cube at their origin; the cubes are
     // sampled while the vertices are appended below.
     std::future<std::vector<gmod::source::bsp::AmbientCube>> ambient_cubes;
+    if (!map_scene) {
+        // What a surface sends back as bounced light is its texture's own average colour (the
+        // number in the texture file), as in the game.
+        const auto& names = bsp.texdata_materials();
+        std::vector<std::array<float, 3>> reflectivity(names.size(), {-1.0f, -1.0f, -1.0f});
+        std::unordered_map<std::string, std::array<float, 3>> by_texture;
+        std::size_t read = 0;
+        for (std::size_t index = 0; index < names.size(); ++index) {
+            try {
+                std::string name = names[index];
+                std::transform(name.begin(), name.end(), name.begin(),
+                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (find_material_file("materials/" + name + ".vmt", false).empty()) {
+                    const auto original = unpatched_name(name);
+                    if (!original.empty()) name = original;
+                }
+                const auto parsed = load_vmt("materials/" + name + ".vmt", 0, false);
+                if (parsed.base_texture.empty()) continue;
+                auto found = by_texture.find(parsed.base_texture);
+                if (found == by_texture.end()) {
+                    std::array<float, 3> value{-1.0f, -1.0f, -1.0f};
+                    const auto file = find_source_file("materials/" + parsed.base_texture + ".vtf");
+                    if (!file.empty()) {
+                        const auto head = gmod::source::vfs::read_range(file, 0, 44);
+                        if (head.size() >= 44 && std::memcmp(head.data(), "VTF", 3) == 0) {
+                            std::memcpy(value.data(), head.data() + 32, 12);
+                            for (const float channel : value)
+                                if (!(channel >= 0.0f && channel <= 1.0f)) value = {-1.0f, -1.0f, -1.0f};
+                        }
+                    }
+                    found = by_texture.emplace(parsed.base_texture, value).first;
+                }
+                reflectivity[index] = found->second;
+                if (found->second[0] >= 0.0f) ++read;
+            } catch (const std::exception&) {
+            }
+        }
+        std::wcout << L"Bounce colours read from textures: " << read << L" of " << names.size() << L"\n";
+        bsp.set_reflectivity(std::move(reflectivity));
+    }
     if (!map_scene)
-        ambient_cubes = std::async(std::launch::async, [&] { return bsp.ambient_cubes(ambient_points); });
+        ambient_cubes = std::async(std::launch::async,
+            [&] { return bsp.ambient_cubes(ambient_points, &lit_points, &switched_lights, &lit_radii); });
     {
         ProfileScope copy_section("prop:map_geometry_wait");
         for (auto& copy : map_geometry_copies) copy.get();
@@ -12667,7 +16655,7 @@ LoadedScene load_scene(
         std::size_t missing_ambient = 0;
         for (std::size_t index = 1; index < cubes.size(); ++index) {
             auto& gpu = prop_data.ambient[index];
-            gpu.color[0][3] = cubes[index].sun_visible ? 1.0f : 0.0f;
+            gpu.color[0][3] = (cubes[index].sunlit ? 1.0f : 0.0f) + (cubes[index].sun_visible ? 16384.0f : 0.0f);
             if (!cubes[index].found) {
                 ++missing_ambient;
             }
@@ -12679,9 +16667,90 @@ LoadedScene load_scene(
                 }
             }
         }
+        {
+            // Baked vertex light (the map's sp_<number>.vhv files): the game lights such a prop
+            // with those colours and the lamps that have a light style. They ride behind the cubes in the same table, 24
+            // packed colours a row, and the prop's own cube says where its rows start.
+            std::size_t lit = 0, refused = 0;
+            for (const auto& baked : baked_props) {
+                const auto file = find_source_file("sp_" + std::to_string(baked.number) + ".vhv");
+                if (file.empty()) continue;
+                try {
+                    const auto bytes = gmod::source::vfs::read(file);
+                    const auto number = [&](std::size_t at) {
+                        std::uint32_t value = 0;
+                        if (at + 4 <= bytes.size()) std::memcpy(&value, bytes.data() + at, 4);
+                        return value;
+                    };
+                    // Header: version, checksum, vertex flags, vertex size, vertices, meshes.
+                    // Each mesh: level of detail, vertices, offset. Only the full detail is drawn.
+                    if (bytes.size() < 40 || number(0) != 2 || number(12) != 4) { ++refused; continue; }
+                    std::vector<std::uint32_t> colours;
+                    for (std::uint32_t mesh = 0; mesh < number(20); ++mesh) {
+                        const std::size_t header = 40 + static_cast<std::size_t>(mesh) * 28;
+                        if (number(header) != 0) continue;
+                        const std::size_t count = number(header + 4), offset = number(header + 8);
+                        if (offset + count * 4 > bytes.size()) { colours.clear(); break; }
+                        for (std::size_t vertex = 0; vertex < count; ++vertex) {
+                            // Stored blue, green, red.
+                            const auto* colour = bytes.data() + offset + vertex * 4;
+                            colours.push_back(colour[2] | colour[1] << 8 | colour[0] << 16);
+                        }
+                    }
+                    if (colours.empty() || colours.size() != baked.mesh->baked_count) { ++refused; continue; }
+                    const std::size_t first_row = prop_data.ambient.size();
+                    const std::size_t vertices = baked.mesh->vertices.size();
+                    prop_data.ambient.resize(first_row + (vertices + 23) / 24);
+                    for (std::size_t vertex = 0; vertex < vertices; ++vertex)
+                        prop_data.ambient[first_row + vertex / 24].color[(vertex % 24) / 4][vertex % 4] =
+                            static_cast<float>(colours[baked.mesh->baked_index[vertex]]);
+                    prop_data.ambient[baked.transform].color[1][3] = static_cast<float>(first_row + 1);
+                    // The baked colours leave out the lamps that have a light style, and the
+                    // game adds those on top. The cube keeps nothing else: the switched lamps'
+                    // light is added to it for as long as their styles are lit.
+                    for (int face = 0; face < 6; ++face)
+                        for (int channel = 0; channel < 3; ++channel)
+                            prop_data.ambient[baked.transform].color[face][channel] = 0.0f;
+                    ++lit;
+                } catch (const std::exception&) {
+                    ++refused;
+                }
+            }
+            std::wcout << L"Baked vertex light: " << lit << L" props, " << refused << L" refused, of "
+                       << baked_props.size() << L" candidates\n";
+        }
         for (auto& instance : prop_data.instances) {
             if (!instance.dynamic) {
                 instance.sky = cubes[instance.transform].in_sky_3d;
+                instance.outdoors = cubes[instance.transform].sun_visible;
+            }
+        }
+        {
+            // The most brightly lit map props, with and without the lamps that have a style.
+            std::vector<std::pair<float, std::size_t>> brightest;
+            for (std::size_t index = 1; index < cubes.size(); ++index) {
+                if (!cubes[index].found) continue;
+                float peak = 0.0f;
+                for (int face = 0; face < 6; ++face)
+                    for (int channel = 0; channel < 3; ++channel) {
+                        float value = cubes[index].color[face][channel];
+                        if (index < switched_lights.size())
+                            for (const auto& light : switched_lights[index]) value += light.color[face][channel];
+                        peak = std::max(peak, value);
+                    }
+                brightest.push_back({peak, index});
+            }
+            const auto shown = std::min<std::size_t>(brightest.size(), 12);
+            std::partial_sort(brightest.begin(), brightest.begin() + static_cast<std::ptrdiff_t>(shown), brightest.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (std::size_t place = 0; place < shown; ++place) {
+                const auto index = brightest[place].second;
+                float base = 0.0f;
+                for (int face = 0; face < 6; ++face)
+                    for (int channel = 0; channel < 3; ++channel) base = std::max(base, cubes[index].color[face][channel]);
+                std::wcout << L"BRIGHT_PROP peak=" << brightest[place].first << L" unswitched=" << base
+                           << L" styles=" << (index < switched_lights.size() ? switched_lights[index].size() : 0)
+                           << L" at=" << lit_points[index].x << L"," << lit_points[index].y << L"," << lit_points[index].z << L"\n";
             }
         }
         std::wcout << L"Static-prop ambient cubes: found="
@@ -12694,6 +16763,10 @@ LoadedScene load_scene(
                          << sun.color[2] << ") dir=(" << sun.direction[0] << ","
                          << sun.direction[1] << "," << sun.direction[2] << ")\n";
         }
+        lighting_log << "hdr=" << bsp.hdr() << " exposure_min=" << bsp.tone_map().exposure_min
+                     << " exposure_max=" << bsp.tone_map().exposure_max
+                     << " bloom_scale=" << bsp.tone_map().bloom_scale
+                     << " world_fog=" << (bsp.world_fog() ? 1 : 0) << "\n";
         lighting_log << "lightmap_faces=" << summary.lightmap_faces
                      << " failures=" << summary.lightmap_failures
                      << " mean=" << summary.lightmap_mean
@@ -12752,6 +16825,8 @@ LoadedScene load_scene(
         world_materials.insert("effects/perp2_flame");
         world_materials.insert("effects/muzzleflash1");
         world_materials.insert("effects/blood_core");
+        for (const char* flash : {"effects/muzzleflash2", "effects/muzzleflash3", "effects/muzzleflash4"})
+            if (!find_source_file(std::string("materials/") + flash + ".vmt").empty()) world_materials.insert(flash);
         world_materials.insert("particle/particle_smokegrenade");
         if (std::any_of(demo->effects.begin(),demo->effects.end(),gmod::demo::flashbang_effect)) {
             world_materials.insert("particle/smokestack");
@@ -12799,6 +16874,8 @@ LoadedScene load_scene(
         const auto find_file = [&](const std::string& relative) {
             return find_material_file(relative, custom);
         };
+        const auto face_material = character_face_material(vmt_name);
+        if (!face_material.empty()) vmt_name = face_material;
         if (find_file("materials/" + vmt_name + ".vmt").empty()) {
             const auto original = unpatched_name(material);
             if (!original.empty()) {
@@ -12816,6 +16893,12 @@ LoadedScene load_scene(
         } catch (const std::exception& error) {
             log << "PARSE_ERROR " << material << ": " << error.what() << "\n";
         }
+        if (!face_material.empty()) parsed.base_texture = material;
+        if (is_cloud_material(material)) {
+            parsed.shader = "unlitgeneric";
+            parsed.base_texture = material;
+            parsed.translucent = parsed.no_cull = true;
+        }
         section.next("mat:flags");
         job.surface_prop = parsed.surface_prop;
         resolved.decal_scale = parsed.decal_scale;
@@ -12824,6 +16907,25 @@ LoadedScene load_scene(
             : parsed.alpha_test ? 1u
             : 0u;
         if (parsed.blend_tint_by_base_alpha) resolved.material_flags |= 16u;
+        if (is_cloud_material(material)) {
+            resolved.material_flags |= 512u;  // neither lit nor fogged
+            log << "CLOUD_MATERIAL " << material << " alpha_mode=" << resolved.alpha_mode << "\n";
+        }
+        if (parsed.states_base_transform && !resolved.prop_material) {
+            std::copy(std::begin(parsed.base_transform), std::end(parsed.base_transform),
+                      std::begin(resolved.uv_transform));
+            log << "TEXTURE_TRANSFORM material=" << material << " rows=" << parsed.base_transform[0] << ","
+                << parsed.base_transform[1] << "," << parsed.base_transform[2] << " "
+                << parsed.base_transform[3] << "," << parsed.base_transform[4] << ","
+                << parsed.base_transform[5] << "\n";
+        }
+        if (parsed.states_color2 && resolved.prop_material) {
+            const auto byte = [&](int channel) {
+                return static_cast<UINT>(std::lround(parsed.color2[channel] * 255.0f));
+            };
+            if (byte(0) != 255 || byte(1) != 255 || byte(2) != 255)
+                resolved.color = 0x01000000u | byte(0) << 16 | byte(1) << 8 | byte(2);
+        }
         {
             // TDM cars share one white paint texture; the server tints it with the car's colour.
             std::string lowered = parsed.base_texture;
@@ -12834,6 +16936,12 @@ LoadedScene load_scene(
                 && lowered.find("skin_") == std::string::npos) {
                 resolved.material_flags |= 32u;
             }
+            // Worn items take their colour whole, unless the material says where it goes or
+            // keeps its own colour.
+            if (resolved.prop_material && (material.starts_with("models/jarheads/shared/clothing/")
+                    || material.starts_with("models/jarheads/shared/accessories/"))
+                && !parsed.blend_tint_by_base_alpha && !parsed.fixed_color)
+                resolved.material_flags |= 32u;
             const std::string plate_glyph = "models/jarheads/vehicles/licenseplatesskinned/";
             if (material.starts_with(plate_glyph)
                 && material.find('/', plate_glyph.size()) == std::string::npos
@@ -12848,6 +16956,15 @@ LoadedScene load_scene(
         if (water_surface) {
             resolved.material_flags |= 4u;
             resolved.alpha_mode = 2u;
+            if (parsed.states_reflect_tint) {
+                // Carried where a model material carries its $color2; water has no use for that.
+                const auto byte = [&](int channel) {
+                    return static_cast<UINT>(std::lround(parsed.reflect_tint[channel] * 255.0f));
+                };
+                resolved.color = 0x01000000u | byte(0) << 16 | byte(1) << 8 | byte(2);
+                log << "REFLECT_TINT material=" << material << " rgb=" << byte(0) << "," << byte(1)
+                    << "," << byte(2) << "\n";
+            }
         }
         if (water_surface && !parsed.normal_map.empty()) {
             const auto normal = find_file("materials/" + parsed.normal_map + ".vtf");
@@ -12857,7 +16974,8 @@ LoadedScene load_scene(
             }
         }
         section.next("mat:vtf_lookup");
-        if (find_file("materials/" + vmt_name + ".vmt").empty()) {
+        // A cloud layer has no material file: the game makes its material itself.
+        if (!is_cloud_material(material) && find_file("materials/" + vmt_name + ".vmt").empty()) {
             job.missing_vmt = true;
             resolved.neutral_placeholder = resolved.prop_material;
             log << "MISSING_VMT " << material << "\n";
@@ -12890,6 +17008,19 @@ LoadedScene load_scene(
                 // Decode is deliberately deferred until the render loop.
                 resolved.vtf = vtf;
                 resolved.decodable = true;
+                if (parsed.shader == "eyes" && !parsed.iris.empty()) {
+                    // The iris is its own texture, projected onto the eyeball: draw the two
+                    // as one picture (the model importer lays the eyeball's coordinates on it).
+                    const auto iris = find_file("materials/" + parsed.iris + ".vtf");
+                    const auto made = iris.empty() ? std::filesystem::path{} : eye_texture(vtf, iris, material);
+                    if (!made.empty()) {
+                        resolved.vtf.clear();
+                        resolved.png = made;
+                        log << "EYE_TEXTURE " << material << "\n";
+                    } else {
+                        log << "NO_EYE_TEXTURE iris=" << parsed.iris << " material=" << material << "\n";
+                    }
+                }
                 try {
                     gmod::source::vtf::Texture header;
                     if (cache) {
@@ -12950,6 +17081,113 @@ LoadedScene load_scene(
                 }
             }
         }
+        // $phong, on the model shader. Its mask is the bump map's alpha unless the base's is
+        // asked for, so the bump map takes the third texture.
+        bool third_bump = false;
+        if (parsed.phong && parsed.shader.rfind("vertexlitgeneric", 0) == 0 && parsed.phong_boost > 0.0f
+            && (resolved.material_flags & 12u) == 0u && !resolved.vtf.empty()) {
+            bool masked = true;
+            if (resolved.modulate.empty() && !parsed.bump_map.empty()) {
+                resolved.modulate = find_file("materials/" + parsed.bump_map + ".vtf");
+                third_bump = !resolved.modulate.empty();
+                // A mask that cannot be had would leave the whole surface glinting.
+                if (!third_bump && !parsed.base_alpha_phong_mask) masked = false;
+            }
+            if (masked) {
+                auto& shine = resolved.shine;
+                shine.flags = 1u | (parsed.phong_albedo_tint ? 2u : 0u) | (parsed.base_alpha_phong_mask ? 4u : 0u);
+                shine.exponent = std::clamp(parsed.phong_exponent, 1.0f, 1000.0f);
+                if (!parsed.phong_exponent_texture.empty()) {
+                    // The exponent is the texture's red times 149, plus one; the average the
+                    // file keeps of itself stands for it here.
+                    std::string name = parsed.phong_exponent_texture;
+                    std::replace(name.begin(), name.end(), '\\', '/');
+                    const auto file = find_file("materials/" + name + ".vtf");
+                    try {
+                        const auto head = file.empty() ? std::vector<std::uint8_t>{} : gmod::source::vfs::read_range(file, 0, 48);
+                        float red = -1.0f;
+                        if (head.size() >= 36) std::memcpy(&red, head.data() + 32, 4);
+                        if (std::isfinite(red) && red >= 0.0f) shine.exponent = std::min(red, 1.0f) * 149.0f + 1.0f;
+                    } catch (const std::exception&) {
+                    }
+                }
+                shine.boost = std::min(parsed.phong_boost, 4096.0f);
+                for (int at = 0; at < 3; ++at) {
+                    shine.ranges[at] = std::clamp(parsed.phong_ranges[at], 0.0f, 256.0f);
+                    shine.tint[at] = std::clamp(parsed.phong_tint[at], 0.0f, 64.0f);
+                }
+                shine.env_fresnel = std::clamp(parsed.envmap_fresnel, 0.0f, 1.0f);
+                if (parsed.paint_fix[0] >= 0.0f || parsed.paint_fix[1] >= 0.0f || parsed.paint_fix[2] >= 0.0f) {
+                    shine.flags |= 8u;
+                    for (int at = 0; at < 3; ++at) shine.paint[at] = std::max(parsed.paint_fix[at], 0.0f);
+                }
+            }
+        }
+        // $detail takes the second texture, which only a blend of two otherwise uses.
+        if (!parsed.detail.empty() && resolved.vtf2.empty() && (resolved.material_flags & 13u) == 0u
+            && !resolved.vtf.empty() && parsed.shader != "water" && parsed.detail_blend_factor > 0.0f
+            && (parsed.detail_blend_mode <= 4 || parsed.detail_blend_mode == 8) && parsed.detail_blend_mode >= 0) {
+            resolved.vtf2 = find_file("materials/" + parsed.detail + ".vtf");
+            if (!resolved.vtf2.empty()) {
+                resolved.detail = static_cast<UINT>(parsed.detail_blend_mode + 1)
+                    | static_cast<UINT>(std::clamp(std::lround(parsed.detail_blend_factor * 127.0f), 0l, 255l)) << 4
+                    | static_cast<UINT>(std::clamp(std::lround(parsed.detail_scale * 1024.0f), 1l, 1048575l)) << 12;
+            }
+        }
+        // A map's material names its cubemap; a model's says "env_cubemap" and mirrors the one
+        // nearest the model. The $phong shader masks reflections in ways not drawn here.
+        const bool nearest_cubemap = parsed.envmap == "env_cubemap";
+        if (!parsed.envmap.empty() && !(parsed.phong && (resolved.shine.flags & 1u) == 0u) && parsed.shader != "water"
+            && (parsed.envmap_tint[0] + parsed.envmap_tint[1] + parsed.envmap_tint[2] > 0.0f
+                || (resolved.shine.flags & 8u) != 0u)
+            && (resolved.material_flags & 12u) == 0u && !resolved.vtf.empty()) {
+            // A mirrored cubemap. The mask or the bump map takes the third texture, which only
+            // a blend's modulation otherwise uses.
+            UINT from = 0;
+            bool bump = false, whole = true;
+            if (resolved.modulate.empty()) {
+                const auto mask = parsed.envmap_mask.empty() ? std::filesystem::path{}
+                    : find_file("materials/" + parsed.envmap_mask + ".vtf");
+                const auto bumps = parsed.bump_map.empty() ? std::filesystem::path{}
+                    : find_file("materials/" + parsed.bump_map + ".vtf");
+                if (!mask.empty()) {
+                    resolved.modulate = mask;
+                    from = 3;
+                } else if (!bumps.empty()) {
+                    resolved.modulate = bumps;
+                    bump = true;
+                    if (parsed.normal_alpha_envmap_mask) from = 2;
+                }
+            }
+            if (third_bump) {
+                bump = true;
+                from = 2;
+            }
+            if (from == 0 && parsed.base_alpha_envmap_mask) from = 1;
+            if ((resolved.shine.flags & 1u) != 0u && parsed.base_alpha_envmap_mask) {
+                // The $phong shader takes the base alpha as it is, where the others take what is left of it.
+                from = 0;
+                resolved.shine.flags |= 16u;
+            }
+            // A mask that was asked for and cannot be had would leave the whole surface a mirror.
+            if (from == 0 && (!parsed.envmap_mask.empty() || parsed.normal_alpha_envmap_mask)) whole = false;
+            if (whole) {
+                const auto packed = [](float value, float scale, long most) {
+                    return static_cast<UINT>(std::clamp(std::lround(std::max(value, 0.0f) * scale), 0l, most));
+                };
+                if (!nearest_cubemap) resolved.cubemap = parsed.envmap;
+                resolved.envmap = (nearest_cubemap ? 4095u : 0u) | from << 12 | (bump ? 0x4000u : 0u)
+                    | (bump && parsed.self_shadowed_bump ? 0x8000u : 0u)
+                    | packed(parsed.fresnel_reflection, 255.0f, 255) << 16
+                    | packed(parsed.envmap_contrast, 15.0f, 15) << 24
+                    | packed(parsed.envmap_saturation, 15.0f, 15) << 28;
+                resolved.envmap_tint = packed(parsed.envmap_tint[0], 255.0f, 1023)
+                    | packed(parsed.envmap_tint[1], 255.0f, 1023) << 10
+                    | packed(parsed.envmap_tint[2], 255.0f, 1023) << 20;
+            }
+        }
+        // With no reflection the shader still needs telling that the third texture is a bump map.
+        if (third_bump && resolved.envmap == 0) resolved.envmap = 0x4000u;
         job.resolved = std::move(resolved);
         job.log = log.str();
     };
@@ -13013,6 +17251,11 @@ LoadedScene load_scene(
                               return (item.material_flags & 1u) != 0;
                           })
                    << "\n";
+    for (const auto& item : material_textures)
+        if (item.color != 0u)
+            resolution_log << "COLOR2 material=" << item.material << " rgb=" << ((item.color >> 16) & 255u)
+                           << "," << ((item.color >> 8) & 255u) << "," << (item.color & 255u)
+                           << " tint_mask=" << ((item.material_flags & 16u) != 0 ? 1 : 0) << "\n";
     resolution_log << "SUMMARY total=" << world_materials.size()
                    << " missing_vmt=" << missing_vmt
                    << " no_basetexture=" << no_base_texture
@@ -13108,10 +17351,21 @@ LoadedScene load_scene(
         actor.angles[0] = brush->angles.x; actor.angles[1] = brush->angles.y; actor.angles[2] = brush->angles.z;
         prop_data.actors.push_back(actor);
         std::map<std::string,std::vector<const gmod::source::bsp::Triangle*>> materials;
+        float low[3]{FLT_MAX,FLT_MAX,FLT_MAX}, high[3]{-FLT_MAX,-FLT_MAX,-FLT_MAX};
         for (const auto& triangle : brush->triangles) {
             materials[triangle.material].push_back(&triangle);
-            for (const auto& point : {triangle.a,triangle.b,triangle.c})
+            for (const auto& point : {triangle.a,triangle.b,triangle.c}) {
                 instance.radius = std::max(instance.radius,std::sqrt(point.x*point.x+point.y*point.y+point.z*point.z));
+                const float at[3]{point.x,point.y,point.z};
+                for (int axis = 0; axis < 3; ++axis) {
+                    low[axis] = std::min(low[axis],at[axis]);
+                    high[axis] = std::max(high[axis],at[axis]);
+                }
+            }
+        }
+        for (int axis = 0; axis < 3; ++axis) {
+            prop_data.actors.back().light_center[axis] = (low[axis]+high[axis])*0.5f;
+            prop_data.actors.back().light_extent[axis] = std::max(high[axis]-low[axis],0.0f)*0.5f;
         }
         prop_data.instances.push_back(instance);
         model_traces[brush->model] = brush_traces[slot];
@@ -13129,10 +17383,12 @@ LoadedScene load_scene(
             for (const auto* triangle : triangles) {
                 const float ab[3]{triangle->b.x-triangle->a.x,triangle->b.y-triangle->a.y,triangle->b.z-triangle->a.z};
                 const float ac[3]{triangle->c.x-triangle->a.x,triangle->c.y-triangle->a.y,triangle->c.z-triangle->a.z};
+                // A map face's corners run clockwise seen from its front, so this cross product
+                // points into the brush; the side that faces out is the other way.
                 float normal[3]{ab[1]*ac[2]-ab[2]*ac[1],ab[2]*ac[0]-ab[0]*ac[2],ab[0]*ac[1]-ab[1]*ac[0]};
                 const float length = std::sqrt(normal[0]*normal[0]+normal[1]*normal[1]+normal[2]*normal[2]);
                 if (length <= 0.00001f) continue;
-                for (float& value : normal) value /= length;
+                for (float& value : normal) value /= -length;
                 float uv_scale[2]{1,1};
                 if (texture) {
                     for (int axis = 0; axis < 2; ++axis)
@@ -13142,9 +17398,22 @@ LoadedScene load_scene(
                 const gmod::source::bsp::Vec3 points[]{triangle->a,triangle->b,triangle->c};
                 for (int corner = 0; corner < 3; ++corner) {
                     const auto& point = points[corner];
+                    float u = triangle->uv[corner][0]*uv_scale[0], v = triangle->uv[corner][1]*uv_scale[1];
+                    if (texture) texture->place(u, v);
                     prop_data.vertices.push_back({{point.x,point.y,point.z},
-                        {triangle->uv[corner][0]*uv_scale[0],triangle->uv[corner][1]*uv_scale[1]},
+                        {u,v},
                         triangle->blend[corner]/255.0f,{normal[0],normal[1],normal[2]}});
+                    // A brush entity keeps the light baked onto its faces, as the game shows
+                    // it: the lightmap in place of the normal, marked by a third number of 2.
+                    if (triangle->lightmap_uv[0][0] >= 0.0f && triangle->lightmap_uv[1][0] >= 0.0f
+                        && triangle->lightmap_uv[2][0] >= 0.0f) {
+                        auto& baked = prop_data.vertices.back().extra;
+                        baked[0] = triangle->lightmap_uv[corner][0];
+                        baked[1] = triangle->lightmap_uv[corner][1];
+                        baked[2] = 2.0f;
+                        ++brush_baked_vertices;
+                    }
+                    ++brush_vertices;
                     prop_data.indices.push_back(local_index++);
                     if (animator) prop_data.skin.push_back({});
                 }
@@ -13156,6 +17425,7 @@ LoadedScene load_scene(
             << " entity=" << (preparing_map ? -1 : brush_demo->props[index].entity)
             << " triangles=" << brush->triangles.size() << "\n";
     }
+    std::cout << "BRUSH_LIGHTMAPS baked=" << brush_baked_vertices << " of=" << brush_vertices << "\n";
     scene.content_roots = content.roots;
     if (demo || preparing_map) {
         tail_section.next("tail:map_audio_assets");
@@ -13238,6 +17508,44 @@ LoadedScene load_scene(
         : std::shared_ptr<const std::vector<gmod::source::bsp::Triangle>>(std::move(owned_triangles));
     scene.lightmap = map_scene ? map_scene->lightmap : bsp.release_lightmap_atlas();
     scene.probe = map_scene ? map_scene->probe : std::optional(probe_future.get());
+    if (!map_scene) {
+        // Map props in the light of lamps that have a light style follow the demo's switches:
+        // each keeps its light without those lamps and what each style adds when fully lit.
+        tail_section.next("tail:switched_props");
+        for (const auto& instance : prop_data.instances) {
+            if (instance.dynamic || instance.transform == 0 || instance.transform >= prop_data.ambient.size()
+                || instance.transform >= switched_lights.size() || switched_lights[instance.transform].empty()) continue;
+            PropRenderData::SwitchedAmbient lit;
+            lit.transform = instance.transform;
+            lit.base = prop_data.ambient[instance.transform];
+            lit.added = std::move(switched_lights[instance.transform]);
+            prop_data.switched_ambient.push_back(std::move(lit));
+        }
+        std::sort(prop_data.switched_ambient.begin(), prop_data.switched_ambient.end(),
+            [](const auto& a, const auto& b) { return a.transform < b.transform; });
+        // Where each map prop is, in the map's own visibility terms. One that reaches into
+        // very many clusters is as good as always in view.
+        tail_section.next("tail:prop_clusters");
+        constexpr std::size_t MostClusters = 64;
+        std::vector<int> clusters;
+        prop_data.cluster_first.reserve(prop_data.instances.size() + 1);
+        prop_data.cluster_first.push_back(0);
+        for (auto& instance : prop_data.instances) {
+            if (!instance.dynamic && !instance.sky) {
+                const gmod::source::bsp::Vec3 middle{-instance.center[0], -instance.center[2], instance.center[1]};
+                const bool counted = scene.probe->clusters_in_sphere(middle, instance.radius, 4096, clusters);
+                // A model of the 3D skybox can have its origin under the skybox's floor, as the
+                // sky dome does. It is still the sky's: everything it reaches is.
+                instance.sky = scene.probe->in_sky_3d(middle)
+                    || (counted && !clusters.empty() && std::all_of(clusters.begin(), clusters.end(),
+                            [&](int cluster) { return scene.probe->sky_cluster(cluster); }));
+                if (!instance.sky && counted && clusters.size() <= MostClusters)
+                    prop_data.cluster_ids.insert(prop_data.cluster_ids.end(), clusters.begin(), clusters.end());
+            }
+            prop_data.cluster_first.push_back(static_cast<std::uint32_t>(prop_data.cluster_ids.size()));
+        }
+        std::wcout << L"Static props in switchable lights: " << prop_data.switched_ambient.size() << L"\n";
+    }
     tail_section.next("tail:bsp_audio_scene");
     if (demo || preparing_map) {
         if (demo)
@@ -13247,16 +17555,120 @@ LoadedScene load_scene(
     }
     scene.sky_camera = bsp.sky_camera();
     scene.sky_paint = bsp.sky_paint();
+    if (hung_clouds && scene.sky_paint) {
+        // The server's day and night script paints the sky one colour, its noon colour by day.
+        constexpr float Noon[3]{0.13f, 0.26f, 0.55f};  // as light, where the map's are display colours
+        for (int channel = 0; channel < 3; ++channel)
+            scene.sky_paint->top[channel] = scene.sky_paint->bottom[channel] =
+                1.055f * std::pow(Noon[channel], 1.0f / 2.4f) - 0.055f;
+        scene.sky_paint->hdr_scale = 1.0f;
+    }
     scene.sun = bsp.sun_light();
+    scene.hdr = bsp.hdr();
+    scene.tone_map = bsp.tone_map();
+    scene.world_fog = bsp.world_fog();
     try {
         scene.audio = map_scene ? map_scene->audio : audio_scene_future.get();
     } catch (const std::exception& error) {
         std::wcout << L"Audio entities unavailable: " << error.what() << L"\n";
     }
     scene.player_spawn = player_spawn.get();
+    {
+        // The cubemaps the materials mirror. A file starts with its smallest level, so the
+        // levels up to 32 pixels a side are its first bytes, whatever its full size.
+        constexpr std::size_t CubeBytes = 48 * 1365;
+        std::vector<std::string> names = map_scene ? map_scene->cubemap_names : std::vector<std::string>{};
+        std::shared_ptr<const std::vector<std::uint8_t>> cubemaps = map_scene ? map_scene->prop_data.cubemaps : nullptr;
+        if (!cubemaps) names.clear();
+        std::vector<std::uint8_t> added;
+        std::unordered_map<std::string, UINT> places;
+        for (std::size_t index = 0; index < names.size(); ++index) places.emplace(names[index], static_cast<UINT>(index));
+        std::size_t mirrored = 0;
+        const auto load = [&](const std::string& name) {
+            const auto file = find_source_file("materials/" + name + ".hdr.vtf");
+            if (file.empty()) return false;
+            const auto head = gmod::source::vfs::read_range(file, 0, 96);
+            const auto number = [&](std::size_t at, std::size_t size) {
+                std::uint32_t value = 0;
+                if (at + size <= head.size()) std::memcpy(&value, head.data() + at, size);
+                return value;
+            };
+            // Six square faces of half floats, 32 pixels or more, in a file with a directory.
+            if (head.size() < 80 || std::memcmp(head.data(), "VTF", 4) != 0 || number(8, 4) < 5
+                || number(52, 4) != 24 || number(16, 2) != number(18, 2) || number(16, 2) < 32
+                || (number(20, 4) & 0x4000u) == 0 || number(24, 2) != 1) return false;
+            std::uint64_t start = 0;
+            for (std::uint32_t entry = 0; entry < number(68, 4) && 80 + (entry + 1) * 8 <= head.size(); ++entry)
+                if (head[80 + entry * 8] == 0x30 && head[81 + entry * 8] == 0 && head[82 + entry * 8] == 0)
+                    start = number(84 + entry * 8, 4);
+            if (start == 0) return false;
+            auto bytes = gmod::source::vfs::read_range(file, start, CubeBytes);
+            if (bytes.size() != CubeBytes) return false;
+            // Nothing a filter could spread: numbers that are not finite become nothing.
+            for (std::size_t at = 0; at + 2 <= bytes.size(); at += 2)
+                if ((bytes[at + 1] & 0x7C) == 0x7C) bytes[at] = bytes[at + 1] = 0;
+            added.insert(added.end(), bytes.begin(), bytes.end());
+            return true;
+        };
+        for (auto& material : material_textures) {
+            if (material.cubemap.empty()) continue;
+            auto place = places.find(material.cubemap);
+            if (place == places.end()) {
+                bool loaded = false;
+                try {
+                    loaded = places.size() < 1364 && load(material.cubemap);
+                } catch (const std::exception&) {
+                }
+                if (!loaded) {
+                    material.cubemap.clear();
+                    material.envmap = material.envmap_tint = 0;
+                    continue;
+                }
+                place = places.emplace(material.cubemap, static_cast<UINT>(names.size())).first;
+                names.push_back(material.cubemap);
+            }
+            material.envmap = (material.envmap & ~4095u) | (place->second + 1);
+            ++mirrored;
+        }
+        if (!added.empty()) {
+            auto all = std::make_shared<std::vector<std::uint8_t>>(cubemaps ? *cubemaps : std::vector<std::uint8_t>{});
+            all->insert(all->end(), added.begin(), added.end());
+            cubemaps = std::move(all);
+        }
+        prop_data.cubemaps = cubemaps;
+        // A cubemap is named for where it was taken: "c<x>_<y>_<z>".
+        for (const auto& name : names) {
+            std::array<float, 3> place{1e9f, 1e9f, 1e9f};
+            const auto slash = name.find_last_of('/');
+            const std::string file = name.substr(slash == std::string::npos ? 0 : slash + 1);
+            int x = 0, y = 0, z = 0;
+            if (std::sscanf(file.c_str(), "c%d_%d_%d", &x, &y, &z) == 3)
+                place = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
+            scene.cubemap_places.push_back(place);
+        }
+        if (!map_scene) {
+            // Each map model mirrors the cubemap nearest it; the number rides with its light.
+            for (std::size_t index = 1; index < ambient_points.size() && index < prop_data.ambient.size(); ++index) {
+                const int nearest = nearest_cubemap_place(scene.cubemap_places,
+                    ambient_points[index].x, ambient_points[index].y, ambient_points[index].z);
+                if (nearest >= 0) prop_data.ambient[index].color[0][3] += 2.0f * static_cast<float>(nearest + 1);
+            }
+            // The light kept for a prop under switched lamps is what its row is rewritten from.
+            for (auto& lit : prop_data.switched_ambient)
+                if (lit.transform < prop_data.ambient.size())
+                    lit.base.color[0][3] = prop_data.ambient[lit.transform].color[0][3];
+        }
+        scene.cubemap_names = std::move(names);
+        std::wcout << L"Reflections: " << mirrored << L" materials mirror " << scene.cubemap_names.size()
+                   << L" cubemaps\n";
+    }
     scene.material_textures = std::move(material_textures);
     scene.prop_data = std::move(prop_data);
     scene.animator = animator;
+    if (item_icons_task.valid()) {
+        outfit->item_icons = item_icons_task.get();
+        std::cout << "ITEM_ICONS drawn=" << outfit->item_icons.size() << "\n";
+    }
     scene.outfit = outfit;
     scene.material_surfaces = std::move(material_surfaces);
     {
@@ -13423,7 +17835,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         bool gpu_cache_test = false;
         bool water_render_test = false;
         bool graphics_render_test = false;
-        bool bank_baked_test = false;
+        bool light_switch_test = false;
         bool fist_impact_test = false;
         bool melee_render_test = false;
         bool arms_render_test = false;
@@ -13446,6 +17858,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         std::optional<std::filesystem::path> demo_path;
         float start_time = 0.0f;
         int follow_index = -1;
+        std::string follow_name;
         bool follow_car = false;
         int card_index = -1;
         int click_x = -1;
@@ -13480,6 +17893,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                 free_roam = true;
             } else if (argument == L"--follow" && index + 1 < argument_count) {
                 follow_index = std::stoi(arguments[++index]);
+            } else if (argument == L"--follow-name" && index + 1 < argument_count) {
+                // Test only: follow the player whose name contains this (plain ASCII) text.
+                for (const wchar_t letter : std::wstring(arguments[++index]))
+                    follow_name.push_back(letter < 128 ? static_cast<char>(letter) : '?');
             } else if (argument == L"--card" && index + 1 < argument_count) {
                 card_index = std::stoi(arguments[++index]);
             } else if ((argument == L"--click" || argument == L"--double-click") && index + 2 < argument_count) {
@@ -13493,9 +17910,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             } else if (argument == L"--hide-vehicles") {
                 hide_vehicles = true;
             } else if (argument == L"--no-reflections") {
-                gmod::ui::settings().reflections = false;
+                gmod::ui::settings().reflections = 0;
+            } else if (argument == L"--game-draw-distance") {
+                gmod::ui::settings().game_draw_distance = true;
+            } else if (argument == L"--reflections" && index + 1 < argument_count) {
+                gmod::ui::settings().reflections = std::clamp(_wtoi(arguments[++index]), 0, 2);
             } else if (argument == L"--unlit") {
                 gmod::ui::settings().lighting = false;
+            } else if (argument == L"--no-hdr") {
+                gmod::ui::settings().hdr = false;
+            } else if (argument == L"--no-bloom") {
+                gmod::ui::settings().bloom = false;
+            } else if (argument == L"--antialiasing" && index + 1 < argument_count) {
+                gmod::ui::settings().antialiasing = std::stoi(arguments[++index]);
             } else if (argument == L"--no-decals") {
                 gmod::ui::settings().decals = false;
             } else if (argument == L"--no-blood-mist") {
@@ -13546,6 +17973,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             } else if (argument == L"--demo-folder" && index + 1 < argument_count) {
                 // Browses this folder for this run only (not saved to the settings).
                 gmod::ui::settings().demo_folder = arguments[++index];
+            } else if (argument == L"--no-prop-culling") {
+                g_cull_props = false;
+            } else if (argument == L"--measure-frames" && index + 1 < argument_count) {
+                g_measure_frames = std::clamp(_wtoi(arguments[++index]), 0, 2000);
+                vsync = false;
             } else if (argument == L"--novsync") {
                 vsync = false;
             } else if (argument == L"--reload-test") {
@@ -13566,8 +17998,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                 flashbang_render_test = true;
             } else if (argument == L"--bank-shutters-test") {
                 bank_shutters_test = true;
-            } else if (argument == L"--bank-baked-test") {
-                bank_baked_test = true;
+            } else if (argument == L"--light-switch-test") {
+                light_switch_test = true;
             } else if (argument == L"--graphics-render-test") {
                 graphics_render_test = true;
             } else if (argument == L"--water-render-test") {
@@ -13667,6 +18099,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             camera_override.reset();
             start_time = 0.0f;
             follow_index = card_index = click_x = click_y = -1;
+            follow_name.clear();
             follow_car = false;
             advance_seconds = 0.0f;
             show_timeline = free_roam = recorder_pov = pin_player_list = hide_vehicles = false;
@@ -14037,6 +18470,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             retained_renderer = std::make_unique<Dx12Foundation>(
             window, *scene.triangles, scene.material_textures, scene.prop_data,
             scene.lightmap, scene.sky_camera, scene.sky_paint, scene.sun,
+            scene.hdr, scene.tone_map, scene.world_fog,
             scene.player_spawn, vsync, gmod::ui::settings().cache_gpu_assets ? &gpu_asset_cache : nullptr,
             scene.camera_trace);
             renderer_map_key = retained_map.key;
@@ -14048,6 +18482,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         auto& renderer = *retained_renderer;
         ProfileScope post("post:water_probe");
         renderer.set_water_probe(scene.probe);
+        renderer.set_visibility(scene.probe, scene.prop_data);
         post.next("post:bind_map_brushes");
         renderer.bind_map_brushes(scene);
         if (gpu_cache_test && !renderer.demo_state_clean())
@@ -14061,18 +18496,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                 std::move(*scene.demo), scene.prop_data.actors, *scene.probe,
                 scene.animator, scene.outfit, scene.demo_audio, window, show_timeline,
                 (!camera_override && screenshot_path.empty()) || recorder_pov);
+            replay->set_cubemap_places(scene.cubemap_places);
             post.next("post:fist_impacts");
             replay->reconstruct_fist_impacts(renderer);
             post.next("post:replay_options");
             replay->set_viewable(clearance.playable);
             replay->seek(start_time);
             if (follow_index >= 0) replay->follow(follow_index);
+            if (!follow_name.empty()) replay->follow_named(follow_name);
             if (follow_car) replay->follow_first_driver();
             if (card_index >= 0) replay->open_card(card_index);
             if (click_x >= 0) replay->test_click(click_x, click_y, double_click);
             if (pin_player_list) replay->pin_player_list();
             if (hide_vehicles) replay->hide_vehicles();
             if (preview_menu) replay->preview_menu(preview_help);
+            if (wcsstr(GetCommandLineW(), L"--inventory")) replay->show_inventory();
             if (!sound_log_path.empty()) replay->log_world_sounds(sound_log_path);
             if (preview_console_on) replay->preview_console(preview_console);
             if (demo_path) replay->set_real_start(demo_start_time_of_day(*demo_path));
@@ -14168,12 +18606,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             if (fire_render_test && replay) replay->test_fire_render(renderer,std::filesystem::path(screenshot_path).parent_path());
             if (flashbang_render_test && replay) replay->test_flashbang_render(renderer,std::filesystem::path(screenshot_path).parent_path());
             if (bank_shutters_test && replay) replay->test_bank_shutters(renderer,std::filesystem::path(screenshot_path).parent_path());
-            if (bank_baked_test && replay) replay->test_baked_bank_lighting(renderer,std::filesystem::path(screenshot_path).parent_path());
+            if (light_switch_test && replay) replay->test_light_switches(renderer,std::filesystem::path(screenshot_path).parent_path());
             if (graphics_render_test) {
                 auto& options=gmod::ui::settings();
-                const auto saved_reflections=options.reflections, saved_lighting=options.lighting;
+                const int saved_reflections=options.reflections;
+                const bool saved_lighting=options.lighting;
                 const auto folder=std::filesystem::path(screenshot_path).parent_path();
-                const auto capture=[&](const wchar_t* name,bool reflections,bool lighting) {
+                const auto capture=[&](const wchar_t* name,int reflections,bool lighting) {
                     options.reflections=reflections; options.lighting=lighting;
                     if (replay) replay->update(renderer,0,false);
                     renderer.render();
@@ -14181,10 +18620,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                         throw std::runtime_error("Disabled water reflections still render the scene.");
                     renderer.capture_bmp((folder/name).wstring());
                 };
-                capture(L"graphics-lit.bmp",true,true);
-                capture(L"graphics-no-reflections.bmp",false,true);
-                capture(L"graphics-unlit.bmp",false,false);
-                capture(L"graphics-restored.bmp",true,true);
+                capture(L"graphics-lit.bmp",2,true);
+                capture(L"graphics-no-reflections.bmp",0,true);
+                capture(L"graphics-reflections-world.bmp",1,true);
+                capture(L"graphics-unlit.bmp",0,false);
+                capture(L"graphics-restored.bmp",2,true);
                 const auto bytes=[&](const wchar_t* name) {
                     std::ifstream file(folder/name,std::ios::binary);
                     return std::vector<char>(std::istreambuf_iterator<char>(file),{});
@@ -14192,12 +18632,33 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                 const auto lit=bytes(L"graphics-lit.bmp");
                 if (lit.empty() || lit!=bytes(L"graphics-restored.bmp")
                     || lit==bytes(L"graphics-no-reflections.bmp")
+                    || bytes(L"graphics-reflections-world.bmp")==bytes(L"graphics-no-reflections.bmp")
                     || bytes(L"graphics-no-reflections.bmp")==bytes(L"graphics-unlit.bmp"))
                     throw std::runtime_error("Graphics settings rendering/restore regression.");
+                // Anti-aliasing and bloom change while the scene is up: the image follows each
+                // and comes back exactly.
+                const auto saved_antialiasing=options.antialiasing;
+                const auto saved_bloom=options.bloom;
+                const auto samples_before=renderer.antialiasing_samples();
+                options.antialiasing=samples_before>1 ? 1 : 4;
+                capture(L"graphics-antialiasing-changed.bmp",2,true);
+                const bool samples_changed=renderer.antialiasing_samples()!=samples_before;
+                options.antialiasing=saved_antialiasing;
+                options.bloom=!saved_bloom;
+                capture(L"graphics-bloom-changed.bmp",2,true);
+                options.bloom=saved_bloom;
+                capture(L"graphics-restored-again.bmp",2,true);
+                if (renderer.antialiasing_samples()!=samples_before
+                    || (samples_changed && lit==bytes(L"graphics-antialiasing-changed.bmp"))
+                    || (renderer.hdr_look() && lit==bytes(L"graphics-bloom-changed.bmp"))
+                    || lit!=bytes(L"graphics-restored-again.bmp"))
+                    throw std::runtime_error("Anti-aliasing/bloom rendering/restore regression.");
                 options.reflections=saved_reflections; options.lighting=saved_lighting;
                 if (replay) replay->update(renderer,0,false);
                 renderer.render();
-                std::ofstream(folder/L"graphics-test.txt") << "PASS reflection pass disabled, unlit image differs, settings restore exactly\n";
+                std::ofstream(folder/L"graphics-test.txt") << "PASS reflection pass disabled, sky-and-world reflection drawn, unlit image differs, anti-aliasing "
+                    << (samples_changed ? "and bloom follow" : "unsupported here, bloom follows")
+                    << " their settings, settings restore exactly\n";
             }
             renderer.capture_bmp(screenshot_path);
             if (water_render_test) renderer.capture_water_debug(screenshot_path);

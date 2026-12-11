@@ -48,6 +48,27 @@ struct SkyPaint {
     float sun_color[3]{1.0f, 0.95f, 0.8f};
     float sun_size = 1.6f;
     float fade_bias = 1.0f;
+    // What the sky is multiplied by when the map is lit with its HDR lighting.
+    float hdr_scale = 0.66f;
+};
+
+// The map's env_tonemap_controller as its logic_auto sets it at map start. The defaults are
+// the engine's own (mat_autoexposure_min/max, mat_bloomscale).
+struct ToneMap {
+    float exposure_min = 0.5f;
+    float exposure_max = 2.0f;
+    float bloom_scale = 1.0f;
+};
+
+// The map's env_fog_controller: linear distance fog over the playable world.
+struct WorldFog {
+    float start = 0.0f;
+    float end = 0.0f;
+    float max_density = 1.0f;
+    float color[3]{};       // 0..1, as authored (gamma)
+    float color2[3]{};      // seen when looking away from `direction`, if `blend`
+    float direction[3]{1.0f, 0.0f, 0.0f};
+    bool blend = false;
 };
 
 // The map's light_environment sun (worldlight emit_skylight), in Source axes.
@@ -78,9 +99,7 @@ struct StyledLightmapBlock {
     std::vector<int> styles;
     std::vector<std::vector<float>> samples; // linear RGB per style, including dark styles
 };
-using BankLightWeights = std::array<float,4>;
 struct StyledLightmaps {
-    std::array<int,4> bank_styles{{-1,-1,-1,-1}};
     LightStyleWeights initial{};
     std::vector<StyledLightmapBlock> blocks;
 };
@@ -104,8 +123,19 @@ struct AmbientCube {
     bool found = false;
     // The point lies inside the 3D skybox region.
     bool in_sky_3d = false;
-    // The point's leaf can see the sky, so the sun's direct light reaches it.
+    // The point's leaf can see the sky from somewhere in it: the point is out of doors, or in
+    // a room with a window.
     bool sun_visible = false;
+    // The sun's direct light reaches the point: nothing solid stands between it and the sky
+    // the way the sun lies, which is how the game decides it for a model.
+    bool sunlit = false;
+    float color[6][3]{};
+};
+
+// What the lamps of one light style add to a point when fully lit, by cube face as above.
+// The server switches styles 32 to 63 on and off; 1 to 31 are flicker patterns.
+struct SwitchedLight {
+    int style = 0;
     float color[6][3]{};
 };
 
@@ -131,6 +161,8 @@ struct EntityModel {
     std::string parent_model;
     Vec3 parent_angles{};
     std::string targetname;
+    // "modelscale": how many times its own size the model is drawn.
+    float scale = 1.0f;
 };
 
 // MapCreationID is the one-based entity-lump ordinal plus GMod's 1234 offset.
@@ -241,9 +273,46 @@ struct BspSummary {
 class BspProbe {
 public:
     AmbientCube sample(const Vec3& point) const;
-    AmbientCube sample(const Vec3& point, const BankLightWeights& weights) const;
+    // The same, for a thing whose bounced light is looked up at `point` and whose middle,
+    // where the lamps' own light is taken, is at `lit_at`.
+    AmbientCube sample(const Vec3& point, const Vec3& lit_at) const;
+    // For a prop that never moves: its bounced light is gathered from the surfaces around
+    // `lit_at`, as the game does for static props, where the probe was made to allow it.
+    // With `switched`, the lamps that have a light style are left out of the cube and handed
+    // back apart, for the caller to weigh by how lit each style is from then on.
+    // `radius` is the prop's size: a lamp nearer its middle than half of that is counted as
+    // half of that away, since most of the prop is.
+    AmbientCube sample_static(const Vec3& point, const Vec3& lit_at,
+                              std::vector<SwitchedLight>* switched = nullptr, float radius = 0.0f) const;
+    // How lit each light style is, 0 to 1. A sample holds the bounced light the map baked and
+    // the light that falls straight from the map's lamps; the lamps of a style that is off
+    // give none.
+    void set_light_styles(const LightStyleWeights& weights) const;
+    LightStyleWeights light_styles() const;
+    // The map's own visibility, as the game uses it to leave out what cannot be seen. A cluster
+    // is a group of leaves that see the same things; -1 is outside the map, where nothing is
+    // known.
+    int cluster_at(const Vec3& point) const;
+    // Whether a point, or a cluster, belongs to the 3D skybox rather than the map itself.
+    bool in_sky_3d(const Vec3& point) const;
+    bool sky_cluster(int cluster) const;
+    // One byte per cluster: whether `cluster` can see it. False when the map has no such data.
+    bool visible_clusters(int cluster, std::vector<std::uint8_t>& visible) const;
+    // The far clip distance that answer was compiled with: a map that has one counts things as
+    // unseen once they are about that far from a cluster's openings, whether or not they could
+    // be seen. 0 when the map has no such limit, negative when it has one of a size the map
+    // does not say.
+    float visibility_radius() const;
+    // How far from `point` the clusters marked in `visible` reach, by the far corners of their
+    // leaves.
+    float visible_reach(const Vec3& point, const std::vector<std::uint8_t>& visible) const;
+    // The clusters a sphere reaches into, each once. False when there are more than `limit`.
+    bool clusters_in_sphere(const Vec3& center, float radius, std::size_t limit,
+                            std::vector<int>& clusters) const;
     bool is_solid(const Vec3& point) const;
     bool is_water(const Vec3& point) const;
+    // Whether nothing solid of the map stands between two points.
+    bool clear_path(const Vec3& from, const Vec3& to) const;
 
 private:
     friend class BspReader;
@@ -254,7 +323,8 @@ private:
 
 class BspReader {
 public:
-    explicit BspReader(std::filesystem::path path);
+    // `prefer_hdr` reads the HDR lighting (lightmaps, ambient cubes, lights) when the map has it.
+    explicit BspReader(std::filesystem::path path, bool prefer_hdr = false);
 
     BspSummary read();
     std::optional<PlayerSpawnPoint> first_player_spawn() const;
@@ -264,6 +334,16 @@ public:
     const std::optional<SkyCamera>& sky_camera() const noexcept;
     const std::optional<SkyPaint>& sky_paint() const noexcept;
     const std::optional<SunLight>& sun_light() const noexcept;
+    // The material each texture-data entry of the map names, and the colour its surfaces send
+    // back as bounced light: one per entry, a negative red where the map's own number stands.
+    // The game takes these from the textures, and the map's stored numbers can be far from
+    // them (this map's roads are stored as orange).
+    const std::vector<std::string>& texdata_materials() const noexcept { return texdata_materials_; }
+    void set_reflectivity(std::vector<std::array<float, 3>> by_texdata) { reflectivity_ = std::move(by_texdata); }
+    // Valid after read(): whether the lighting came from the HDR lumps.
+    bool hdr() const noexcept { return hdr_; }
+    const ToneMap& tone_map() const noexcept { return tone_map_; }
+    const std::optional<WorldFog>& world_fog() const noexcept { return world_fog_; }
     const std::vector<EntityModel>& entity_models() const noexcept;
     // Separate brush-entity geometry; triangles remain in model-local coordinates.
     const std::vector<BrushModel>& brush_models() const noexcept;
@@ -273,18 +353,28 @@ public:
     const LightmapAtlas& lightmap_atlas() const noexcept;
     LightmapAtlas release_lightmap_atlas() noexcept;
     // Valid after read(): keeps the lighting data in memory for repeated queries.
-    BspProbe make_probe(bool bake_bank_lighting = false) const;
+    BspProbe make_probe(bool surface_bounce = false) const;
     // Nearest baked leaf ambient sample for each Source-space point.
-    std::vector<AmbientCube> ambient_cubes(const std::vector<Vec3>& points) const;
+    // `lit_at`: the middle of each thing, where the lamps' own light is taken (its point when
+    // absent). `switches`: how lit the demo says styles 32 to 63 are; below 0 where it does not.
+    std::vector<AmbientCube> ambient_cubes(const std::vector<Vec3>& points,
+                                           const std::vector<Vec3>* lit_at = nullptr,
+                                           std::vector<std::vector<SwitchedLight>>* switched = nullptr,
+                                           const std::vector<float>* radii = nullptr) const;
 
 private:
-    std::array<int,4> bank_styles_{{-1,-1,-1,-1}};
     std::filesystem::path path_;
     std::vector<Triangle> world_triangles_;
     LightmapAtlas lightmap_atlas_;
     std::optional<SkyCamera> sky_camera_;
     std::optional<SkyPaint> sky_paint_;
     std::optional<SunLight> sun_light_;
+    std::vector<std::string> texdata_materials_;
+    std::vector<std::array<float, 3>> reflectivity_;
+    bool prefer_hdr_ = false;
+    bool hdr_ = false;
+    ToneMap tone_map_;
+    std::optional<WorldFog> world_fog_;
     std::vector<EntityModel> entity_models_;
     std::vector<BrushModel> brush_models_;
     EntityStats entity_stats_;
@@ -292,6 +382,8 @@ private:
     float sky_floor_z_ = std::numeric_limits<float>::max();
     // Visibility clusters seen from the sky_camera (the 3D skybox room).
     std::vector<bool> sky_clusters_;
+    // The far clip distance the map's visibility was compiled with, when it names one.
+    float visibility_radius_ = 0.0f;
 };
 
 } // namespace gmod::source::bsp

@@ -38,6 +38,10 @@ public:
         bool driver = false;  // seated at the wheel rather than as a passenger
         // Weapon hold type ("pistol", "smg1", "ar2", "shotgun", "melee", ...); empty = unarmed.
         std::string hold;
+        // The hold type before the latest change and how far (0..1) the body has moved from
+        // it to `hold`, so raising, lowering or swapping a weapon eases between stances.
+        std::string previous_hold;
+        float hold_blend = 1.0f;
         float pitch = 0.0f;   // view pitch in degrees (positive looks down)
         // Seconds since the last shot (drives the hold type's additive firing gesture);
         // <0 when not firing.

@@ -15,6 +15,8 @@ struct RadioHudLine {
 
 struct RadioHudChannel {
     std::wstring name;
+    bool primary = true;  // a job's fixed channel (jobs/sh_radio.lua); a unit's own is not
+    bool muted = false;
     std::vector<RadioHudLine> talking;
 };
 

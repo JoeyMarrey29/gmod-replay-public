@@ -360,6 +360,15 @@ ContentSet mount_content(const std::filesystem::path& application_root, const st
         const std::size_t perp_requests = requests.size();
         if (map_addon && std::find(perp.begin(), perp.end(), map_addon) == perp.end()) mount_root(map_addon->path);
         const std::size_t map_requests = requests.size();
+        // The winter map shows the night map's leaves on its trees (see load_scene).
+        if (map.ends_with("_winter")) {
+            const auto night = map.substr(0, map.size() - 7) + "_night";
+            for (const auto& addon : addons)
+                if (std::find(addon.maps.begin(), addon.maps.end(), night) != addon.maps.end()) {
+                    mount_root(addon.path);
+                    break;
+                }
+        }
         mount_root(gmod / L"garrysmod" / L"garrysmod_dir.vpk");
         for (const wchar_t* name : {L"hl2_textures_dir.vpk", L"hl2_sound_vo_english_dir.vpk",
                                     L"hl2_sound_misc_dir.vpk", L"hl2_misc_dir.vpk"}) {

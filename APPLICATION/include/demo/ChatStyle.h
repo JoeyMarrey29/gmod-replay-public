@@ -58,4 +58,18 @@ inline const ChatStyle& chat_style(int category) {
     return styles[category >= 0 && category < count ? category : 0];
 }
 
+// The channel's name as the chat box shows it (translation/en/ui/cl_chat.lua).
+inline const char* chat_label(int category) {
+    static constexpr const char* labels[] = {
+        "Chat", "Local", "LOOC", "OOC", "Whisper", "Yell", "Private Message", "Action", "Broadcast",
+        "Emergency", "Government Radio", "Organization", "Advert", "Admin", "Report", "Roll", "Taxi",
+        "Roadcrew", "Help", "Describe", "Reply", "Panic", "Act", "Courier", "Police Broadcast", "Call",
+        "Coin Flip", "Developer", "Staff", "Event", "Fire Dept. Broadcast", "Mayor Campaign",
+        "Unit Radio", "Incident Radio", "Draw Card", "Die Roll", "EMS Broadcast",
+        "Training Police Broadcast", "SMT Chat", "TeamSpeak",
+    };
+    constexpr int count = static_cast<int>(sizeof(labels) / sizeof(labels[0]));
+    return labels[category >= 0 && category < count ? category : 0];
+}
+
 } // namespace gmod::demo

@@ -269,10 +269,11 @@ struct AudioSystem::Impl {
         bool loop = false;
         int clip = -1;            // demo voice clip id, -1 for ambient sounds
         std::string key;          // looping world sounds: the file being looped
+        float pitch = 1.0f;       // one-shots: the sound's own pitch, without the demo's speed
     };
 
     struct VoiceCommand {
-        enum class Type { Start, Move, Stop, StopAll, OneShot, LoopSet, LoopStop, LoopStopAll, WorldStopAll, WorldPause, StopSounds } type = Type::Stop;
+        enum class Type { Start, Move, Stop, StopAll, OneShot, LoopSet, LoopStop, LoopStopAll, WorldStopAll, WorldPause, WorldRate, StopSounds } type = Type::Stop;
         int clip = -1;
         std::filesystem::path file;
         float offset = 0.0f;  // seconds into the clip
@@ -316,6 +317,7 @@ struct AudioSystem::Impl {
     int loop_decodes_this_tick = 0;
     mutable std::mutex mutex;
     std::vector<VoiceCommand> commands;  // guarded by `mutex`
+    float requested_world_rate = 1.0f;   // guarded by `mutex`
     bool has_listener = false;
     float listener_position[3]{};
     float listener_right[3]{1, 0, 0};
@@ -335,6 +337,7 @@ struct AudioSystem::Impl {
     std::vector<Instance> instances;
     std::uint64_t next_id = 1;
     bool world_paused = false;
+    float world_rate = 1.0f;  // the demo's playback speed, which one-shots keep following
     double ambience_time = 0.0;
     std::string current_target;
     std::mt19937 rng{std::random_device{}()};
@@ -586,6 +589,7 @@ struct AudioSystem::Impl {
             return;
         }
         voices.back().clip = OneShotClip;
+        voices.back().pitch = command.rate / world_rate;
         voices.back().category = sound_category(command.key, false, level);
         if (command.offset > 0.0f) {
             log << "ONE_SHOT_RESTORED " << command.key << " offset=" << command.offset << "\n";
@@ -624,6 +628,15 @@ struct AudioSystem::Impl {
                         if (voice.clip < 0 || voice.clip >= LoopBase)
                             set_world_voice_paused(voice, world_paused);
                     }
+                }
+                break;
+            case VoiceCommand::Type::WorldRate:
+                // A one-shot outlives the speed it started at: without this a sound begun
+                // at quarter speed stays slow after playback returns to normal.
+                world_rate = command.rate;
+                for (auto& voice : voices) {
+                    if (voice.clip == OneShotClip)
+                        voice.voice->SetFrequencyRatio(std::clamp(voice.pitch * world_rate, 0.25f, 4.0f));
                 }
                 break;
             case VoiceCommand::Type::Start:
@@ -1178,6 +1191,17 @@ void AudioSystem::world_set_paused(bool paused) {
     command.type = Impl::VoiceCommand::Type::WorldPause;
     command.paused = paused;
     std::lock_guard lock(impl_->mutex);
+    impl_->commands.push_back(std::move(command));
+}
+
+void AudioSystem::world_set_rate(float rate) {
+    rate = std::clamp(rate, 0.01f, 64.0f);
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->requested_world_rate == rate) return;
+    impl_->requested_world_rate = rate;
+    Impl::VoiceCommand command;
+    command.type = Impl::VoiceCommand::Type::WorldRate;
+    command.rate = rate;
     impl_->commands.push_back(std::move(command));
 }
 

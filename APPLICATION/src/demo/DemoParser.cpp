@@ -16,6 +16,8 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -310,7 +312,7 @@ public:
                 json.array([&] { parse_ui_event(json); });
             } else if (key == "lightStyles") {
                 json.array([&] {
-                    DemoData::BankLight light;
+                    DemoData::LightSwitch light;
                     std::string pattern;
                     json.object([&](std::string_view field) {
                         if (field == "time") light.time=static_cast<float>(json.number());
@@ -323,7 +325,7 @@ public:
                         float total=0;
                         for(char c:pattern) total+=float(c-'a')/12.0f;
                         light.value=total/float(pattern.size());
-                        data_.bank_lights.push_back(light);
+                        data_.light_switches.push_back(light);
                     }
                 });
             } else if (key == "npcGui") {
@@ -661,9 +663,12 @@ private:
         bool has_number = false;
         float vector_value[3]{1.0f, 1.0f, 1.0f};
         bool has_vector = false;
+        std::vector<int> list;
         std::optional<float> end_time;
+        std::optional<double> server_time;
         json.object([&](std::string_view key) {
             if (key == "e") entity = static_cast<int>(json.number());
+            else if (key == "serverTime") server_time = json.number();
             else if (key == "time") time = static_cast<float>(json.number());
             else if (key == "op") op = json.string_value();
             else if (key == "key") key_name = json.string_value();
@@ -683,6 +688,7 @@ private:
                     json.array([&] {
                         const auto value = static_cast<float>(json.number());
                         if (axis < 3) vector_value[axis] = value;
+                        if (axis < 64) list.push_back(static_cast<int>(value));
                         ++axis;
                     });
                     has_vector = axis >= 3;
@@ -693,6 +699,28 @@ private:
                 json.skip();
             }
         });
+        if (entity == 0 && op == "set") {
+            // The world's own variables: what the server's day clock is counted from.
+            if (has_number && key_name == "ostime") day_os_ = number;
+            else if (has_number && key_name == "unixstartdate") day_epoch_ = number;
+            else if (has_number && key_name == "minperday") day_minutes_ = number;
+            else if (has_number && key_name == "timeepochoverride") day_override_ = number;
+            else if (has_vector && key_name == "skycolor")
+                std::copy(vector_value, vector_value + 3, data_.day_clock.sky);
+            if (server_time && !day_server_) {
+                day_server_ = *server_time;
+                day_server_at_ = time;
+            }
+        }
+        if ((key_name == "attachmentcontrollerleft" || key_name == "attachmentcontrollerright") && op == "set") {
+            // The attachment system's reference list: twenty variable slots, then what is attached.
+            DemoData::TableAttachments event{time, entity, key_name == "attachmentcontrollerright" ? 1 : 0, {}};
+            for (std::size_t at = 20; at < list.size(); ++at)
+                if (list[at] > 0) event.attached.push_back(list[at]);
+            data_.table_attachments.push_back(std::move(event));
+        }
+        if (key_name == "inventoryid" && has_number && op == "set")
+            data_.inventory_holders.push_back({time, static_cast<int>(number), entity});
         if (op == "remove") {
             if (auto* prop = track_at(entity, time))
                 push_changed(prop->owner, TimedInt{time, -1});
@@ -720,6 +748,32 @@ private:
                 return;
             }
             data_.players[player].nlr_time.push_back({time, unset ? 0 : *end_time});
+            return;
+        }
+        if (key_name == "slights" || key_name == "siren" || key_name == "siren_loud") {
+            if (auto* prop = track_at(entity, time); prop && prop->vehicle) {
+                auto& keys = key_name == "slights" ? prop->siren_lights
+                    : key_name == "siren" ? prop->siren : prop->siren_loud;
+                push_changed(keys, TimedInt{time, !unset && has_number && number != 0 ? 1 : 0});
+            }
+            return;
+        }
+        if (key_name == "hl") {
+            if (auto* prop = track_at(entity, time); prop && prop->vehicle)
+                push_changed(prop->headlights, TimedInt{time, !unset && has_number && number != 0 ? 1 : 0});
+            return;
+        }
+        if (key_name == "HLColor") {
+            if (auto* prop = track_at(entity, time); prop && prop->vehicle) {
+                if (!unset && has_vector)
+                    prop->headlight_colors.push_back({time, vector_value[0], vector_value[1], vector_value[2]});
+                else prop->headlight_colors.push_back({time, -1.0f, -1.0f, -1.0f});
+            }
+            return;
+        }
+        if (key_name == "show_spot") {
+            if (auto* prop = track_at(entity, time))
+                push_changed(prop->lamp_on, TimedInt{time, !unset && has_number && number != 0 ? 1 : 0});
             return;
         }
         if (key_name == "registration" || key_name == "licenseplateskin" || key_name == "id") {
@@ -889,6 +943,37 @@ private:
         });
         if (kind == "radioSync") data_.radio_sync.push_back({time, std::move(channels), std::move(muted)});
         else if (kind == "radioChannel") data_.radio_channel_names[id] = text;
+        else if (kind == "weather") {
+            float cover = 0.0f;
+            std::sscanf(text.c_str(), "%f", &cover);
+            data_.cloud_cover.push_back({time, static_cast<int>(std::lround(cover * 1000.0f))});
+            data_.high_clouds.push_back({time, id});
+        }
+        else if (kind == "inv") {
+            // "own", or a change's name followed by its numbers.
+            std::istringstream words(text);
+            std::string what;
+            words >> what;
+            using Event = DemoData::InventoryEvent;
+            Event event;
+            event.time = time;
+            event.inventory = id;
+            event.op = what == "stack" ? Event::Stack : what == "items" ? Event::Items
+                : what == "unstack" ? Event::RemoveStack : what == "unitem" ? Event::RemoveItem
+                : what == "move" ? Event::Move : what == "unload" ? Event::Unload
+                : what == "loaded" ? Event::Loaded : what == "equip" ? Event::Equip : 0;
+            for (long long value = 0; words >> value;) event.values.push_back(static_cast<int>(value));
+            if (what == "own") data_.recorder_inventory = id;
+            else if (what == "storage") data_.recorder_storage = id;
+            else if (event.op != 0) data_.inventory_events.push_back(std::move(event));
+        }
+        else if (kind == "progress") {
+            // id: the action's length in milliseconds; none when the action is cut short.
+            auto& bars = data_.progress_bars;
+            if (id > 0) bars.push_back({time, static_cast<float>(id) / 1000.0f, text, entity});
+            else if (!bars.empty() && time < bars.back().time + bars.back().duration)
+                bars.back().duration = std::max(time - bars.back().time, 0.0f);
+        }
         else if (kind == "npcUsed") data_.npc_uses.push_back({time, id, entity});
         else if (kind == "npcNotify") data_.npc_notices.push_back({time, text, text2});
         else if (kind == "bulletSound" || kind == "impactSound") {
@@ -1058,6 +1143,46 @@ private:
             } else json.skip();
         });
         if (tick_time >= 0.0f && time == 0.0f) time = tick_time;
+        if (kind == "dt") {
+            // A planter's Lua network variable: "i<slot> <value>" or "f<slot> <value>".
+            const auto space = value.find(' ');
+            if (value.size() < 4 || space == std::string::npos) return;
+            if (value[0] == 'b' || value[0] == 'v' || value[0] == 'c') {
+                // A car's switches ("b<slot> <0|1>"), a lamp's chosen colour ("v000 r g b", 0-1)
+                // and its drawn colour ("c000 <packed>"): they wait for the entities to be read.
+                PendingSwitch pending;
+                pending.time = time;
+                pending.entity = entity;
+                pending.kind = value[0];
+                pending.slot = std::atoi(value.c_str() + 1);
+                const char* rest = value.c_str() + space + 1;
+                if (value[0] == 'c') pending.whole = std::strtoul(rest, nullptr, 10);
+                else std::sscanf(rest, "%f %f %f", &pending.values[0], &pending.values[1], &pending.values[2]);
+                pending_switches_.push_back(pending);
+                return;
+            }
+            const int slot = std::atoi(value.c_str() + 1);
+            const double number = std::atof(value.c_str() + space + 1);
+            DemoData::PlanterKey key;
+            key.time = time;
+            key.entity = entity;
+            if (value[0] == 'i' && slot >= 1 && slot <= 5) {
+                key.slot = slot;
+                key.what = 1;
+                key.value = static_cast<float>(number / 1e9);
+            } else if (value[0] == 'i' && slot >= 6 && slot <= 10) {
+                key.slot = slot - 5;
+                key.value = static_cast<float>(number);
+            } else if (value[0] == 'f' && slot >= 1 && slot <= 5) {
+                key.slot = slot;
+                key.what = 2;
+                key.value = static_cast<float>(number);
+            } else {
+                return;
+            }
+            data_.planter_keys.push_back(key);
+            return;
+        }
         if (kind == "active") {
             const auto player = player_for_entity(entity, time);
             if (player == NoPlayer) return;
@@ -1305,6 +1430,7 @@ private:
         if (object.cls == "CDynamicProp" && object.map_entity && (object.parent > 0 || is_bank_shutter(object.model))
             && object.map_created_id >= 1234 && !object.model.empty()) return true;
         if (object.lua_class=="prop_back_gun" && object.cls=="CSENT_anim" && !object.model.empty()) return true;
+        if (object.lua_class=="ent_lightbar" && object.cls=="CSENT_anim" && !object.model.empty() && object.parent >= 0) return true;
         if (object.vehicle || object.map_entity || object.model.empty() || object.parent >= 0) return false;
         if (object.cls != "CPhysicsProp" && object.cls != "CSENT_anim") return false;
         if (object.model.front() == '*' || object.model.ends_with("error.mdl")) return false;
@@ -1488,7 +1614,7 @@ private:
                             break;
                         }
                     }
-                    if(prop.back_gun && key.parent<0 && !prop.keys.empty()) key.parent=prop.keys.back().parent;
+                    if((prop.back_gun || prop.light_bar) && key.parent<0 && !prop.keys.empty()) key.parent=prop.keys.back().parent;
                     // A static prop re-entering view often resends no position: it is where it was.
                     if (!key.has_position && kind == 1) {
                         for (auto it = prop.keys.rbegin(); it != prop.keys.rend(); ++it) {
@@ -1517,6 +1643,7 @@ private:
                         && (object.parent > 0 || is_bank_shutter(object.model));
                     prop.map_created_id = object.map_created_id;
                     prop.back_gun = object.lua_class=="prop_back_gun";
+                    prop.light_bar = object.lua_class=="ent_lightbar";
                     prop.flashbang = object.lua_class=="ent_m84";
                     prop.seat = kind == 3;
                     prop.keys.push_back(key);
@@ -1750,11 +1877,41 @@ private:
     }
 
     void finish() {
+        std::stable_sort(pending_switches_.begin(), pending_switches_.end(),
+                         [](const PendingSwitch& a, const PendingSwitch& b) { return a.time < b.time; });
+        for (const auto& pending : pending_switches_) {
+            DemoProp* prop = track_at(pending.entity, pending.time);
+            if (!prop) continue;
+            if (pending.kind == 'b') {
+                // sh_vehicles.lua: 0 foot brake, 1 hand brake, 2 hazard lights, 3 indicating,
+                // 4 which side indicates, 5 the engine is on.
+                std::vector<TimedInt>* const switches[6]{&prop->foot_brake, &prop->hand_brake, &prop->hazard,
+                    &prop->indicating, &prop->indicator_side, &prop->engine_on};
+                if (prop->vehicle && pending.slot >= 0 && pending.slot < 6)
+                    push_changed(*switches[pending.slot], TimedInt{pending.time, pending.values[0] != 0.0f ? 1 : 0});
+            } else if (pending.kind == 'v') {
+                prop->lamp_colors.push_back({pending.time, pending.values[0] * 255.0f,
+                                             pending.values[1] * 255.0f, pending.values[2] * 255.0f});
+            } else {
+                prop->render_colors.push_back({pending.time, static_cast<float>(pending.whole & 255u),
+                    static_cast<float>((pending.whole >> 8) & 255u), static_cast<float>((pending.whole >> 16) & 255u)});
+            }
+        }
+        pending_switches_.clear();
+        if (day_os_ > 0.0 && day_server_ && day_minutes_ > 0.0) {
+            // sh_time.lua: CurTime scaled to game seconds, on top of the days since the epoch.
+            auto& clock = data_.day_clock;
+            clock.known = 1;
+            clock.time = day_server_at_;
+            clock.rate = day_override_ > 0.0 ? 0.0f : static_cast<float>(1440.0 / day_minutes_);
+            clock.seconds = day_override_ > 0.0 ? day_override_
+                : std::floor(*day_server_ * 1440.0 / day_minutes_ + (day_os_ - day_epoch_) * 24.0 / 3.5);
+        }
         std::sort(data_.recorded_map_entities.begin(), data_.recorded_map_entities.end());
         data_.recorded_map_entities.erase(
             std::unique(data_.recorded_map_entities.begin(), data_.recorded_map_entities.end()),
             data_.recorded_map_entities.end());
-        std::stable_sort(data_.bank_lights.begin(),data_.bank_lights.end(),
+        std::stable_sort(data_.light_switches.begin(),data_.light_switches.end(),
             [](const auto& a,const auto& b) { return a.time<b.time; });
         for (auto& event : data_.clothing) {
             if (event.model_index < 0) continue;
@@ -1914,11 +2071,24 @@ private:
     }
 
     DemoData& data_;
+    // The world's day clock variables, and the server's CurTime when the first of them came.
+    double day_os_ = 0.0, day_epoch_ = 1483228800.0, day_minutes_ = 210.0, day_override_ = 0.0;
+    std::optional<double> day_server_;
+    float day_server_at_ = 0.0f;
     std::unordered_map<std::string, int> model_ids_;
     std::unordered_map<int, NpcRef> npc_by_entity_;
     std::unordered_map<int, std::size_t> prop_track_;
     std::unordered_map<int, std::size_t> dead_tracks_;
     std::unordered_map<int, std::vector<EntityTrack>> entity_tracks_;
+    struct PendingSwitch {
+        float time = 0.0f;
+        int entity = 0;
+        char kind = 0;
+        int slot = 0;
+        float values[3]{};
+        unsigned long whole = 0;
+    };
+    std::vector<PendingSwitch> pending_switches_;
     std::unordered_map<std::size_t, std::array<float, VehiclePoseCount>> pose_state_;
     std::vector<TrackMeta> track_meta_;
     std::unordered_map<int, std::size_t> door_track_;
@@ -2065,8 +2235,9 @@ int find_recorder(const DemoData& data) {
 // rate implied by the demo header. Multiplying every time it produced by `scale` puts them
 // on the server clock.
 void rescale_times(DemoData& data, float scale) {
-    for (auto& light:data.bank_lights) light.time*=scale;
+    for (auto& light:data.light_switches) light.time*=scale;
     if (scale == 1.0f) return;
+    data.day_clock.time *= scale;
     for (auto& fire : data.fires) fire.time *= scale;
     for (auto& effect : data.effects) effect.time *= scale;
     for (auto& player : data.players) {
@@ -2132,6 +2303,13 @@ void rescale_times(DemoData& data, float scale) {
         for (auto& key : ragdoll.keys) key.time *= scale;
     }
     for (auto& sync : data.radio_sync) sync.time *= scale;
+    for (auto& key : data.cloud_cover) key.time *= scale;
+    for (auto& key : data.high_clouds) key.time *= scale;
+    for (auto& event : data.inventory_events) event.time *= scale;
+    for (auto& holder : data.inventory_holders) holder.time *= scale;
+    for (auto& key : data.planter_keys) key.time *= scale;
+    for (auto& event : data.table_attachments) event.time *= scale;
+    for (auto& bar : data.progress_bars) { bar.time *= scale; bar.duration *= scale; }
     for (auto& use : data.npc_uses) use.time *= scale;
     for (auto& notice : data.npc_notices) notice.time *= scale;
     for (auto& page : data.npc_gui) page.time *= scale;
@@ -2163,6 +2341,10 @@ void bind_seats(DemoData& data) {
     constexpr float DriverRight = -14.0f;
     constexpr float DriverForward = 6.0f;
     constexpr float SeatHeight = 28.0f;
+    // A passenger sits at the feet point of the seat they are in: on the game's passenger seat
+    // model that is this far above the seat's own origin. Each car places its seats, so how
+    // high off its floor differs: 13 units up in a small hatchback, nearly 40 in a van.
+    constexpr float PassengerFeet = 6.0f;
     int next_segment = 1'000'000;
 
     for (auto& player : data.players) {
@@ -2225,6 +2407,8 @@ void bind_seats(DemoData& data) {
             const DemoProp* car = seat->vehicle ? seat : linked_car;
             float right = DriverRight, forward = DriverForward;
             bool driver = seat->vehicle;
+            // Where the seat is in its car, when the car says.
+            std::optional<std::array<float, 3>> placed;
             if (seat->seat) {
                 // A passenger seat is parented to its vehicle; its keys hold local offsets.
                 int parent = -1;
@@ -2247,6 +2431,7 @@ void bind_seats(DemoData& data) {
                     if (!car) continue;
                     right = local->x;
                     forward = local->y;
+                    placed = std::array<float, 3>{local->x, local->y, local->z + PassengerFeet};
                 }
             }
 
@@ -2295,6 +2480,19 @@ void bind_seats(DemoData& data) {
                         const float fy = matrix[4]*attachment[0] + matrix[5]*attachment[4]
                             + matrix[6]*attachment[8];
                         sample.yaw = std::atan2(fy,fx) / DegreesToRadians;
+                        added.push_back(sample);
+                        return;
+                    }
+                    if (placed) {
+                        // The seat rides with the car, whichever way the car is tipped.
+                        const float origin[3]{pose.x,pose.y,pose.z};
+                        const float angles[3]{pose.pitch,pose.yaw,pose.roll};
+                        const auto matrix = source::model::matrix_from_source_angles(origin,angles);
+                        const auto& at = *placed;
+                        sample.x = matrix[0]*at[0] + matrix[1]*at[1] + matrix[2]*at[2] + matrix[3];
+                        sample.y = matrix[4]*at[0] + matrix[5]*at[1] + matrix[6]*at[2] + matrix[7];
+                        sample.z = matrix[8]*at[0] + matrix[9]*at[1] + matrix[10]*at[2] + matrix[11];
+                        sample.yaw = pose.yaw + 90.0f;
                         added.push_back(sample);
                         return;
                     }
@@ -2670,7 +2868,7 @@ int prop_owner_at(const DemoProp& prop, float time) {
 
 int prop_dropper_at(const DemoData& demo, const PerpheadsRegistry& registry,
                     const DemoProp& prop, float time) {
-    if (prop.vehicle || prop.seat || prop.back_gun || prop.brush || prop.map_attached
+    if (prop.vehicle || prop.seat || prop.back_gun || prop.light_bar || prop.brush || prop.map_attached
         || prop.model < 0 || static_cast<std::size_t>(prop.model) >= demo.models.size()
         || prop.keys.empty()) return -1;
     const auto& spawn = prop.keys.front();
@@ -2915,13 +3113,25 @@ const TimedInt* player_reload_at(const DemoPlayer& player, float time) {
 }
 
 bool ragdoll_pose_at(const DemoData& demo, const DemoPlayer& player, float time, RagdollPose& pose) {
-    const int entity = timed_int_at(player.ragdoll, time, 0);
+    const auto* link = key_at(player.ragdoll, time);
+    if (!link) return false;
+    const int entity = link->value;
     if (entity <= 0 || entity >= 8191) return false;
-    // The newest ragdoll on that entity index that exists by `time` (indexes are reused).
+    // Entity indexes are reused, and the link names only the index. The body is the first
+    // ragdoll on it to appear once the link is made: not an older one that held the index
+    // before (someone else's corpse), nor one a later link to the same index claims. The
+    // server can network the body a moment before the link, hence the grace.
+    constexpr float Grace = 1.0f;
+    float claimed = std::numeric_limits<float>::infinity();
+    for (const auto& other : demo.players)
+        for (const auto& key : other.ragdoll)
+            if (key.value == entity && key.time > link->time) claimed = std::min(claimed, key.time);
     const DemoRagdoll* best = nullptr;
     for (const auto& ragdoll : demo.ragdolls) {
-        if (ragdoll.entity != entity || ragdoll.keys.empty() || ragdoll.keys.front().time > time) continue;
-        if (!best || ragdoll.keys.front().time > best->keys.front().time) best = &ragdoll;
+        if (ragdoll.entity != entity || ragdoll.keys.empty()) continue;
+        const float first = ragdoll.keys.front().time;
+        if (first > time || first < link->time - Grace || first >= claimed - Grace) continue;
+        if (!best || first < best->keys.front().time) best = &ragdoll;
     }
     if (!best) return false;
     const auto after = std::upper_bound(
@@ -3311,6 +3521,95 @@ PerpheadsRegistry load_perpheads_registry(const std::filesystem::path& directory
                     if (id.empty() || def.material.empty())
                         throw std::runtime_error("Invalid vehicle plate skin.");
                     registry.plate_skins.emplace(id, std::move(def));
+                });
+            } else if (section == "sirens") {
+                // Emergency lamps, light bars and siren sounds (the exporter's data format 16).
+                const auto numbers = [&] {
+                    std::vector<float> out;
+                    json.array([&] { out.push_back(static_cast<float>(json.number())); });
+                    return out;
+                };
+                json.array([&] {
+                    std::string id;
+                    VehicleSirenDef def;
+                    json.object([&](std::string_view key) {
+                        if (key == "id") id = json.string_value();
+                        else if (key == "bars") def.bars = static_cast<int>(json.number());
+                        else if (key == "barColors") {
+                            int side = 0;
+                            json.array([&] {
+                                const auto color = numbers();
+                                if (side < 2 && color.size() >= 3) std::copy_n(color.begin(), 3, def.bar_colors[side]);
+                                ++side;
+                            });
+                        } else if (key == "noise") def.noise = json.string_value();
+                        else if (key == "alt") def.alt = json.string_value();
+                        else if (key == "hold") json.array([&] { def.hold.push_back(json.string_value()); });
+                        else if (key == "lights") {
+                            json.array([&] {
+                                VehicleSirenDef::Light light;
+                                json.object([&](std::string_view field) {
+                                    if (field == "col") {
+                                        const auto color = numbers();
+                                        if (color.size() >= 3) std::copy_n(color.begin(), 3, light.color);
+                                    } else if (field == "pos") {
+                                        json.array([&] {
+                                            const auto at = numbers();
+                                            if (at.size() == 3) light.positions.push_back({at[0], at[1], at[2]});
+                                        });
+                                    } else if (field == "pattern") {
+                                        for (const float lit : numbers()) light.pattern.push_back(lit != 0.0f);
+                                    } else if (field == "size") light.size = static_cast<float>(json.number());
+                                    else if (field == "squish") light.squish = static_cast<float>(json.number());
+                                    else if (field == "cone") light.cone = static_cast<float>(json.number());
+                                    else if (field == "cast") light.cast = static_cast<int>(json.number());
+                                    else if (field == "dir") {
+                                        const auto way = json.string_value();
+                                        light.direction = way == "forward" ? 1 : way == "backward" ? 2
+                                            : way == "right" ? 3 : way == "left" ? 4 : 0;
+                                    } else json.skip();
+                                });
+                                if (!light.positions.empty() && !light.pattern.empty()) def.lights.push_back(std::move(light));
+                            });
+                        } else json.skip();
+                    });
+                    if (!id.empty()) registry.vehicle_sirens.emplace(id, std::move(def));
+                });
+            } else if (section == "lights") {
+                // Headlights, tail lights and indicators (the exporter's data format 17): each lamp
+                // is x y z, pitch yaw roll, and 1 for a headlight the beam is not thrown from.
+                const auto lamps = [&](std::vector<VehicleLightDef::Lamp>& out) {
+                    json.array([&] {
+                        std::vector<float> row;
+                        json.array([&] { row.push_back(static_cast<float>(json.number())); });
+                        if (row.size() < 6) return;
+                        VehicleLightDef::Lamp lamp;
+                        std::copy_n(row.begin(), 3, lamp.at.begin());
+                        std::copy_n(row.begin() + 3, 3, lamp.angles.begin());
+                        lamp.extra = row.size() > 6 && row[6] != 0.0f;
+                        out.push_back(lamp);
+                    });
+                };
+                json.array([&] {
+                    std::string id;
+                    VehicleLightDef def;
+                    json.object([&](std::string_view key) {
+                        if (key == "id") id = json.string_value();
+                        else if (key == "head") lamps(def.head);
+                        else if (key == "tail") lamps(def.tail);
+                        else if (key == "ind") lamps(def.indicators);
+                        else if (key == "cycle") def.cycle = static_cast<float>(json.number());
+                        else if (key == "mirror") def.mirror_x = static_cast<float>(json.number());
+                        else if (key == "color") {
+                            int channel = 0;
+                            json.array([&] {
+                                const auto value = static_cast<float>(json.number());
+                                if (channel < 3) def.head_color[channel] = value;
+                                ++channel;
+                            });
+                        } else json.skip();
+                    });
+                    if (!id.empty()) registry.vehicle_lights.emplace(id, std::move(def));
                 });
             } else json.skip();
         });

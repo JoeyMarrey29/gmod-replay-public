@@ -1725,6 +1725,28 @@ public sealed class EntityWorld
             }
         }
 
+        // ent_planter_base: the plants are client-side models the planter's Lua places from
+        // its network variables (int 1-5 growth, int 6-10 kind of plant, float 1-5 health).
+        if (entity.DisplayName is { } planterName && planterName.StartsWith("ent_planter", StringComparison.Ordinal))
+        {
+            var invariant = System.Globalization.CultureInfo.InvariantCulture;
+            foreach (var (planterProp, planterValue) in updates)
+            {
+                var text = planterProp.Table switch
+                {
+                    "m_GMOD_int" when planterValue is PropValue.Int whole
+                        => "i" + planterProp.Name + " " + whole.Value.ToString(invariant),
+                    "m_GMOD_float" when planterValue is PropValue.Float real
+                        => "f" + planterProp.Name + " " + real.Value.ToString("R", invariant),
+                    _ => null,
+                };
+                if (text is not null)
+                {
+                    WeaponLog.Add(new WeaponLogEntry(tick, "dt", entity.Index, text, 0, entity.Serial));
+                }
+            }
+        }
+
         if (entity.Class.IsPlayer && (kinds & KindMask.Bit(PropKind.TickBase)) != 0)
         {
             _tickBaseUpdates[entity.Index] = _tickBaseUpdates.GetValueOrDefault(entity.Index) + 1;
@@ -1905,6 +1927,55 @@ public sealed class EntityWorld
                 RagdollLog.Add(new RagdollEntry(
                     tick, entity.Index, entity.Serial, entity.ModelIndex ?? 0,
                     rag.Pos[..rag.Count], rag.Ang[..rag.Count]));
+            }
+        }
+
+        if (entity.IsVehicle)
+        {
+            // cl_vehicle_lights reads the car's switches from its Lua data table's booleans:
+            // 0 foot brake, 1 hand brake, 2 hazard lights, 3 indicating, 4 which side, 5 engine on.
+            var switchesSent = 0;
+            foreach (var (switchProp, switchValue) in updates)
+            {
+                if (switchValue is PropValue.Int flag && switchProp.Table == "m_GMOD_bool"
+                    && switchProp.Name is { Length: 3 } slotName && slotName[0] == '0' && slotName[1] == '0'
+                    && slotName[2] is >= '0' and <= '5')
+                {
+                    switchesSent |= 1 << (slotName[2] - '0');
+                    WeaponLog.Add(new WeaponLogEntry(tick, "dt", entity.Index,
+                        "b" + slotName + (flag.Value != 0 ? " 1" : " 0"), 0, entity.Serial));
+                }
+            }
+
+            if (spawned)
+            {
+                for (var slot = 0; slot < 6; slot++)
+                {
+                    if ((switchesSent & (1 << slot)) == 0)
+                    {
+                        WeaponLog.Add(new WeaponLogEntry(tick, "dt", entity.Index, "b00" + slot + " 0", 0, entity.Serial));
+                    }
+                }
+            }
+        }
+
+        if (entity.DisplayName is { } lampName && lampName.StartsWith("prop_lamp", StringComparison.Ordinal))
+        {
+            // A placed lamp's light takes the colour chosen for it (the first vector of its Lua
+            // data table), or failing that the colour the entity is drawn with.
+            var invariantLamp = System.Globalization.CultureInfo.InvariantCulture;
+            foreach (var (lampProp, lampValue) in updates)
+            {
+                if (lampValue is PropValue.Vector chosen && lampProp.Table == "m_GMOD_Vector" && lampProp.Name == "000")
+                {
+                    WeaponLog.Add(new WeaponLogEntry(tick, "dt", entity.Index,
+                        string.Create(invariantLamp, $"v000 {chosen.Value.X:R} {chosen.Value.Y:R} {chosen.Value.Z:R}"), 0, entity.Serial));
+                }
+                else if (lampValue is PropValue.Int drawn && lampProp.Name == "m_clrRender")
+                {
+                    WeaponLog.Add(new WeaponLogEntry(tick, "dt", entity.Index,
+                        "c000 " + ((uint)drawn.Value).ToString(invariantLamp), 0, entity.Serial));
+                }
             }
         }
 

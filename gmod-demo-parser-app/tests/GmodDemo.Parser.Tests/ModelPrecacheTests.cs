@@ -4,12 +4,15 @@ namespace GmodDemo.Parser.Tests;
 
 public sealed class ModelPrecacheTests
 {
-    [Fact]
-    public void Lightstyles_keep_their_recorded_tick_and_userdata_only_updates()
+    // Garry's Mod writes a 19-bit user data length, the Source SDK 14 bits.
+    [Theory]
+    [InlineData(14)]
+    [InlineData(19)]
+    public void Lightstyles_keep_their_recorded_tick_and_userdata_only_updates(int lengthBits)
     {
         var initial = new List<(int Value, int Bits)> { (1,1),(1,1),(0,1) };
         AddString(initial,"0");
-        initial.AddRange([(1,1),(2,14),('m',8),(0,8)]);
+        initial.AddRange([(1,1),(2,lengthBits),('m',8),(0,8)]);
         var create = new List<(int Value, int Bits)> { ((int)NetMessageType.SvcCreateStringTable,6) };
         AddString(create,"lightstyles");
         create.AddRange([(64,16),(1,7),(initial.Sum(f=>f.Bits),20),(0,1),(0,1)]);
@@ -19,7 +22,7 @@ public sealed class ModelPrecacheTests
         Assert.Equal(new PrecacheTables.LightStyle(10,0,"m"),Assert.Single(precache.LightStyles));
         foreach (var tick in new[] {25,26})
         {
-            var data = new List<(int Value,int Bits)> { (1,1),(0,1),(1,1),(2,14),('a',8),(0,8) };
+            var data = new List<(int Value,int Bits)> { (1,1),(0,1),(1,1),(2,lengthBits),('a',8),(0,8) };
             var update = new List<(int Value,int Bits)> {
                 ((int)NetMessageType.SvcUpdateStringTable,6),(0,5),(0,1),(data.Sum(f=>f.Bits),20) };
             update.AddRange(data);

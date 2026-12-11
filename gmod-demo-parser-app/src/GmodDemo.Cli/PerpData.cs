@@ -588,6 +588,83 @@ internal static partial class PerpData
         return (JsonObject)Convert(export)!;
     }
 
+    /// <summary>
+    /// Every item the server registers (GM:RegisterItem): its id, English name and world model,
+    /// one item per line, tab separated. Items whose name is worked out in code are left out.
+    /// After those come what the inventory draws the item with: the inventory model when it is
+    /// not the world model, the camera ("x y z x y z": where it is and what it looks at) when
+    /// the item sets one, its field of view and the model's skin; each empty when not stated.
+    /// </summary>
+    public static string Items(IReadOnlyList<(string Path, string Text)> files)
+    {
+        var english = new Dictionary<string, string>(StringComparer.Ordinal);
+        var pair = new Regex("""\{\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\}""");
+        foreach (var file in files)
+        {
+            var path = file.Path.Replace('\\', '/');
+            if (!path.Contains("/translation/en/", StringComparison.OrdinalIgnoreCase)) continue;
+            foreach (Match match in pair.Matches(file.Text))
+            {
+                english[match.Groups[1].Value] = match.Groups[2].Value.Replace("\\\"", "\"").Replace("\\'", "'");
+            }
+        }
+
+        var comment = new Regex(@"^\s*--.*$", RegexOptions.Multiline);
+        var register = new Regex(@"RegisterItem\s*\(");
+        var id = new Regex(@"ITEM\.ID\s*=\s*(\d+)");
+        var name = new Regex("""ITEM\.Name\s*=\s*(?:T\(\s*"([^"]+)"|"([^"]*)")""");
+        var model = new Regex("""ITEM\.WorldModel\s*=\s*"([^"]+)["]""");
+        var inventoryModel = new Regex("""ITEM\.InventoryModel\s*=\s*"([^"]+)["]""");
+        const string vector = @"\s*=\s*Vector\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)";
+        var camera = new Regex(@"ITEM\.ModelCamPos" + vector);
+        var lookAt = new Regex(@"ITEM\.ModelLookAt" + vector);
+        var fieldOfView = new Regex(@"ITEM\.ModelFOV\s*=\s*([\d.]+)");
+        var skin = new Regex(@"ITEM\.Skin\s*=\s*(\d+)");
+        var colour = new Regex(@"ITEM\.Colour\s*=\s*\{\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)");
+        var lines = new SortedDictionary<int, string>();
+        foreach (var file in files)
+        {
+            if (!file.Text.Contains("RegisterItem", StringComparison.Ordinal) || Gluapack.IsStub(file.Text)) continue;
+            var chunks = register.Split(comment.Replace(file.Text, ""));
+            for (var i = 0; i + 1 < chunks.Length; i++)
+            {
+                var ids = id.Matches(chunks[i]);
+                var names = name.Matches(chunks[i]);
+                if (ids.Count == 0 || names.Count == 0) continue;
+                var last = names[^1];
+                var text = last.Groups[1].Success
+                    ? english.GetValueOrDefault(last.Groups[1].Value, last.Groups[1].Value)
+                    : last.Groups[2].Value;
+                var models = model.Matches(chunks[i]);
+                var world = models.Count > 0 ? models[^1].Groups[1].Value : "";
+                var shown = inventoryModel.Matches(chunks[i]);
+                var cameras = camera.Matches(chunks[i]);
+                var looks = lookAt.Matches(chunks[i]);
+                var fields = fieldOfView.Matches(chunks[i]);
+                var skins = skin.Matches(chunks[i]);
+                var colours = colour.Matches(chunks[i]);
+                var view = cameras.Count > 0 && looks.Count > 0
+                    ? string.Join(' ', cameras[^1].Groups.Values.Skip(1).Concat(looks[^1].Groups.Values.Skip(1))
+                        .Select(group => group.Value))
+                    : "";
+                lines[Int(ids[^1].Groups[1])] = text.Replace('\t', ' ') + "\t" + world
+                    + "\t" + (shown.Count > 0 ? shown[^1].Groups[1].Value : "")
+                    + "\t" + view
+                    + "\t" + (fields.Count > 0 ? fields[^1].Groups[1].Value : "")
+                    + "\t" + (skins.Count > 0 ? skins[^1].Groups[1].Value : "")
+                    + "\t" + (colours.Count > 0
+                        ? string.Join(' ', colours[^1].Groups.Values.Skip(1).Select(group => group.Value)) : "");
+            }
+        }
+
+        var result = new StringBuilder();
+        foreach (var (item, line) in lines)
+        {
+            result.Append(item).Append('\t').Append(line).Append('\n');
+        }
+        return result.ToString();
+    }
+
     public static JsonObject Clothing(IReadOnlyList<(string Path, string Text)> files, out int typeCount)
     {
         var byPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -802,11 +879,11 @@ internal static partial class Program
 internal static partial class PerpData
 {
     // Bumped whenever the exported data changes shape, so cached packs are rebuilt.
-    public const int FormatVersion = 12;
+    public const int FormatVersion = 17;
 
     private static readonly string[] DataFiles =
         ["perpheads_jobs.json", "swep_models.json", "swep_sounds.json", "swep_info.json", "clothing_types.json",
-         "gun_sounds.json", "weapon_attachments.json", "vehicle_plates.json"];
+         "gun_sounds.json", "weapon_attachments.json", "vehicle_plates.json", "items.tsv"];
 
     /// <summary>Builds every data file in memory; null when the Lua did not give complete data.</summary>
     public static (string Name, string Text)[]? Build(LuaTree tree, string demo, out string counts)
@@ -817,6 +894,7 @@ internal static partial class PerpData
         var gunSounds = GunSounds(tree.Files);
         var attachments = Attachments(tree.Files);
         var plates = VehiclePlates(tree.Files);
+        var items = Items(tree.Files);
         counts = $"teams {teamCount}, weapons {weapons.Info.Count}, clothing types {typeCount}, "
             + $"gun sounds {(gunSounds["sounds"] as JsonArray)?.Count ?? 0}, "
             + $"attachments {(attachments["attachments"] as JsonArray)?.Count ?? 0}, "
@@ -836,6 +914,7 @@ internal static partial class PerpData
             ("gun_sounds.json", ToJson(gunSounds)),
             ("weapon_attachments.json", ToJson(attachments)),
             ("vehicle_plates.json", ToJson(plates)),
+            ("items.tsv", items),
             ("source.txt", string.Join('\n',
                 "demo=" + Path.GetFullPath(demo),
                 "gluapack=" + (tree.PackPath ?? ""),

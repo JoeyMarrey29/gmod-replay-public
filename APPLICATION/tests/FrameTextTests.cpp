@@ -68,7 +68,12 @@ int main(int argc,char** argv) try {
         gmod::ui::NameTags::paint(dc,width,height,{tag});return true;
     };
     const auto pixels=render(320,180,0,names);
-    require(std::count(pixels.begin(),pixels.end(),0xffff00ffu)>20,"Player-name colour missing from raw GPU render target");
+    const auto team_coloured=[](const std::vector<std::uint32_t>& frame) {
+        // The name is white, outlined in the team's colour and see-through, as in the game.
+        return std::count_if(frame.begin(),frame.end(),[](std::uint32_t pixel) {
+            return (pixel&0xffu)>180 && ((pixel>>16)&0xffu)>180 && ((pixel>>8)&0xffu)<120; });
+    };
+    require(team_coloured(pixels)>20,"Player-name colour missing from raw GPU render target");
     require(std::count(pixels.begin(),pixels.end(),0xff000000u)>20,"Black text outline missing from raw GPU render target");
     require(pixels.front()==0xff332211u,"Colour-key background covered the scene");
     if (argc==2) {
@@ -84,7 +89,7 @@ int main(int argc,char** argv) try {
         require(std::all_of(blank.begin(),blank.end(),[](auto pixel){return pixel==0xff332211u;}),"Disabled/empty ESP left stale labels in the frame");
     text.resize(321,187);
     const auto resized=render(321,187,0,names);
-    require(std::count(resized.begin(),resized.end(),0xffff00ffu)>20,"Odd-size resize lost captured labels");
+    require(team_coloured(resized)>20,"Odd-size resize lost captured labels");
     text.resize(320,180);
     require(render(320,180,1,names)==pixels,"Frame slot/resize restoration changed label pixels");
 

@@ -15,6 +15,12 @@ public sealed class StringTable
     public required int UserDataSizeBits { get; init; }
     public required bool Compressed { get; init; }
 
+    /// <summary>
+    /// Width of the length written before each variable-size user data: zero until an entry
+    /// with user data has decoded, then the width that decoded it.
+    /// </summary>
+    public int UserDataLengthBits { get; set; }
+
     public Dictionary<int, StringTableEntry> Entries { get; } = [];
 
     public void Apply(IEnumerable<StringTableEntry> updates)
@@ -39,6 +45,12 @@ public static class StringTableParser
 {
     public const int HistorySize = 32;
     public const int UserDataLengthBits = 14;
+
+    /// <summary>
+    /// Widths a recording may use for a variable-size user data length: Garry's Mod writes 19
+    /// bits, the Source SDK 14. A table that has not shown user data yet is tried with each.
+    /// </summary>
+    private static readonly int[] UserDataLengthWidths = [19, UserDataLengthBits];
 
     public static StringTable? ReadCreate(ref BitReader r, int? forcedLengthBits = null)
     {
@@ -134,9 +146,8 @@ public static class StringTableParser
                 continue;
             }
 
-            var dataReader = new BitReader(data);
-            var entries = ReadEntries(ref dataReader, table, numEntries);
-            if (entries is null || dataReader.IsOverflowed || dataReader.BitsLeft > 7)
+            var entries = ReadWholePayload(data, table, numEntries);
+            if (entries is null)
             {
                 continue;
             }
@@ -164,9 +175,34 @@ public static class StringTableParser
             return null;
         }
 
-        var dataReader = new BitReader(payload);
-        var entries = ReadEntries(ref dataReader, table, changed);
-        return entries is not null && !dataReader.IsOverflowed && dataReader.BitsLeft <= 7 ? entries : null;
+        return ReadWholePayload(payload, table, changed);
+    }
+
+    /// <summary>
+    /// Decodes an entry payload that must be used up to within its last byte. The first payload
+    /// that carries variable-size user data settles the table's length width.
+    /// </summary>
+    private static List<StringTableEntry>? ReadWholePayload(byte[] payload, StringTable table, int count)
+    {
+        var settled = table.UserDataFixedSize || table.UserDataLengthBits != 0;
+        foreach (var width in settled ? [Math.Max(table.UserDataLengthBits, 1)] : UserDataLengthWidths)
+        {
+            var reader = new BitReader(payload);
+            var entries = ReadEntries(ref reader, table, count, width);
+            if (entries is null || reader.IsOverflowed || reader.BitsLeft > 7)
+            {
+                continue;
+            }
+
+            if (!settled && entries.Any(entry => entry.UserData is not null))
+            {
+                table.UserDataLengthBits = width;
+            }
+
+            return entries;
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -215,7 +251,8 @@ public static class StringTableParser
         return decompressed;
     }
 
-    public static List<StringTableEntry>? ReadEntries(ref BitReader r, StringTable table, int count)
+    public static List<StringTableEntry>? ReadEntries(
+        ref BitReader r, StringTable table, int count, int userDataLengthBits = UserDataLengthBits)
     {
         var entries = new List<StringTableEntry>(Math.Max(0, count));
         var history = new List<string>(HistorySize);
@@ -272,7 +309,7 @@ public static class StringTableParser
                 }
                 else
                 {
-                    var bytes = (int)r.ReadUBitLong(UserDataLengthBits);
+                    var bytes = (int)r.ReadUBitLong(userDataLengthBits);
                     userData = r.ReadBytes(bytes);
                 }
             }

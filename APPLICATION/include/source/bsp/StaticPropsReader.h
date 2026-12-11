@@ -16,6 +16,8 @@ struct StaticProp {
     // Entity-only bodygroup state (static props always use model 0).
     int body = 0;
     int hardware = 0;
+    // Entity-only `modelscale`.
+    float scale = 1.0f;
     bool is_door = false;
     float door_distance = 90.0f;
     float door_speed = 100.0f;

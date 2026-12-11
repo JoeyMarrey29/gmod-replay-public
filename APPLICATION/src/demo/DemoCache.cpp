@@ -230,7 +230,10 @@ template<class A> void fields(A& a, DemoProp::Animation& v) { a(v.time,v.sequenc
 template<class A> void fields(A& a, DemoProp& v) {
     a(v.entity, v.model, v.skin, v.body, v.vehicle, v.driver_attachment, v.brush,
       v.map_attached, v.map_rotation, v.map_created_id, v.seat, v.keys, v.hidden, v.owners, v.poses, v.colors, v.animations, v.back_gun, v.back_weapon,
-      v.vehicle_id, v.registration, v.plate_skin, v.owner, v.flashbang);
+      v.vehicle_id, v.registration, v.plate_skin, v.owner, v.flashbang,
+      v.light_bar, v.engine_attachment, v.siren_lights, v.siren, v.siren_loud,
+      v.headlights, v.headlight_colors, v.foot_brake, v.hand_brake, v.hazard, v.indicating,
+      v.indicator_side, v.engine_on, v.lamp_on, v.lamp_colors, v.render_colors);
 }
 template<class A> void fields(A& a, DemoDoor& v) { a(v.entity, v.has_origin, v.origin, v.keys, v.yaws, v.hidden); }
 template<class A> void fields(A& a, DemoEffect& v) {
@@ -256,7 +259,12 @@ template<class A> void fields(A& a, RadioSync& v) { a(v.time, v.channels, v.mute
 template<class A> void fields(A& a, NpcNotice& v) { a(v.time, v.text, v.exit_text); }
 template<class A> void fields(A& a, NpcGuiPage& v) { a(v.time, v.visible, v.inferred, v.title, v.text, v.options); }
 template<class A> void fields(A& a, FireKey& v) { a(v.time,v.entity,v.serial,v.origin,v.scale,v.active); }
-template<class A> void fields(A& a, DemoData::BankLight& v) { a(v.time,v.style,v.value); }
+template<class A> void fields(A& a, DemoData::LightSwitch& v) { a(v.time,v.style,v.value); }
+template<class A> void fields(A& a, DemoData::InventoryEvent& v) { a(v.time, v.inventory, v.op, v.values); }
+template<class A> void fields(A& a, DemoData::InventoryHolder& v) { a(v.time, v.inventory, v.entity); }
+template<class A> void fields(A& a, DemoData::ProgressBar& v) { a(v.time, v.duration, v.title, v.cancellable); }
+template<class A> void fields(A& a, DemoData::TableAttachments& v) { a(v.time, v.entity, v.side, v.attached); }
+template<class A> void fields(A& a, DemoData::PlanterKey& v) { a(v.time, v.entity, v.slot, v.what, v.value); }
 template<class A> void fields(A& a, DemoLogLine& v) { a(v.time, v.kind, v.category, v.entity, v.text, v.sender); }
 template<class A> void fields(A& a, DemoSound& v) {
     a(v.time, v.entity, v.channel, v.flags, v.volume, v.level, v.pitch,
@@ -267,8 +275,9 @@ template<class A> void fields(A& a, DemoData& v) {
     a(v.perp_data, v.perp_data_note, v.gun_sounds, v.map_name, v.client_name, v.recorder_player,
       v.recorder_camera, v.tick_rate, v.duration, v.models, v.model_paths_by_index, v.players,
       v.props, v.recorded_map_entities, v.doors, v.effects, v.clothing, v.weapon_view_models, v.voice, v.clothing_records,
-      v.weapons, v.class_holds, v.ragdolls, v.radio_sync, v.radio_channel_names, v.npc_uses,
-      v.npc_notices, v.npc_gui, v.log, v.sounds, v.view_model, v.bank_lights, v.fires);
+      v.weapons, v.class_holds, v.ragdolls, v.radio_sync, v.cloud_cover, v.high_clouds, v.day_clock, v.radio_channel_names, v.npc_uses,
+      v.npc_notices, v.npc_gui, v.log, v.sounds, v.view_model, v.light_switches, v.fires,
+      v.inventory_events, v.recorder_inventory, v.recorder_storage, v.inventory_holders, v.planter_keys, v.progress_bars, v.table_attachments);
 }
 
 struct RemoveTemporary {

@@ -4,6 +4,10 @@
 
 namespace gmod::ui {
 
+// One choice for everything the viewer writes over the picture. Analytic shows all there is
+// to know, Cinematic nothing, Perp what a player of the server sees; Custom is any other mix.
+enum class ViewMode : int { Analytic = 0, Cinematic = 1, Perp = 2, Custom = 3 };
+
 // The viewer's own options, edited from the Esc menu and kept between runs in
 // %APPDATA%\GModReplay\settings.ini.
 struct ViewerSettings {
@@ -14,6 +18,22 @@ struct ViewerSettings {
     int crosshair = 0;                // 0 off, 1 screen centre, 2 where the followed player's aim lands
     bool steam_names = true;          // Steam profile name above the character name
     bool steam_ids = false;           // SteamID above the Steam name
+    bool tag_job = true;              // job title under the name
+    bool names_on_bodies = false;     // name tags on dead bodies (the game shows none)
+    bool chat_box = true;             // the server's chat box, bottom left
+    bool notifications = true;        // the server's notifications, bottom right
+    bool storage_windows = true;      // the trunk or chest the recording player opens
+    bool name_range_as_game = true;   // without ESP, names show only as near as the game shows them
+    bool hide_secret_service = true;  // a Secret Service agent looks like a citizen to non-government players
+    bool chat_logs = false;           // deaths and knock-outs slotted into the chat box
+    ViewMode view_mode() const;       // Custom when the options match none of the three
+    void set_view_mode(ViewMode mode);
+    static const wchar_t* view_mode_name(ViewMode mode);
+    // The mode a click moves to: the three in turn, Custom going to the first.
+    static constexpr ViewMode next_view_mode(ViewMode mode) {
+        return mode == ViewMode::Analytic ? ViewMode::Cinematic
+            : mode == ViewMode::Cinematic ? ViewMode::Perp : ViewMode::Analytic;
+    }
     // Player information: each status that can show under a name tag.
     bool tag_restrained = true;       // HANDCUFFED / ZIP-TIED
     bool tag_surrendering = true;
@@ -28,6 +48,7 @@ struct ViewerSettings {
     bool tag_scoped = true;           // sniper rifles aiming through the scope
     bool tag_aiming = false;          // other guns aiming down sights
     bool car_speed = true;            // speedometer and speed above each occupied car
+    bool car_speed_above = true;      // the speed above cars (with car_speed); the game has none
     bool speed_mph = false;           // mph instead of km/h
     bool kill_feed = true;
     bool radio_hud = true;
@@ -35,9 +56,21 @@ struct ViewerSettings {
     bool decals = true;               // bullet holes, scorch marks, blood
     bool muzzle_flash = true;
     bool flashbang_screen = true;     // white-screen fade for an affected first-person player
-    bool reflections = false;        // planar water reflections
+    // Water reflections: 0 off, 1 the sky and the map itself, 2 everything (props, cars and
+    // players too, which is most of the cost).
+    int reflections = 0;
+    static constexpr int next_reflections(int mode) { return mode >= 2 ? 0 : mode <= 0 ? 1 : 2; }
     bool lighting = true;            // off: fullbright world and models
-    bool bank_raid_lighting = false;  // replay baked bank normal/raid light switches
+    bool hdr = true;                  // the map's HDR lighting shown through exposure; read when a map loads
+    bool bloom = true;                // glow around bright surfaces (needs hdr)
+    int antialiasing = 4;             // MSAA samples per pixel: 1 (off), 2, 4 or 8
+    // Stop drawing the map where the game does, on a map that says where: the 3D skybox's
+    // copy of the map shows beyond it. Off: everything is drawn at any distance.
+    bool game_draw_distance = false;
+    // The next anti-aliasing choice after `samples`, wrapping from 8 back to off.
+    static constexpr int next_antialiasing(int samples) {
+        return samples >= 8 ? 1 : samples >= 4 ? 8 : samples >= 2 ? 4 : 2;
+    }
     int chase_distance = 220;         // third-person camera distance (mouse wheel)
     static constexpr int min_chase_distance = 40;
     static constexpr int max_chase_distance = 1000;

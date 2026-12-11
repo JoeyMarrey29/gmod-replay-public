@@ -27,7 +27,7 @@ HFONT make_font(int height, int weight) {
 
 } // namespace
 
-enum class ItemKind { Heading, Note, Control, Page, Back, Esp, Toggle, VolumeDown, VolumeUp, VolumeTrack, Resume, MainMenu, ConfirmUnload, CancelUnload, Quit };
+enum class ItemKind { Heading, Note, Control, Page, Back, Esp, Toggle, Antialiasing, Reflections, ViewMode, VolumeDown, VolumeUp, VolumeTrack, Resume, MainMenu, ConfirmUnload, CancelUnload, Quit };
 
 constexpr int HelpPage = 7;
 
@@ -43,6 +43,9 @@ constexpr ControlLine Controls[]{
     {L"Camera", nullptr},
     {L"F", L"Switch between following a player and free view"},
     {L"R", L"Switch first / third person (free look in vehicles)"},
+    {L"Q", L"Show what the recording player carries (their inventory)"},
+    {L"T", L"Show the trunk, chest or storage the recording player last used"},
+    {L"H", L"Mute or unmute the government radio"},
     {L"Mouse wheel", L"Third person: camera closer / further"},
     {L"W A S D", L"Move the free view camera (W / S fly where you look)"},
     {L"Space / Ctrl", L"Move the free view camera up / down (C also lowers)"},
@@ -146,6 +149,7 @@ std::vector<EscMenu::Item> EscMenu::layout(int width, int& height) const {
             items.back().page = page;
             y += 6;
         }
+        add(ItemKind::ViewMode, L"View mode", nullptr, RowHeight);
         add(ItemKind::Heading, L"Help", nullptr, HeadingHeight);
         add(ItemKind::Page, L"Controls  (F1)", nullptr, ButtonHeight);
         items.back().page = HelpPage;
@@ -176,12 +180,18 @@ std::vector<EscMenu::Item> EscMenu::layout(int width, int& height) const {
             note(L"Names show through walls only with\nOutline through walls enabled.");
             add(ItemKind::Toggle, L"Aim lines (where each player looks)", &options.aim_lines, RowHeight);
             add(ItemKind::Toggle, L"Flashbang white-screen effect", &options.flashbang_screen, RowHeight);
+            add(ItemKind::Toggle, L"Names only as near as in game (no ESP)", &options.name_range_as_game, RowHeight);
+            add(ItemKind::Toggle, L"Secret Service hidden from citizens", &options.hide_secret_service, RowHeight);
         } else if (page_ == 2) {
             add(ItemKind::Toggle, L"Car speed (HUD and above cars)", &options.car_speed, RowHeight);
             add(ItemKind::Toggle, L"Speed in mph (off: km/h)", &options.speed_mph, RowHeight);
             add(ItemKind::Toggle, L"Kill and death feed", &options.kill_feed, RowHeight);
             add(ItemKind::Toggle, L"Radio display", &options.radio_hud, RowHeight);
             add(ItemKind::Toggle, L"NPC dialogue boxes", &options.dialogs, RowHeight);
+            add(ItemKind::Toggle, L"Chat box", &options.chat_box, RowHeight);
+            add(ItemKind::Toggle, L"Notifications", &options.notifications, RowHeight);
+            add(ItemKind::Toggle, L"Deaths and knock-outs in the chat box", &options.chat_logs, RowHeight);
+            add(ItemKind::Toggle, L"Trunk, chest and storage windows", &options.storage_windows, RowHeight);
         } else if (page_ == 3) {
             add(ItemKind::Toggle, L"Bullet holes and decals", &options.decals, RowHeight);
             add(ItemKind::Toggle, L"Muzzle flash", &options.muzzle_flash, RowHeight);
@@ -196,30 +206,36 @@ std::vector<EscMenu::Item> EscMenu::layout(int width, int& height) const {
             volume(L"Other", options.other_volume);
             note(L"Other: footsteps, impacts, UI sounds\nand uncategorized effects.");
         } else if (page_ == 5) {
-            add(ItemKind::Toggle, L"Water reflections", &options.reflections, RowHeight);
-            note(L"Turn off to skip rendering the reflected scene.");
+            add(ItemKind::Reflections, L"Water reflections", nullptr, RowHeight);
+            note(L"Everything adds props, cars and players (slow).");
             add(ItemKind::Toggle, L"Lighting", &options.lighting, RowHeight);
             note(L"Off: unlit world and players.\nSkips shading for better FPS.");
-            add(ItemKind::Toggle, L"Bank raid lighting", &options.bank_raid_lighting, RowHeight);
-            note(L"Requires Lighting. Updates when the bank\nswitches between normal and raid states.");
             add(ItemKind::Toggle, L"Windowed borderless  (F11)", &options.borderless, RowHeight);
+            add(ItemKind::Toggle, L"HDR lighting", &options.hdr, RowHeight);
+            note(L"The map's own brightness range and fog.\nChanges the next time a demo or map loads.");
+            add(ItemKind::Toggle, L"Bloom", &options.bloom, RowHeight);
+            add(ItemKind::Antialiasing, L"Anti-aliasing", nullptr, RowHeight);
+            add(ItemKind::Toggle, L"Draw distance as in game  (faster)", &options.game_draw_distance, RowHeight);
         } else if (page_ == 6) {
-            add(ItemKind::Toggle, L"Names above players", &options.names, RowHeight);
-            add(ItemKind::Toggle, L"Steam names", &options.steam_names, RowHeight);
-            add(ItemKind::Toggle, L"SteamIDs", &options.steam_ids, RowHeight);
+            constexpr int InfoRow = 23;  // the longest page: tighter rows keep it on a 660px window
+            add(ItemKind::Toggle, L"Names above players", &options.names, InfoRow);
+            add(ItemKind::Toggle, L"Steam names", &options.steam_names, InfoRow);
+            add(ItemKind::Toggle, L"SteamIDs", &options.steam_ids, InfoRow);
+            add(ItemKind::Toggle, L"Job titles", &options.tag_job, InfoRow);
+            add(ItemKind::Toggle, L"Names on dead bodies", &options.names_on_bodies, InfoRow);
             add(ItemKind::Heading, L"Status under the name", nullptr, HeadingHeight);
-            add(ItemKind::Toggle, L"Handcuffed / zip-tied", &options.tag_restrained, RowHeight);
-            add(ItemKind::Toggle, L"Surrendering", &options.tag_surrendering, RowHeight);
-            add(ItemKind::Toggle, L"On TeamSpeak", &options.tag_teamspeak, RowHeight);
-            add(ItemKind::Toggle, L"On phone", &options.tag_phone, RowHeight);
-            add(ItemKind::Toggle, L"Robber", &options.tag_robber, RowHeight);
-            add(ItemKind::Toggle, L"Warranted", &options.tag_warrant, RowHeight);
-            add(ItemKind::Toggle, L"BOLO", &options.tag_bolo, RowHeight);
-            add(ItemKind::Toggle, L"Search warrant", &options.tag_search_warrant, RowHeight);
-            add(ItemKind::Toggle, L"NLR countdown", &options.tag_nlr, RowHeight);
-            add(ItemKind::Toggle, L"Reloading", &options.tag_reloading, RowHeight);
-            add(ItemKind::Toggle, L"Scoped in (sniper rifles)", &options.tag_scoped, RowHeight);
-            add(ItemKind::Toggle, L"Aiming down sights", &options.tag_aiming, RowHeight);
+            add(ItemKind::Toggle, L"Handcuffed / zip-tied", &options.tag_restrained, InfoRow);
+            add(ItemKind::Toggle, L"Surrendering", &options.tag_surrendering, InfoRow);
+            add(ItemKind::Toggle, L"On TeamSpeak", &options.tag_teamspeak, InfoRow);
+            add(ItemKind::Toggle, L"On phone", &options.tag_phone, InfoRow);
+            add(ItemKind::Toggle, L"Robber", &options.tag_robber, InfoRow);
+            add(ItemKind::Toggle, L"Warranted", &options.tag_warrant, InfoRow);
+            add(ItemKind::Toggle, L"BOLO", &options.tag_bolo, InfoRow);
+            add(ItemKind::Toggle, L"Search warrant", &options.tag_search_warrant, InfoRow);
+            add(ItemKind::Toggle, L"NLR countdown", &options.tag_nlr, InfoRow);
+            add(ItemKind::Toggle, L"Reloading", &options.tag_reloading, InfoRow);
+            add(ItemKind::Toggle, L"Scoped in (sniper rifles)", &options.tag_scoped, InfoRow);
+            add(ItemKind::Toggle, L"Aiming down sights", &options.tag_aiming, InfoRow);
         }
         y += 6;
         add(ItemKind::Back, L"Back to settings", nullptr, ButtonHeight);
@@ -327,6 +343,21 @@ void EscMenu::activate(const Item& item) {
         break;
     case ItemKind::Toggle:
         if (item.flag) *item.flag = !*item.flag;
+        options.save();
+        if (actions_.changed) actions_.changed();
+        break;
+    case ItemKind::Antialiasing:
+        options.antialiasing = ViewerSettings::next_antialiasing(options.antialiasing);
+        options.save();
+        if (actions_.changed) actions_.changed();
+        break;
+    case ItemKind::ViewMode:
+        options.set_view_mode(ViewerSettings::next_view_mode(options.view_mode()));
+        options.save();
+        if (actions_.changed) actions_.changed();
+        break;
+    case ItemKind::Reflections:
+        options.reflections = ViewerSettings::next_reflections(options.reflections);
         options.save();
         if (actions_.changed) actions_.changed();
         break;
@@ -485,6 +516,32 @@ void EscMenu::paint(HDC dc, int width, int height) {
             SetTextColor(dc, RGB(230, 230, 230));
             RECT text{item.rect.left + 30, item.rect.top, item.rect.right, item.rect.bottom};
             DrawTextW(dc, item.label.c_str(), -1, &text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            break;
+        }
+        case ItemKind::Antialiasing:
+        case ItemKind::ViewMode:
+        case ItemKind::Reflections: {
+            // One row that steps through the choices: the name on the left, the choice on the right.
+            if (hot) {
+                HBRUSH hover = CreateSolidBrush(HoverFill);
+                FillRect(dc, &item.rect, hover);
+                DeleteObject(hover);
+            }
+            const int samples = settings().antialiasing;
+            const int reflections = settings().reflections;
+            const wchar_t* choice = item.kind == ItemKind::ViewMode
+                ? ViewerSettings::view_mode_name(settings().view_mode())
+                : item.kind == ItemKind::Reflections
+                ? (reflections >= 2 ? L"Everything" : reflections == 1 ? L"Sky and world" : L"Off")
+                : samples >= 8 ? L"8x" : samples >= 4 ? L"4x" : samples >= 2 ? L"2x" : L"Off";
+            SelectObject(dc, body_font);
+            SetTextColor(dc, RGB(230, 230, 230));
+            RECT text{item.rect.left + 30, item.rect.top, item.rect.right, item.rect.bottom};
+            DrawTextW(dc, item.label.c_str(), -1, &text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dc, heading_font);
+            SetTextColor(dc, RGB(130, 180, 235));
+            RECT value{item.rect.left, item.rect.top, item.rect.right - 8, item.rect.bottom};
+            DrawTextW(dc, choice, -1, &value, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             break;
         }
         case ItemKind::Page:

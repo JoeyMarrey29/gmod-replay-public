@@ -66,7 +66,10 @@ int main(int argc, char** argv) {
         require(sound_category("player/footsteps/concrete1.wav") == SoundCategory::Other, "Footstep category.");
         auto& settings = gmod::ui::settings();
         require(settings.flashbang_screen, "Flashbang screen must default to enabled.");
-        require(!settings.reflections && settings.lighting && !settings.bank_raid_lighting,"Graphics defaults are incorrect.");
+        require(settings.reflections == 0 && settings.lighting,"Graphics defaults are incorrect.");
+        require(gmod::ui::ViewerSettings::next_reflections(0) == 1 && gmod::ui::ViewerSettings::next_reflections(1) == 2
+            && gmod::ui::ViewerSettings::next_reflections(2) == 0, "Water reflections must step off, sky and world, everything.");
+        require(settings.hdr && settings.bloom && settings.antialiasing == 4, "HDR, bloom and 4x anti-aliasing must default to on.");
         settings.names_through_walls = true; // Legacy independent name setting.
         require(!settings.esp_through_walls(), "Legacy names must respect ESP None.");
         HWND owner = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1200, 680,
@@ -131,7 +134,7 @@ int main(int argc, char** argv) {
             require(settings.flashbang_screen, "Display flashbang toggle did not re-enable the white screen.");
             flash_restored.load();
             require(flash_restored.flashbang_screen, "Enabled flashbang screen did not persist.");
-            click(window, 200, 300); // Back.
+            click(window, 200, 350); // Back.
             click(window, 200, 230); // Audio submenu.
             RECT rect{};
             GetClientRect(window, &rect);
@@ -165,7 +168,7 @@ int main(int argc, char** argv) {
             click(window, 200, 150); // HUD submenu.
             click(window, 200, 106);
             require(!settings.car_speed, "HUD toggle failed.");
-            click(window, 200, 241); // Back.
+            click(window, 200, 341); // Back.
             click(window, 200, 190); // Effects submenu.
             click(window, 200, 106);
             require(!settings.decals, "Effects toggle failed.");
@@ -174,23 +177,45 @@ int main(int argc, char** argv) {
             click(window,200,270); // Graphics submenu.
             click(window,200,106);
             click(window,200,167);
+            require(settings.reflections == 1 && !settings.lighting,"Graphics toggles failed.");
             click(window,200,228);
-            require(settings.reflections && !settings.lighting,"Graphics toggles failed.");
-            require(settings.bank_raid_lighting,"Bank lighting toggle failed.");
-            click(window,200,289);
             require(settings.borderless,"Borderless toggle failed.");
+            click(window,200,253); // HDR lighting.
+            click(window,200,314); // Bloom.
+            require(!settings.hdr && !settings.bloom, "HDR and bloom toggles failed.");
+            click(window,200,339); // Anti-aliasing steps 4x -> 8x -> off -> 2x.
+            require(settings.antialiasing == 8, "Anti-aliasing did not step from 4x to 8x.");
+            click(window,200,339);
+            require(settings.antialiasing == 1, "Anti-aliasing did not wrap from 8x to off.");
+            click(window,200,339);
+            require(settings.antialiasing == 2, "Anti-aliasing did not step from off to 2x.");
+            click(window,200,364); // Draw distance as in game.
+            require(settings.game_draw_distance, "Draw distance toggle failed.");
+            {
+                RECT graphics_rect{};
+                GetClientRect(window, &graphics_rect);
+                require(graphics_rect.bottom <= 644, "Graphics menu exceeds a 660px client area.");
+            }
             capture("graphics.bmp");
             restored.load();
-            require(restored.reflections && !restored.lighting,"Graphics settings did not persist.");
-            require(restored.bank_raid_lighting,"Bank lighting setting did not persist.");
+            require(restored.reflections == 1 && !restored.lighting,"Graphics settings did not persist.");
             require(restored.borderless,"Borderless setting did not persist.");
-            click(window,200,320); // Back to settings.
+            require(!restored.hdr && !restored.bloom && restored.antialiasing == 2, "HDR, bloom or anti-aliasing did not persist.");
+            require(restored.game_draw_distance, "Draw distance setting did not persist.");
+            click(window,200,395); // Back to settings.
             click(window,200,270);
+            click(window,200,106); // Water reflections: sky and world -> everything -> off.
+            require(settings.reflections == 2, "Water reflections did not step to everything.");
             click(window,200,106);
             click(window,200,167);
             click(window,200,228);
-            click(window,200,289);
-            require(!settings.reflections && settings.lighting && !settings.bank_raid_lighting && !settings.borderless,"Graphics toggles could not be restored.");
+            click(window,200,253);
+            click(window,200,314);
+            click(window,200,339);
+            click(window,200,364);
+            require(!settings.game_draw_distance, "Draw distance could not be restored.");
+            require(settings.reflections == 0 && settings.lighting && !settings.borderless,"Graphics toggles could not be restored.");
+            require(settings.hdr && settings.bloom && settings.antialiasing == 4, "HDR, bloom and anti-aliasing could not be restored.");
             menu.set_visible(false);
             menu.set_visible(true);
             require(settings.names && settings.steam_names && !settings.steam_ids, "Name defaults are incorrect.");
@@ -205,17 +230,17 @@ int main(int argc, char** argv) {
                 require(info_rect.bottom <= 644, "Player information menu exceeds a 660px client area.");
             }
             click(window,200,156); // SteamIDs.
-            click(window,200,409); // NLR countdown.
-            click(window,200,484); // Aiming down sights.
+            click(window,200,432); // NLR countdown.
+            click(window,200,501); // Aiming down sights.
             require(settings.steam_ids && !settings.tag_nlr && settings.tag_aiming, "Player information toggles failed.");
             capture("player-information.bmp");
             restored.load();
             require(restored.steam_ids && !restored.tag_nlr && restored.tag_aiming, "Player information did not persist.");
             click(window,200,156);
-            click(window,200,409);
-            click(window,200,484);
+            click(window,200,432);
+            click(window,200,501);
             require(!settings.steam_ids && settings.tag_nlr && !settings.tag_aiming, "Player information toggles could not be restored.");
-            click(window,200,523); // Back to settings.
+            click(window,200,536); // Back to settings.
             click(window,200,310);
             click(window,200,106); // Names above players.
             require(!settings.names, "Names toggle moved to Player information failed.");

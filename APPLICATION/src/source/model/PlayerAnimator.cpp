@@ -260,15 +260,30 @@ void PlayerAnimator::update(State& state, const Input& input, float dt,
         state.cycle -= std::floor(state.cycle);
     }
 
-    animation_.sample(first, actual, state.cycle, pose_a);
-    if (run_weight > 0.001f) {
-        animation_.sample(second, actual, state.cycle, pose_b);
-        blend_poses(pose_a, pose_b, run_weight);
-    }
-    if (fast_weight > 0.001f) {
-        std::vector<BonePose> pose_fast;
-        animation_.sample(fast_run_, actual, state.cycle, pose_fast);
-        blend_poses(pose_a, pose_fast, fast_weight);
+    // The walk/run blend of a hold type's locomotion set at this cycle.
+    const auto locomotion = [&](const LocomotionSet& from, std::vector<BonePose>& out) {
+        const int walk = input.crouching ? from.crouch_walk : from.walk;
+        const int run = input.crouching ? -1 : from.run;
+        animation_.sample(walk, actual, state.cycle, out);
+        if (run >= 0 && run_weight > 0.001f) {
+            animation_.sample(run, actual, state.cycle, pose_b);
+            blend_poses(out, pose_b, run_weight);
+        }
+        if (fast_weight > 0.001f) {
+            std::vector<BonePose> pose_fast;
+            animation_.sample(fast_run_, actual, state.cycle, pose_fast);
+            blend_poses(out, pose_fast, fast_weight);
+        }
+    };
+    if (input.hold_blend < 0.999f && input.previous_hold != input.hold) {
+        // Ease out of the stance the player held before (raising or lowering a gun).
+        const auto before = input.previous_hold.empty() ? holds_.end() : holds_.find(input.previous_hold);
+        locomotion(before != holds_.end() ? before->second : unarmed_, pose_a);
+        std::vector<BonePose> pose_now;
+        locomotion(set, pose_now);
+        blend_poses(pose_a, pose_now, std::clamp(input.hold_blend, 0.0f, 1.0f));
+    } else {
+        locomotion(set, pose_a);
     }
     // Gesture-slot sequences play over the body at their own per-bone weights.
     const auto layer_gesture = [&](int sequence, float cycle, float weight) {

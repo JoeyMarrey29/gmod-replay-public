@@ -139,6 +139,34 @@ public sealed partial class PerpheadsMessageDecoder
                         _surfaceImpacts.Add(new SurfaceImpact(tick, effect, position, normal, scale, material));
                     break;
                 }
+                // A bomb going off (BombInit): where, the colour of the debris and the size.
+                // The client makes the "explosion_car" effect from it.
+                case "bomb_explosion":
+                {
+                    var bits = new Bits(body);
+                    var position = bits.Vector();
+                    var colour = bits.Vector();
+                    var scale = bits.Float();
+                    if (float.IsFinite(scale))
+                        _surfaceImpacts.Add(new SurfaceImpact(tick, "explosion_car", position, colour, scale, 0));
+                    break;
+                }
+                // guicore/general/time_progressbar.lua: the bar of a timed action (equipping,
+                // opening a trunk) on the recording player's screen, and its being cut short.
+                case "perp_freeze_progress":
+                {
+                    var bits = new Bits(body);
+                    var seconds = bits.Float();
+                    var title = bits.String();
+                    var cancellable = bits.Bool();
+                    if (float.IsFinite(seconds) && seconds > 0 && seconds < 3600)
+                        _uiEvents.Add(new UiEvent(tick, "progress", Math.Max(1, (int)MathF.Round(seconds * 1000)),
+                            cancellable ? 1 : 0, title, null, [], []));
+                    break;
+                }
+                case "perp_cancel_action":
+                    _uiEvents.Add(new UiEvent(tick, "progress", 0, 0, "", null, [], []));
+                    break;
                 case "perpheads_stringtable_sync":
                     ReadStringTableSync(body);
                     break;
@@ -220,6 +248,133 @@ public sealed partial class PerpheadsMessageDecoder
                     _uiEvents.Add(new UiEvent(
                         tick, add ? "radioChannel" : "radioChannelRemoved", id, 0,
                         add ? bits.String() : null, null, [], []));
+                    break;
+                }
+                // Weather: temperature, humidity, precipitation, fog, cloud cover, wind strength and
+                // direction (floats), snowing, low and high cloud pattern (8 each), storm (float).
+                case "ph_weather_sync":
+                {
+                    var bits = new Bits(body);
+                    for (var i = 0; i < 4; i++) bits.Float();
+                    var cover = bits.Float();
+                    bits.Float();
+                    bits.Float();
+                    bits.Bool();
+                    bits.UInt(8);
+                    var high = (int)bits.UInt(8);
+                    _uiEvents.Add(new UiEvent(tick, "weather", high, 0,
+                        cover.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture), null, [], []));
+                    break;
+                }
+                // itemsystem/cl_inventories.lua: what the recording player carries. Each change is
+                // passed on as "inv" with the inventory's id and the change as text.
+                case "perpheads_playerinventoryid_sync":
+                {
+                    var bits = new Bits(body);
+                    _uiEvents.Add(new UiEvent(tick, "inv", (int)bits.UInt(32), 0, "own", null, [], []));
+                    break;
+                }
+                // cl_items.lua: which inventory is the recording player's personal storage.
+                case "perpheads_storage_id_sync":
+                {
+                    var bits = new Bits(body);
+                    _uiEvents.Add(new UiEvent(tick, "inv", (int)bits.UInt(32), 0, "storage", null, [], []));
+                    break;
+                }
+                case "perpheads_inventory_stack_load":
+                {
+                    var bits = new Bits(body);
+                    var inventory = (int)bits.UInt(32);
+                    var count = (int)bits.UInt(16);
+                    for (var i = 0; i < count; i++)
+                    {
+                        var stack = bits.UInt(32);
+                        var item = bits.UInt(32);
+                        var slot = bits.UInt(32);
+                        if (slot == 0) break;
+                        _uiEvents.Add(new UiEvent(tick, "inv", inventory, 0, $"stack {stack} {item} {slot}", null, [], []));
+                    }
+                    break;
+                }
+                case "perpheads_stack_sync_add":
+                {
+                    var bits = new Bits(body);
+                    var inventory = (int)bits.UInt(32);
+                    var item = bits.UInt(32);
+                    var stack = bits.UInt(32);
+                    var slot = bits.UInt(32);
+                    _uiEvents.Add(new UiEvent(tick, "inv", inventory, 0, $"stack {stack} {item} {slot}", null, [], []));
+                    break;
+                }
+                case "perpheads_inventory_items_load":
+                {
+                    var bits = new Bits(body);
+                    var inventory = (int)bits.UInt(32);
+                    var text = new StringBuilder("items ").Append(bits.UInt(32));
+                    bits.UInt(32);
+                    var parts = (int)bits.UInt(16);
+                    for (var i = 0; i < parts; i++)
+                    {
+                        var first = bits.Bool() ? bits.UInt(32) : uint.MaxValue;
+                        var last = bits.UInt(32);
+                        text.Append(' ').Append(first == uint.MaxValue ? last : first).Append(' ').Append(last);
+                    }
+                    _uiEvents.Add(new UiEvent(tick, "inv", inventory, 0, text.ToString(), null, [], []));
+                    break;
+                }
+                case "perpheads_item_sync_add":
+                {
+                    var bits = new Bits(body);
+                    var inventory = (int)bits.UInt(32);
+                    var item = bits.UInt(32);
+                    var stack = bits.UInt(32);
+                    _uiEvents.Add(new UiEvent(tick, "inv", inventory, 0, $"items {stack} {item} {item}", null, [], []));
+                    break;
+                }
+                case "perpheads_stack_sync_remove":
+                case "perpheads_item_sync_remove":
+                {
+                    var bits = new Bits(body);
+                    var inventory = (int)bits.UInt(32);
+                    var what = name == "perpheads_stack_sync_remove" ? "unstack" : "unitem";
+                    _uiEvents.Add(new UiEvent(tick, "inv", inventory, 0, $"{what} {bits.UInt(32)}", null, [], []));
+                    break;
+                }
+                // cl_inventories.lua: one property of one item changed. Only "equipped" is
+                // kept: the item the player took out or put away in the inventory wheel.
+                case "perpheads_item_sync_modifyproperty":
+                {
+                    var bits = new Bits(body);
+                    var inventory = (int)bits.UInt(32);
+                    var item = bits.UInt(32);
+                    var property = ReadStringTable(bits);
+                    var type = bits.UInt(8);
+                    if (property == "equipped" && type <= 1)
+                    {
+                        var on = type == 1 && bits.Bool();
+                        _uiEvents.Add(new UiEvent(tick, "inv", inventory, 0, $"equip {item} {(on ? 1 : 0)}", null, [], []));
+                    }
+                    break;
+                }
+                case "perpheads_stack_sync_change_slot":
+                {
+                    var bits = new Bits(body);
+                    var inventory = (int)bits.UInt(32);
+                    var from = bits.UInt(32);
+                    _uiEvents.Add(new UiEvent(tick, "inv", inventory, 0, $"move {from} {bits.UInt(32)}", null, [], []));
+                    break;
+                }
+                case "perpheads_inventory_load_completed":
+                {
+                    // Sent when a storage (a car's trunk, a chest) is first opened, after its contents.
+                    var bits = new Bits(body);
+                    _uiEvents.Add(new UiEvent(tick, "inv", (int)bits.UInt(32), 0, "loaded", null, [], []));
+                    break;
+                }
+                case "inventory_unload":
+                {
+                    var bits = new Bits(body);
+                    _uiEvents.Add(new UiEvent(tick, "inv", (int)bits.UInt(32), 0, "unload", null, [], []));
                     break;
                 }
                 case "perpheads_npc_used":
@@ -618,6 +773,13 @@ public sealed partial class PerpheadsMessageDecoder
                 writer.WriteString("type", item.Type);
                 writer.WritePropertyName("value");
                 WriteValue(writer, item.Value);
+            }
+            // The world's own variables carry the server's CurTime with them: its day clock is
+            // counted from that, not from the start of the recording.
+            if (item.Entity == 0 && item.Op == "set"
+                && item.ServerTick is { } worldTick && item.ServerTickRate is { } worldRate && worldRate > 0)
+            {
+                writer.WriteNumber("serverTime", worldTick / (double)worldRate);
             }
             // FLASHED and NLRTime are CurTime deadlines, not durations or demo-relative timestamps.
             var deadlineKey = string.Equals(item.Key, "flashed", StringComparison.OrdinalIgnoreCase)

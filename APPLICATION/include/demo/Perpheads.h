@@ -54,6 +54,38 @@ struct VehiclePlateDef {
     std::vector<Kit> kits;
 };
 
+// A vehicle's emergency lamps (VEHICLE.TestSirens), light bars and siren sounds.
+struct VehicleSirenDef {
+    struct Light {
+        float color[3]{255.0f, 255.0f, 255.0f};
+        std::vector<std::array<float, 3>> positions;  // in the vehicle's space
+        std::vector<bool> pattern;                    // lit or not at each step
+        float size = 40.0f;
+        float squish = -1.0f;   // height over width; under zero for the script's default
+        int direction = 0;      // seen from: 0 anywhere, 1 the front, 2 the rear, 3 the right, 4 the left
+        float cone = 0.0f;      // within this many degrees of that
+        int cast = 0;           // which of its positions throws light on the street; 0 for none
+    };
+    std::vector<Light> lights;
+    int bars = 0;
+    float bar_colors[2][3]{{20.0f, 155.0f, 255.0f}, {247.0f, 68.0f, 79.0f}};  // left, right
+    std::string noise, alt;         // the siren, and its tone while "siren_loud"
+    std::vector<std::string> hold;
+};
+
+// A vehicle's own lamps (VEHICLE.HeadlightPositions, TaillightPositions and Indicators).
+struct VehicleLightDef {
+    struct Lamp {
+        std::array<float, 3> at{};      // in the vehicle's space
+        std::array<float, 3> angles{};  // pitch, yaw, roll as the script gives them
+        bool extra = false;             // a headlight the beam is not thrown from
+    };
+    std::vector<Lamp> head, tail, indicators;
+    float head_color[3]{255.0f, 255.0f, 255.0f};
+    float mirror_x = 0.0f;  // the other side's indicators are these mirrored about it
+    float cycle = 0.4f;     // seconds an indicator is lit, and then dark
+};
+
 struct PlateSkinDef {
     std::string material;
     std::array<float, 3> color{29.0f / 255, 36.0f / 255, 71.0f / 255};
@@ -135,6 +167,8 @@ struct PerpheadsRegistry {
     std::unordered_map<int, WeaponAttachmentDef> weapon_attachments;
     std::unordered_map<std::string, VehiclePlateDef> vehicle_plates;
     std::unordered_map<std::string, PlateSkinDef> plate_skins;
+    std::unordered_map<std::string, VehicleSirenDef> vehicle_sirens;
+    std::unordered_map<std::string, VehicleLightDef> vehicle_lights;
     float gun_sound_distance = 4000.0f;     // GunSounds.MAX_BULLET_SOUND_DISTANCE
     float impact_sound_distance = 2000.0f;  // GunSounds.MAX_IMPACT_SOUND_DISTANCE
 

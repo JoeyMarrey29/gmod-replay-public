@@ -2,7 +2,10 @@
 #include "demo/DemoData.h"
 #include "source/model/Animation.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <string>
+#include <unordered_map>
 
 namespace gmod::demo {
 inline int back_gun_parent_at(const DemoProp& gun,float time) {
@@ -13,13 +16,32 @@ inline int back_gun_parent_at(const DemoProp& gun,float time) {
     return (next-1)->parent;
 }
 
-inline int back_gun_player_at(const DemoData& demo,const DemoProp& gun,float time,int hidden_player=-1) {
+// Lower case, forward slashes, no ".mdl": how model paths are compared.
+inline std::string back_gun_model_key(std::string path) {
+    std::replace(path.begin(),path.end(),'\\','/');
+    std::transform(path.begin(),path.end(),path.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+    if(path.ends_with(".mdl")) path.resize(path.size()-4);
+    return path;
+}
+
+// The player wearing the back gun, or -1 when it is not drawn. A back gun stands for a weapon
+// the player carries and is not drawn while that weapon is in their hands. Its networked
+// "swep" names the weapon; when the demo does not carry it, the held weapon's world model
+// (`held_models`, class -> normalized model path) matching the gun's model stands in.
+inline int back_gun_player_at(const DemoData& demo,const DemoProp& gun,float time,int hidden_player=-1,
+                              const std::unordered_map<std::string,std::string>* held_models=nullptr) {
     const int parent=back_gun_parent_at(gun,time);
     if(parent<0) return -1;
     const int player=player_index_at(demo,parent,time);
     if(player<0 || player==hidden_player || player_incapacitated(demo.players[player],time)) return -1;
     const int weapon=timed_int_at(gun.back_weapon,time,-1);
-    if(weapon>=0 && held_weapon_at(demo,demo.players[player],time).entity==weapon) return -1;
+    const auto held=held_weapon_at(demo,demo.players[player],time);
+    if(weapon>=0) return held.entity==weapon ? -1 : player;
+    if(held_models && gun.model>=0 && static_cast<std::size_t>(gun.model)<demo.models.size()) {
+        const auto found=held_models->find(held.class_name);
+        if(found!=held_models->end()
+            && found->second==back_gun_model_key(demo.models[static_cast<std::size_t>(gun.model)])) return -1;
+    }
     return player;
 }
 

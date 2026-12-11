@@ -79,6 +79,7 @@ add_executable(gmod-replay-application WIN32
     src/ui/ReleaseNotes.cpp
     src/ui/Updates.cpp
     src/ui/NameTags.cpp
+    src/ui/PerpUi.cpp
     src/ui/RadioHud.cpp
     src/ui/DialogHud.cpp
     src/ui/EscMenu.cpp
@@ -158,6 +159,7 @@ target_link_libraries(gmod-replay-application PRIVATE
 add_executable(gmod-replay-release-notes-tests EXCLUDE_FROM_ALL
     tests/ReleaseNotesTests.cpp
     src/ui/NameTags.cpp
+    src/ui/PerpUi.cpp
     src/ui/EscMenu.cpp
     src/ui/ReleaseNotes.cpp
     src/ui/Updates.cpp
@@ -197,6 +199,7 @@ target_compile_definitions(gmod-replay-bank-baked-tests PRIVATE UNICODE _UNICODE
 target_include_directories(gmod-replay-bank-baked-tests PRIVATE include third_party/lzma)
 add_executable(gmod-replay-frame-text-tests EXCLUDE_FROM_ALL
     tests/FrameTextTests.cpp src/dx12/FrameTextOverlay.cpp src/ui/NameTags.cpp
+    src/ui/PerpUi.cpp
     src/ui/Hud.cpp src/ui/PlayerListPanel.cpp src/ui/PlayerCard.cpp src/ui/TimelineBar.cpp)
 target_compile_features(gmod-replay-frame-text-tests PRIVATE cxx_std_20)
 target_compile_definitions(gmod-replay-frame-text-tests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)

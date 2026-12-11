@@ -35,6 +35,11 @@ struct StaticPropMeshResult {
     std::vector<StaticPropMeshBatch> batches;
     std::size_t mesh_count = 0;
     std::size_t triangle_count = 0;
+    // Where each vertex's colour sits in a map's baked vertex light for this model (a .vhv
+    // file): the files follow the model's strip groups, vertex by vertex. One entry per
+    // vertex, and how many colours such a file holds for the model.
+    std::vector<std::uint32_t> baked_index;
+    std::size_t baked_count = 0;
 };
 
 // Which model each bodygroup shows. `body` is the engine's packed entity body

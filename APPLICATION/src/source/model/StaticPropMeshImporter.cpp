@@ -530,6 +530,65 @@ StaticPropMeshResult StaticPropMeshImporter::read(
                 static_cast<std::size_t>(std::max<std::int32_t>(source.vertex_count, 0)), UINT32_MAX);
             std::unordered_map<std::size_t, std::uint32_t> vertex_remap;
             grow(result.vertices, mesh_remap.size());
+            // An eyeball's mesh (material type 1) wears its iris by projection from the
+            // eyeball's centre, not by the mesh's own coordinates (studiorender's
+            // R_StudioEyeballPosition). That projection is baked into the coordinates here,
+            // looking straight ahead; the viewer draws the material with the iris centred in
+            // a texture four times the iris's size (see eye_texture in main.cpp).
+            struct {
+                bool on = false;
+                float org[3]{}, right[3]{}, up[3]{};
+                float scale = 1.0f;
+            } eye;
+            try {
+                const auto eyeball = value<std::int32_t>(mdl, md + 28);
+                if (value<std::int32_t>(mdl, md + 24) == 1 && eyeball >= 0
+                    && eyeball < value<std::int32_t>(mdl, model + 100)) {
+                    const auto ball = relative(model, value<std::int32_t>(mdl, model + 104), mdl.size())
+                        + static_cast<std::size_t>(eyeball) * 172;
+                    const auto bone = value<std::int32_t>(mdl, ball + 4);
+                    if (bone >= 0 && bone < value<std::int32_t>(mdl, 156)) {
+                        // The eyeball is stored in its bone's space; the vertices are in the
+                        // bind pose, so undo the bone's pose-to-bone matrix.
+                        const auto matrix = relative(0, value<std::int32_t>(mdl, 160), mdl.size())
+                            + static_cast<std::size_t>(bone) * 216 + 96;
+                        float m[12];
+                        for (int i = 0; i < 12; ++i) m[i] = value<float>(mdl, matrix + i * 4);
+                        const auto to_bind = [&](std::size_t at, bool point, float out[3]) {
+                            float in[3];
+                            for (int i = 0; i < 3; ++i)
+                                in[i] = value<float>(mdl, at + i * 4) - (point ? m[i * 4 + 3] : 0.0f);
+                            for (int c = 0; c < 3; ++c)
+                                out[c] = m[c] * in[0] + m[4 + c] * in[1] + m[8 + c] * in[2];
+                        };
+                        float forward[3];
+                        to_bind(ball + 8, true, eye.org);
+                        to_bind(ball + 28, false, eye.up);
+                        to_bind(ball + 40, false, forward);
+                        eye.right[0] = forward[1] * eye.up[2] - forward[2] * eye.up[1];
+                        eye.right[1] = forward[2] * eye.up[0] - forward[0] * eye.up[2];
+                        eye.right[2] = forward[0] * eye.up[1] - forward[1] * eye.up[0];
+                        const auto unit = [](float v[3]) {
+                            const float length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                            if (length <= 1e-6f) return false;
+                            for (int i = 0; i < 3; ++i) v[i] /= length;
+                            return true;
+                        };
+                        const float radius = value<float>(mdl, ball + 24);
+                        float scale = value<float>(mdl, ball + 60);
+                        if (unit(eye.up) && unit(eye.right) && scale > 1e-4f && std::isfinite(scale)) {
+                            // The iris texture spans 1/scale units; it is smaller than the
+                            // eyeball whichever way round the file keeps the number.
+                            if (radius > 0.0f && 1.0f / scale > 2.0f * radius && scale <= 2.0f * radius)
+                                scale = 1.0f / scale;
+                            eye.scale = scale / 4.0f;
+                            eye.on = true;
+                        }
+                    }
+                }
+            } catch (const std::exception&) {
+                eye.on = false;
+            }
             const auto groups = count(
                 value<std::int32_t>(vtx, vm), "VTX stripgroup");
             const auto group_array = relative(
@@ -541,6 +600,8 @@ StaticPropMeshResult StaticPropMeshImporter::read(
                 }
                 const auto group_vertex_count = count(
                     value<std::int32_t>(vtx, group), "VTX vertex");
+                const std::size_t group_baked = result.baked_count;
+                result.baked_count += group_vertex_count;
                 const auto vertex_array = relative(
                     group, value<std::int32_t>(vtx, group + 4), vtx.size());
                 const auto index_count = count(
@@ -606,6 +667,16 @@ StaticPropMeshResult StaticPropMeshImporter::read(
                                 {input.position[0], input.position[1], input.position[2]},
                                 {input.normal[0], input.normal[1], input.normal[2]},
                                 {input.uv[0], input.uv[1]}};
+                            if (eye.on) {
+                                float across = 0.0f, along = 0.0f;
+                                for (int axis = 0; axis < 3; ++axis) {
+                                    const float from = input.position[axis] - eye.org[axis];
+                                    across += from * eye.right[axis];
+                                    along += from * eye.up[axis];
+                                }
+                                vertex.uv[0] = 0.5f - eye.scale * across;
+                                vertex.uv[1] = 0.5f - eye.scale * along;
+                            }
                             for (int axis = 0; axis < 3; ++axis) {
                                 vertex.position[axis] +=
                                     vertex.normal[axis] * normal_offset;
@@ -661,6 +732,7 @@ StaticPropMeshResult StaticPropMeshImporter::read(
                                 std::copy(turned, turned + 3, vertex.normal);
                             }
                             result.vertices.push_back(vertex);
+                            result.baked_index.push_back(static_cast<std::uint32_t>(group_baked + index));
                             const auto output =
                                 static_cast<std::uint32_t>(result.vertices.size() - 1);
                             if (tabled) mesh_remap[id] = output;

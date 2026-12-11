@@ -273,6 +273,16 @@ int main(int argc, char** argv) try {
         require(back_gun_player_at(data,gun,4.5f,0)<0,"Back gun visible in own first-person view");
         require(back_gun_player_at(data,gun,6.5f)<0,"Dead player's back gun remains");
         require(back_gun_player_at(data,gun,1.5f)==0,"Back gun rewind failed");
+        {
+            // Demos that never network the back gun's "swep": the held weapon's world model.
+            auto unlinked=gun;unlinked.back_weapon.clear();
+            data.models={"Models\\W_Rifle.mdl"};unlinked.model=0;
+            const std::unordered_map<std::string,std::string> held_models{{"rifle","models/w_rifle"},{"keys","models/w_keys"}};
+            require(back_gun_player_at(data,unlinked,3.5f,-1,&held_models)<0,"Unlinked held gun duplicated on back");
+            require(back_gun_player_at(data,unlinked,4.5f,-1,&held_models)==0,"Unlinked back gun missing while holstered");
+            require(back_gun_player_at(data,unlinked,1.5f,-1,&held_models)==0,"Unlinked back gun hidden by another weapon");
+            data.models.clear();
+        }
         const float origin[3]{10,20,30},angles[3]{0,0,0};
         auto matrix=back_gun_transform(gmod::source::model::matrix_from_source_angles(origin,angles));
         near(matrix[3],2);near(matrix[7],24);near(matrix[11],27);
@@ -1272,6 +1282,26 @@ int main(int argc, char** argv) try {
     require(!ragdoll_pose_at(ragdoll_demo,injured,5,body_pose),"Respawn retained old corpse pose.");
     ragdoll_demo.ragdolls[0].keys[0].ang.clear();
     require(!ragdoll_pose_at(ragdoll_demo,injured,3,body_pose),"Incomplete corpse pose accepted.");
+    ragdoll_demo.ragdolls[0].keys[0].ang = {0,0,0};
+    {
+        // Ragdoll entity indexes are reused: each link takes the body that appears with it.
+        DemoData reused_demo = ragdoll_demo;
+        DemoPlayer first_dead, second_dead;
+        first_dead.ragdoll = {{10,100}};
+        second_dead.ragdoll = {{20,100}};
+        reused_demo.players = {first_dead,second_dead};
+        require(!ragdoll_pose_at(reused_demo,first_dead,11,body_pose),
+            "An older corpse that held the reused index was taken.");
+        reused_demo.ragdolls.push_back({100,2,8,{{10.5f,{1,2,3},{0,0,0}}}});
+        reused_demo.ragdolls.push_back({100,3,9,{{20.2f,{1,2,3},{0,0,0}}}});
+        require(ragdoll_pose_at(reused_demo,first_dead,11,body_pose) && body_pose.model == 8,
+            "Corpse on a reused index missing.");
+        require(ragdoll_pose_at(reused_demo,first_dead,21,body_pose) && body_pose.model == 8,
+            "A later player's corpse on the same index replaced the body.");
+        require(ragdoll_pose_at(reused_demo,second_dead,21,body_pose) && body_pose.model == 9,
+            "Second corpse on a reused index missing.");
+    }
+    std::cout << "PASS: ragdoll links on reused entity indexes keep their own body\n";
     DemoPlayer holder;
     holder.active_weapon = {{0,10,weapon_handle(10,2),{}},{4,11,weapon_handle(11,3),{}}};
     ragdoll_demo.weapons[weapon_handle(10,2)].class_name = {{1,"weapon_bottle"}};

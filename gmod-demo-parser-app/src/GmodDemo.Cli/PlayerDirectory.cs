@@ -78,7 +78,9 @@ public sealed class PlayerDirectory
             MergeRecordedPlayer(player);
         }
 
-        if (UserInfo is { } table)
+        // The network table holds whoever is connected when the recording ends. The engine's dump
+        // lists the slots the recording started with, which is what sessions are bound from.
+        if (_dumpPlayers.Count == 0 && UserInfo is { } table)
         {
             foreach (var entry in table.Entries.Values)
             {

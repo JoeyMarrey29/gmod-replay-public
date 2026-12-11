@@ -1,4 +1,5 @@
 #include "dx12/FrameTextOverlay.h"
+#include "ui/PerpUi.h"
 #include <d3dcompiler.h>
 #include <cstring>
 #include <limits>
@@ -53,11 +54,12 @@ void FrameTextOverlay::create_pipeline() {
     const auto pixel=shader(R"(
         Texture2D text:register(t0);
         float4 main(float4 position:SV_POSITION):SV_TARGET {
-            float3 color=text.Load(int3(int2(position.xy),0)).rgb;
-            // Match the existing colour-keyed label renderer. Black outlines
-            // remain opaque; only the unused background colour is transparent.
-            if (all(abs(color-float3(2,1,3)/255.0)<0.5/255.0)) discard;
-            return float4(color,1);
+            float4 color=text.Load(int3(int2(position.xy),0));
+            // A pixel GDI wrote has no alpha: it is solid, unless it is still the unused
+            // background colour. The rest are premultiplied and may be see-through.
+            if (color.a>0) return color;
+            if (all(abs(color.rgb-float3(2,1,3)/255.0)<0.5/255.0)) discard;
+            return float4(color.rgb,1);
         })","ps_5_0");
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
     pso.pRootSignature=root_.Get();
@@ -66,7 +68,7 @@ void FrameTextOverlay::create_pipeline() {
     pso.BlendState.RenderTarget[0].RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
     auto& blend=pso.BlendState.RenderTarget[0];
     blend.SrcBlend=blend.SrcBlendAlpha=D3D12_BLEND_ONE;
-    blend.DestBlend=blend.DestBlendAlpha=D3D12_BLEND_ZERO;
+    blend.DestBlend=blend.DestBlendAlpha=D3D12_BLEND_INV_SRC_ALPHA;blend.BlendEnable=TRUE;
     blend.BlendOp=blend.BlendOpAlpha=D3D12_BLEND_OP_ADD;blend.LogicOp=D3D12_LOGIC_OP_NOOP;
     pso.SampleMask=std::numeric_limits<UINT>::max();
     pso.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;
@@ -122,8 +124,10 @@ bool FrameTextOverlay::draw(ID3D12GraphicsCommandList* commands,UINT frame,D3D12
     const HBRUSH clear=CreateSolidBrush(RGB(2,1,3));
     FillRect(dc_,&rect,clear);DeleteObject(clear);
     bool painted=false;
+    gmod::ui::perp::set_surface({static_cast<std::uint32_t*>(pixels_),static_cast<int>(width_),static_cast<int>(height_)});
     try { painted=painter(dc_,static_cast<int>(width_),static_cast<int>(height_)); }
-    catch (...) { RestoreDC(dc_,saved);throw; }
+    catch (...) { gmod::ui::perp::set_surface({});RestoreDC(dc_,saved);throw; }
+    gmod::ui::perp::set_surface({});
     RestoreDC(dc_,saved);
     if (!painted) return false;
     GdiFlush();
