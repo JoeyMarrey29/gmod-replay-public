@@ -220,6 +220,7 @@ Material VmtReader::read() const {
     }
     material.additive = flag_of(body, "$additive");
     material.no_cull = flag_of(body, "$nocull");
+    material.vehicle_lights = flag_of(body, "$vehiclelights");
     material.surface_prop = value_of(body, "$surfaceprop");
     material.blend_tint_by_base_alpha = flag_of(body, "$blendtintbybasealpha");
     if (const auto proxies = body.children.find("proxies"); proxies != body.children.end()) {

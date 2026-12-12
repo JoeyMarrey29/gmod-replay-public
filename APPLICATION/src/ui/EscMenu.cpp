@@ -27,7 +27,7 @@ HFONT make_font(int height, int weight) {
 
 } // namespace
 
-enum class ItemKind { Heading, Note, Control, Page, Back, Esp, Toggle, Antialiasing, Reflections, ViewMode, VolumeDown, VolumeUp, VolumeTrack, Resume, MainMenu, ConfirmUnload, CancelUnload, Quit };
+enum class ItemKind { Heading, Note, Control, Page, Back, Esp, Toggle, Antialiasing, Reflections, LightRange, ViewMode, VolumeDown, VolumeUp, VolumeTrack, Resume, MainMenu, ConfirmUnload, CancelUnload, Quit };
 
 constexpr int HelpPage = 7;
 
@@ -216,6 +216,8 @@ std::vector<EscMenu::Item> EscMenu::layout(int width, int& height) const {
             add(ItemKind::Toggle, L"Bloom", &options.bloom, RowHeight);
             add(ItemKind::Antialiasing, L"Anti-aliasing", nullptr, RowHeight);
             add(ItemKind::Toggle, L"Draw distance as in game  (faster)", &options.game_draw_distance, RowHeight);
+            add(ItemKind::LightRange, L"Car light range", nullptr, RowHeight);
+            note(L"How far away cars' headlights, sirens and light\nbars light the street and props. The game: 1000.");
         } else if (page_ == 6) {
             constexpr int InfoRow = 23;  // the longest page: tighter rows keep it on a 660px window
             add(ItemKind::Toggle, L"Names above players", &options.names, InfoRow);
@@ -353,6 +355,11 @@ void EscMenu::activate(const Item& item) {
         break;
     case ItemKind::ViewMode:
         options.set_view_mode(ViewerSettings::next_view_mode(options.view_mode()));
+        options.save();
+        if (actions_.changed) actions_.changed();
+        break;
+    case ItemKind::LightRange:
+        options.car_light_range = ViewerSettings::next_car_light_range(options.car_light_range);
         options.save();
         if (actions_.changed) actions_.changed();
         break;
@@ -520,6 +527,7 @@ void EscMenu::paint(HDC dc, int width, int height) {
         }
         case ItemKind::Antialiasing:
         case ItemKind::ViewMode:
+        case ItemKind::LightRange:
         case ItemKind::Reflections: {
             // One row that steps through the choices: the name on the left, the choice on the right.
             if (hot) {
@@ -529,7 +537,10 @@ void EscMenu::paint(HDC dc, int width, int height) {
             }
             const int samples = settings().antialiasing;
             const int reflections = settings().reflections;
-            const wchar_t* choice = item.kind == ItemKind::ViewMode
+            const int range = settings().car_light_range;
+            const wchar_t* choice = item.kind == ItemKind::LightRange
+                ? (range >= 3000 ? L"3000" : range >= 2000 ? L"2000" : range >= 1500 ? L"1500" : L"1000  (game)")
+                : item.kind == ItemKind::ViewMode
                 ? ViewerSettings::view_mode_name(settings().view_mode())
                 : item.kind == ItemKind::Reflections
                 ? (reflections >= 2 ? L"Everything" : reflections == 1 ? L"Sky and world" : L"Off")

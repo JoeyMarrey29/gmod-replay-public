@@ -65,6 +65,9 @@ struct VehicleSirenDef {
         int direction = 0;      // seen from: 0 anywhere, 1 the front, 2 the rear, 3 the right, 4 the left
         float cone = 0.0f;      // within this many degrees of that
         int cast = 0;           // which of its positions throws light on the street; 0 for none
+        // The lamp lens it lights: masks "<material>_glow_siren_<mask>[_left|_right]" (data
+        // format 19); empty for none.
+        std::string mask;
     };
     std::vector<Light> lights;
     int bars = 0;
@@ -169,6 +172,9 @@ struct PerpheadsRegistry {
     std::unordered_map<std::string, PlateSkinDef> plate_skins;
     std::unordered_map<std::string, VehicleSirenDef> vehicle_sirens;
     std::unordered_map<std::string, VehicleLightDef> vehicle_lights;
+    // The recording's client lights a car's lamp lenses through the masks its lamp texture comes
+    // with (VehicleMaterials:InitializeLightMaterials, on the server from December 2026).
+    bool vehicle_lens_glow = false;
     float gun_sound_distance = 4000.0f;     // GunSounds.MAX_BULLET_SOUND_DISTANCE
     float impact_sound_distance = 2000.0f;  // GunSounds.MAX_IMPACT_SOUND_DISTANCE
 

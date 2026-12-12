@@ -31,6 +31,9 @@ struct Material {
     bool blend_tint_by_base_alpha = false;
     // A proxy writes the material's colour every frame, over whatever its entity was given.
     bool fixed_color = false;
+    // $vehiclelights: a car's lamp lens, as PERP's vehicle lights know it (besides materials
+    // named "lights" and "tlights").
+    bool vehicle_lights = false;
     // Which of the flags above this file states itself, set or cleared: a patch that says
     // "$alphatest 0" turns off what the material it includes turns on.
     bool states_translucent = false;

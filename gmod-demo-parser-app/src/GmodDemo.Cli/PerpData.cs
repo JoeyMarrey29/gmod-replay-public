@@ -886,7 +886,7 @@ internal static partial class Program
 internal static partial class PerpData
 {
     // Bumped whenever the exported data changes shape, so cached packs are rebuilt.
-    public const int FormatVersion = 17;
+    public const int FormatVersion = 19;
 
     private static readonly string[] DataFiles =
         ["perpheads_jobs.json", "swep_models.json", "swep_sounds.json", "swep_info.json", "clothing_types.json",

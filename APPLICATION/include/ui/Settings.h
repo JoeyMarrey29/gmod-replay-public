@@ -67,6 +67,13 @@ struct ViewerSettings {
     // Stop drawing the map where the game does, on a map that says where: the 3D skybox's
     // copy of the map shows beyond it. Off: everything is drawn at any distance.
     bool game_draw_distance = false;
+    // How far from the camera cars' lamps light what is round them, in game units: their
+    // headlight beams' reach, and the cars whose lamps cast light at all. PERP's own
+    // "Headlight range" (ph_carheadlights), 1000 by default and up to 3000 there.
+    int car_light_range = 3000;
+    static constexpr int next_car_light_range(int range) {
+        return range >= 3000 ? 1000 : range >= 2000 ? 3000 : range >= 1500 ? 2000 : 1500;
+    }
     // The next anti-aliasing choice after `samples`, wrapping from 8 back to off.
     static constexpr int next_antialiasing(int samples) {
         return samples >= 8 ? 1 : samples >= 4 ? 8 : samples >= 2 ? 4 : 2;

@@ -3563,6 +3563,7 @@ PerpheadsRegistry load_perpheads_registry(const std::filesystem::path& directory
                                     else if (field == "squish") light.squish = static_cast<float>(json.number());
                                     else if (field == "cone") light.cone = static_cast<float>(json.number());
                                     else if (field == "cast") light.cast = static_cast<int>(json.number());
+                                    else if (field == "mask") light.mask = json.string_value();
                                     else if (field == "dir") {
                                         const auto way = json.string_value();
                                         light.direction = way == "forward" ? 1 : way == "backward" ? 2
@@ -3611,6 +3612,8 @@ PerpheadsRegistry load_perpheads_registry(const std::filesystem::path& directory
                     });
                     if (!id.empty()) registry.vehicle_lights.emplace(id, std::move(def));
                 });
+            } else if (section == "lensGlow") {  // data format 18
+                registry.vehicle_lens_glow = json.boolean();
             } else json.skip();
         });
     }

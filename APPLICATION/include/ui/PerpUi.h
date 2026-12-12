@@ -181,6 +181,7 @@ struct RadioChannel {
     bool primary = true;  // the job's own channel, left of centre; any other sits right of it
     bool muted = false;
     std::vector<RadioTalker> talking;
+    float across = -1.0f;  // the column's place across the screen; below 0, set by `primary`
 };
 
 // The government radio as the server draws it: each channel's name with whoever is

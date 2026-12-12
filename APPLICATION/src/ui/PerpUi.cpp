@@ -683,7 +683,8 @@ void paint_radio(Canvas& canvas, const std::vector<RadioChannel>& channels) {
     const int padding = std::max(static_cast<int>(canvas.height() * 0.005f), 1);
     const Color white{255, 255, 255, 255};
     for (const auto& channel : channels) {
-        const int left = static_cast<int>((canvas.width() - box) * (channel.primary ? 0.4f : 0.6f));
+        const float across = channel.across >= 0.0f ? channel.across : channel.primary ? 0.4f : 0.6f;
+        const int left = static_cast<int>((canvas.width() - box) * across);
         const int center = left + box / 2;
         int y = static_cast<int>(canvas.height() * 0.01f);
         if (!channel.talking.empty()) {

@@ -726,6 +726,162 @@ inline std::filesystem::path eye_texture(const std::filesystem::path& white_vtf,
     }
 }
 
+// The parts of a car's lamp lens that light (PERP's VehicleMaterials), each with a mask
+// "<material>_glow_<part>" beside the lamp texture, as bits.
+enum LampRegion : UINT {
+    LampHead = 1, LampTail = 2, LampBrake = 4, LampReverse = 8,
+    LampIndicatorLeft = 16, LampIndicatorRight = 32,
+    LampIndicator = 64,  // one mask for both sides' indicators, on a lamp texture not yet split
+    LampSiren = 128,     // masks that its emergency lamps light ("_glow_siren_<mask>")
+};
+
+// A lamp mask's brightness at its largest level; empty when it cannot be read. The masks are
+// one byte a pixel (I8), which the texture reader does not take.
+inline std::vector<std::uint8_t> lamp_mask_pixels(const std::filesystem::path& file, int& width, int& height) {
+    const auto bytes = gmod::source::vfs::read(file);
+    if (bytes.size() < 64 || std::memcmp(bytes.data(), "VTF\0", 4) != 0) return {};
+    const auto u16 = [&](std::size_t at) { return static_cast<int>(bytes[at] | bytes[at + 1] << 8); };
+    std::int32_t header = 0, format = 0, low_format = 0;
+    std::memcpy(&header, bytes.data() + 12, 4);
+    std::memcpy(&format, bytes.data() + 52, 4);
+    std::memcpy(&low_format, bytes.data() + 57, 4);
+    width = u16(16);
+    height = u16(18);
+    const int frames = std::max(1, u16(24)), mips = std::max(1, static_cast<int>(bytes[56]));
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096 || header < 64) return {};
+    const std::size_t pixels = static_cast<std::size_t>(width) * height;
+    std::vector<std::uint8_t> out(pixels);
+    // I8 and A8 are a byte a pixel, IA88 two with the brightness first.
+    const int size = format == 5 || format == 8 ? 1 : format == 6 ? 2 : 0;
+    if (size == 0) {
+        const auto read = gmod::source::vtf::VtfReader(file).read_top_mip();
+        if (read.format != gmod::source::vtf::PixelFormat::Rgba8 || read.width != width || read.height != height
+            || read.rgba.size() < pixels * 4) return {};
+        for (std::size_t at = 0; at < pixels; ++at) out[at] = read.rgba[at * 4];
+        return out;
+    }
+    // The smallest level comes first, after the small picture of the whole.
+    const int low_width = bytes[61], low_height = bytes[62];
+    std::size_t offset = static_cast<std::size_t>(header) + (low_format == 13
+        ? static_cast<std::size_t>((low_width + 3) / 4) * ((low_height + 3) / 4) * 8
+        : low_format < 0 ? 0 : static_cast<std::size_t>(low_width) * low_height * 4);
+    for (int mip = mips - 1; mip > 0; --mip)
+        offset += static_cast<std::size_t>(std::max(1, width >> mip)) * std::max(1, height >> mip) * size * frames;
+    if (offset + pixels * size > bytes.size()) return {};
+    for (std::size_t at = 0; at < pixels; ++at) out[at] = bytes[offset + at * size];
+    return out;
+}
+
+// How many of a lamp texture's masks sit side by side (four to a picture) when it has `sirens`
+// siren masks besides its own seven places.
+inline int lamp_mask_quads(std::size_t sirens) { return static_cast<int>(std::max<std::size_t>(2, (7 + sirens + 3) / 4)); }
+
+// The siren masks PERP's lamps can light (each TestSirens light's `mask`), in the order the
+// lamp state lists them.
+inline std::vector<std::string> siren_mask_names(const gmod::demo::PerpheadsRegistry& registry) {
+    std::set<std::string> names;
+    for (const auto& [id, def] : registry.vehicle_sirens)
+        for (const auto& light : def.lights)
+            if (!light.mask.empty()) names.insert(light.mask);
+    return {names.begin(), names.end()};
+}
+
+// A lamp material's masks in one picture, written under the temp folder as a texture, four to
+// a picture's width, side by side: the head, tail, brake and reverse lamps' masks; the left,
+// right and both sides' indicators'; then its siren masks, one place each. `regions` gets the
+// LampRegion bits of the masks found, and `siren_channels` the siren masks in their order, as
+// "<mask>|<side>" (0 left, 1 right, 2 both sides); the path is empty when there are none.
+// `find` gives the file of a path under the game's folders, or nothing.
+inline std::filesystem::path lamp_mask_texture(const std::string& material,
+    const std::function<std::filesystem::path(const std::string&)>& find,
+    const std::vector<std::string>& sirens, UINT& regions, std::vector<std::string>& siren_channels) {
+    struct Part { const char* name; UINT region; };
+    static constexpr Part Parts[]{
+        {"head", LampHead}, {"tail", LampTail}, {"brake", LampBrake}, {"reverse", LampReverse},
+        {"indicator_left", LampIndicatorLeft}, {"indicator_right", LampIndicatorRight}, {"indicator", LampIndicator}};
+    struct Mask { std::vector<std::uint8_t> pixels; int width = 0, height = 0, place = 0; };
+    std::vector<Mask> masks;
+    regions = 0;
+    siren_channels.clear();
+    int width = 0, height = 0;
+    const auto load = [&](const std::string& name, int place) {
+        const auto file = find("materials/" + material + "_glow_" + name + ".vtf");
+        if (file.empty()) return false;
+        Mask mask;
+        mask.place = place;
+        try {
+            mask.pixels = lamp_mask_pixels(file, mask.width, mask.height);
+        } catch (const std::exception&) {
+            mask.pixels.clear();
+        }
+        if (mask.pixels.empty()) return false;
+        width = std::max(width, mask.width);
+        height = std::max(height, mask.height);
+        masks.push_back(std::move(mask));
+        return true;
+    };
+    for (std::size_t part = 0; part < std::size(Parts); ++part) {
+        // Either side's mask of its own leaves the one both sides share unused.
+        if (Parts[part].region == LampIndicator && (regions & (LampIndicatorLeft | LampIndicatorRight)) != 0) break;
+        if (load(Parts[part].name, static_cast<int>(part))) regions |= Parts[part].region;
+    }
+    for (const auto& siren : sirens) {
+        bool split = false;
+        for (int side = 0; side < 2; ++side)
+            if (load("siren_" + siren + (side == 0 ? "_left" : "_right"), 7 + static_cast<int>(siren_channels.size()))) {
+                siren_channels.push_back(siren + "|" + std::to_string(side));
+                split = true;
+            }
+        if (!split && load("siren_" + siren, 7 + static_cast<int>(siren_channels.size())))
+            siren_channels.push_back(siren + "|2");
+    }
+    if (!siren_channels.empty()) regions |= LampSiren;
+    if (regions == 0) return {};
+    // An uncompressed RGBA8888 texture of one level (VTF 7.2, no small picture).
+    const int across = width * lamp_mask_quads(siren_channels.size());
+    std::vector<std::uint8_t> file(80 + static_cast<std::size_t>(across) * height * 4, 0);
+    const auto put = [&](std::size_t at, std::uint32_t value, int count) {
+        for (int i = 0; i < count; ++i) file[at + i] = static_cast<std::uint8_t>(value >> (8 * i));
+    };
+    std::memcpy(file.data(), "VTF\0", 4);
+    put(4, 7, 4); put(8, 2, 4); put(12, 80, 4);
+    put(16, static_cast<std::uint32_t>(across), 2); put(18, static_cast<std::uint32_t>(height), 2);
+    put(24, 1, 2);
+    const float one = 1.0f;
+    std::memcpy(file.data() + 48, &one, 4);
+    put(52, 0, 4);                // RGBA8888
+    file[56] = 1;                 // one level
+    put(57, 0xFFFFFFFFu, 4);      // no small picture
+    put(63, 1, 2);
+    for (const auto& mask : masks) {
+        const int w = mask.width, h = mask.height, quad = mask.place / 4, channel = mask.place % 4;
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x) {
+                const std::size_t from = static_cast<std::size_t>(y * h / height) * w + static_cast<std::size_t>(x * w / width);
+                const std::size_t to = 80 + (static_cast<std::size_t>(y) * across + x + quad * width) * 4;
+                file[to + channel] = mask.pixels[from];
+            }
+    }
+    try {
+        const auto folder = std::filesystem::temp_directory_path() / L"GModReplay" / L"lamps";
+        std::filesystem::create_directories(folder);
+        const auto path = folder / (std::to_string(std::hash<std::string>{}(material)) + ".vtf");
+        // Written again only when it changed, so the texture cache keeps knowing it.
+        std::error_code error;
+        if (std::filesystem::file_size(path, error) == file.size() && !error) {
+            std::ifstream input(path, std::ios::binary);
+            std::vector<std::uint8_t> old(file.size());
+            if (input.read(reinterpret_cast<char*>(old.data()), static_cast<std::streamsize>(old.size())) && old == file)
+                return path;
+        }
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+        return output ? path : std::filesystem::path{};
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
 // $phong and what goes with it, as the scene's pixel shader reads them (see vmt::Material).
 struct ShineConstants {
     float exponent = 0.0f;
@@ -775,6 +931,14 @@ struct WorldMaterialTexture {
     // $detail, its texture in `vtf2`: bits 0-3 one more than $detailblendmode (0 for none),
     // 4-11 $detailblendfactor (127 for one), 12-31 $detailscale (1024 for one).
     UINT detail = 0;
+    // A car's lamp lens with the masks its lights glow through (material flag 2048, the masks
+    // in `vtf2`, see lamp_mask_texture): which of LampRegion it has a mask for.
+    UINT lamp_regions = 0;
+    // Its siren masks in their places after the seven lamps' (see lamp_mask_texture), and, for
+    // the scene's pixel shader, each as its mask's place in siren_mask_names times four plus its
+    // side. `shine.pad` is one more than where the latter starts in the lamp table (0 for none).
+    std::vector<std::string> lamp_sirens;
+    std::vector<UINT> lamp_siren_channels;
     ShineConstants shine;
     // A map material's $basetexturetransform (see vmt::Material::base_transform), applied to
     // the texture coordinates of the surfaces that wear it.
@@ -1003,6 +1167,10 @@ struct ActorBinding {
     // Players and clothing: skinned with this player's bone palette.
     int palette = -1;
     std::string model_path;
+    // Vehicles: the LampRegion bits its lamp lenses have masks for (0 without lens glow).
+    UINT lamp_regions = 0;
+    // And which of siren_mask_names its siren masks light, as bits.
+    std::uint32_t lamp_sirens = 0;
     bool initial_hidden = false;
     float origin[3]{};
     float angles[3]{};
@@ -1058,10 +1226,29 @@ struct PropRenderData {
     std::size_t map_indices = 0;
 };
 
+// What a car's lit lamps do to the lenses that have masks (see lamp_mask_texture), as the
+// scene's pixel shader reads it: how lit the head, tail, brake and reverse lamps are; the left,
+// right and both sides' indicators, and flags (1 there is a state at all, 2 the headlights are
+// on, 4 it is indicating); the headlights' lens colour, and how much a lit lamp glows by day.
+// Then the colour each siren mask (by its place in siren_mask_names) has on the left and the
+// right side, as the game's masks hold colours (0 to 1).
+constexpr std::size_t MaxSirenMasks = 24;
+struct LampGpu {
+    float levels[4]{};
+    float indicators[4]{};
+    float head[4]{};
+    float sirens[MaxSirenMasks][2][4]{};
+};
+// The lamp buffer the scene's pixel shader reads: a header (where the cars' states start, and
+// how many float4s each takes), each lamp material's siren channels (their count, then each as
+// its mask and side), and then a LampGpu per demo-actor slot.
+constexpr UINT LampGpuStride = sizeof(LampGpu) / (4 * sizeof(float));
+
 struct DynamicPose {
     bool active = false;
     Matrix4 transform{};
     AmbientGpu ambient{};
+    LampGpu lamps{};
 };
 
 struct EffectVertex {
@@ -1918,10 +2105,12 @@ constexpr char SceneShaderCommon[] = R"(
                 float4 movingBeams[48];
                 float4 movingLamps[72];
             };
-            float3 MovingLight(float3 place, float3 normal, bool lampsToo) {
+            // `model`: a prop, car or person, which the lamps light by how each part faces
+            // them (the map's surfaces are flat to them, as the engine's light on them is).
+            float3 MovingLight(float3 place, float3 normal, bool model) {
                 float3 sum = float3(0.0, 0.0, 0.0);
                 uint beamCount = min(uint(movingLights.x), 12u);
-                uint lampCount = lampsToo ? min(uint(movingLights.y), 24u) : 0u;
+                uint lampCount = min(uint(movingLights.y), 24u);
                 [loop] for (uint b = 0u; b < beamCount; ++b) {
                     float4 at = movingBeams[b * 4u], ahead = movingBeams[b * 4u + 1u];
                     float4 top = movingBeams[b * 4u + 2u], shade = movingBeams[b * 4u + 3u];
@@ -1946,9 +2135,12 @@ constexpr char SceneShaderCommon[] = R"(
                     float4 at = movingLamps[l * 3u], shade = movingLamps[l * 3u + 1u], way = movingLamps[l * 3u + 2u];
                     float3 to = place - at.xyz;
                     float away = max(length(to), 0.001);
-                    if (away < at.w && dot(normal, to) < 0.0) {
+                    float facing = dot(normal, -to / away);
+                    if (away < at.w && facing > (model ? -0.3 : 0.0)) {
                         float fall = 1.0 - away / at.w;
                         fall *= fall;
+                        // Wrapped a little round a model, so its sides are not cut off hard.
+                        if (model) fall *= saturate((facing + 0.3) / 1.3);
                         if (dot(way.xyz, way.xyz) > 0.5)
                             fall *= saturate((dot(to / away, way.xyz) - shade.w) / max(way.w - shade.w, 0.001));
                         sum += shade.rgb * fall;
@@ -3078,6 +3270,11 @@ public:
             -std::sin(yaw_degrees * degrees_to_radians));
         initial_camera_pitch_ = -pitch_degrees * degrees_to_radians;
         camera_initialized_ = false;
+        // The eye moves now, not at the next frame: what is built before it (sprites turned to
+        // the eye, coronas sized by its distance) is otherwise built for the last place.
+        camera_x_ = initial_camera_x_;
+        camera_y_ = initial_camera_y_;
+        camera_z_ = initial_camera_z_;
     }
 
     // The switchable light styles (32 to 63) that reach a lightmapped face of this map.
@@ -3286,8 +3483,8 @@ private:
     // Descriptor slots: material triples, then per frame one table of
     // {static transforms t1, visible instance indices t2, prop ambient cubes t6,
     // lightmap atlas t7, dynamic transforms t8, dynamic ambient cubes t9,
-    // per-vertex skin data t10, player bone palettes t11}.
-    static constexpr std::size_t InstanceTableSize = 8;
+    // per-vertex skin data t10, player bone palettes t11, dynamic lamp states t19}.
+    static constexpr std::size_t InstanceTableSize = 9;
     // The last slots of the heap: the map's cubemaps (t15 and on).
     UINT cubemap_slot() const {
         return static_cast<UINT>(MaterialSlotCount * (world_materials_.size() + 5 + PostTableCount)
@@ -3558,6 +3755,10 @@ private:
             }
             dynamic_transform_mapped_[frame][slot] = pose.transform;
             dynamic_ambient_mapped_[frame][slot] = pose.ambient;
+            // Only cars with lens glow have a lamp state (its flags are never 0).
+            auto* lamps = dynamic_lamp_mapped_[frame] + lamp_header_ + slot * LampGpuStride;
+            if (pose.lamps.indicators[3] != 0.0f || lamps[1][3] != 0.0f)
+                std::memcpy(lamps, &pose.lamps, sizeof(LampGpu));
             transform_point(pose.transform, instance.local_center, instance.center);
             instance.origin[0] = pose.transform.values[12];
             instance.origin[1] = pose.transform.values[13];
@@ -5183,6 +5384,8 @@ private:
                 // as that light is strong, with whether the sun is seen; and that light's colour.
                 float4 shine : TEXCOORD8;
                 float3 keyColor : TEXCOORD9;
+                // One more than a demo actor's slot, for its lamp state (0 for map props).
+                nointerpolation uint lampSlot : TEXCOORD10;
                 float clipDistance : SV_ClipDistance0;
             };
             Output main(Input input, uint instanceId : SV_InstanceID,
@@ -5197,6 +5400,7 @@ private:
                 output.mirror = float4(0.0, 0.0, 0.0, 0.0);
                 output.shine = float4(0.0, 0.0, 0.0, 0.0);
                 output.keyColor = float3(0.0, 0.0, 0.0);
+                output.lampSlot = 0u;
                 if (useInstances != 0) {
                     // SV_InstanceID always starts at 0, so the per-draw base
                     // selects this batch's range of visible instances.
@@ -5206,6 +5410,7 @@ private:
                     uint slot = dynamicInstance ? (transformIndex & 0xFFFFFu)
                                                 : (transformIndex & 0x7FFFFFFFu);
                     uint paletteIndex = dynamicInstance ? ((transformIndex >> 20) & 0x7FFu) : 0u;
+                    if (dynamicInstance) output.lampSlot = slot + 1u;
                     PropTransform transform;
                     AmbientCube cube;
                     if (dynamicInstance) {
@@ -5361,6 +5566,8 @@ private:
             Texture2D waterReflection : register(t12);
             Texture2D waterScene : register(t13);
             Texture2D<float> waterDepth : register(t14);
+            // Demo actors' lamp states, three to a slot (see LampGpu).
+            StructuredBuffer<float4> lampStates : register(t19);
             SamplerState diffuseSampler : register(s0);
             SamplerState lightmapSampler : register(s1);
             float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0,
@@ -5371,11 +5578,81 @@ private:
                         nointerpolation float4 outline : TEXCOORD6,
                         float4 mirror : TEXCOORD7,
                         float4 shine : TEXCOORD8,
-                        float3 keyColor : TEXCOORD9) : SV_TARGET {
+                        float3 keyColor : TEXCOORD9,
+                        nointerpolation uint lampSlot : TEXCOORD10) : SV_TARGET {
                 // Per-instance colours are authored for display; shading works in linear light.
                 tint = SrgbToLinear(tint);
                 float4 color = diffuseTexture.Sample(diffuseSampler, uv);
                 float baseAlpha = color.a;
+                // A car's lamp lens lit through its lamps' masks, as PERP's VehicleMaterials bakes
+                // them each frame: `lampMask` the colour its lit lamps paint on it (as the game's
+                // mask holds it, 0 to 1), `lampDark` how much of an unlit lamp is darkened.
+                float3 lampMask = float3(0.0, 0.0, 0.0);
+                float lampDark = 0.0, lampBoost = 1.0;
+                [branch] if ((materialFlags & 2048u) != 0u && lampSlot != 0u) {
+                    // lampStates: a header (where the cars' states start, how long each is), the
+                    // materials' siren channel tables, then one state per dynamic instance.
+                    float4 header = lampStates[0];
+                    uint at = uint(header.x + 0.5) + (lampSlot - 1u) * uint(header.y + 0.5);
+                    float4 levels = lampStates[at], sides = lampStates[at + 1u], head = lampStates[at + 2u];
+                    uint state = uint(sides.w + 0.5);
+                    if ((state & 1u) != 0u) {
+                        // The masks side by side, four to a quarter: head, tail, brake and reverse
+                        // lamps, then the left, right and both sides' indicators, then the sirens'
+                        // masks. Stored numbers, not light.
+                        uint sirenCount = shinePad != 0u ? uint(lampStates[shinePad - 1u].x + 0.5) : 0u;
+                        uint quads = max(2u, (7u + sirenCount + 3u) / 4u);
+                        float share = 1.0 / float(quads);
+                        float2 place = float2(frac(uv.x) * share, uv.y);
+                        float2 across = ddx(uv) * float2(share, 1.0), down = ddy(uv) * float2(share, 1.0);
+                        float4 lamps = diffuseTexture2.SampleGrad(diffuseSampler, place, across, down);
+                        float4 blinkers = diffuseTexture2.SampleGrad(diffuseSampler, place + float2(share, 0.0), across, down);
+                        lamps.rgb = LinearToSrgb(lamps.rgb);
+                        blinkers.rgb = LinearToSrgb(blinkers.rgb);
+                        // The sirens' lights paint their colours through their own masks.
+                        float3 sirenLight = float3(0.0, 0.0, 0.0);
+                        float sirenLit = 0.0;
+                        for (uint c = 0u; c < sirenCount; ++c) {
+                            uint spot = 7u + c;
+                            float4 quad = spot < 8u ? blinkers
+                                : diffuseTexture2.SampleGrad(diffuseSampler, place + float2(share * float(spot / 4u), 0.0), across, down);
+                            // Picked by a dot product: a float3 indexed by a number that can be
+                            // three reads past its end (both sides of ?: are evaluated).
+                            const uint lane = spot % 4u;
+                            float mask = dot(float4(LinearToSrgb(quad.rgb), quad.a),
+                                float4(lane == 0u, lane == 1u, lane == 2u, lane == 3u));
+                            if (mask <= 0.0) continue;
+                            float4 channel = lampStates[shinePad + c];
+                            uint index = uint(channel.x + 0.5), side = uint(channel.y + 0.5);
+                            if (index >= 24u) continue;  // past MaxSirenMasks: no state kept for it
+                            uint colorAt = at + 3u + index * 2u;
+                            float3 sirenColor = side == 0u ? lampStates[colorAt].rgb
+                                : side == 1u ? lampStates[colorAt + 1u].rgb
+                                : max(lampStates[colorAt].rgb, lampStates[colorAt + 1u].rgb);
+                            sirenLight += sirenColor * mask;
+                            if (any(sirenColor > 0.0)) sirenLit += mask;
+                        }
+                        const float3 tailColor = float3(255.0, 60.0, 50.0) / 255.0;
+                        const float3 brakeColor = float3(255.0, 85.0, 58.0) / 255.0;
+                        const float3 indicatorColor = float3(255.0, 100.0, 0.0) / 255.0;
+                        // The tail lamps turn towards the brake colour as the brakes come on.
+                        float3 tailNow = lerp(tailColor, brakeColor, saturate(levels.z / 0.85));
+                        lampMask = saturate(head.rgb * levels.x * lamps.r + tailNow * levels.y * lamps.g
+                            + brakeColor * levels.z * lamps.b + levels.w * lamps.a
+                            + indicatorColor * dot(sides.xyz, blinkers.rgb) + sirenLight);
+                        // With the headlights off, the head and tail lamps are darkened where no
+                        // lit lamp (or, while indicating, no indicator) shares their texels.
+                        if ((state & 2u) == 0u) {
+                            lampDark = 0.225 * max(levels.y <= 0.0 ? lamps.g : 0.0, levels.x <= 0.0 ? lamps.r : 0.0);
+                            lampDark -= dot(saturate(levels * 10.0), lamps);
+                            lampDark -= (state & 4u) != 0u ? blinkers.r + blinkers.g + blinkers.b
+                                                            : dot(saturate(sides.xyz * 10.0), blinkers.rgb);
+                            lampDark = saturate(lampDark - sirenLit);
+                        }
+                        lampBoost = head.w;
+                    }
+                }
+                color.rgb *= 1.0 - 4.0 * lampDark;
                 if ((detail & 15u) != 0u) {
                     // $detail: a second texture over the first, as Source's TextureCombine
                     // mixes them. Both are read as linear light, as the game reads them in
@@ -5393,6 +5670,14 @@ private:
                 // How the surface and its texture lie on the screen, for the reflections below.
                 float3 acrossPlace = ddx(eyeDelta), downPlace = ddy(eyeDelta);
                 float2 acrossUv = ddx(uv), downUv = ddy(uv);
+                if ((materialFlags & 4096u) != 0u && dot(mirror.xyz, mirror.xyz) > 0.25) {
+                    // The game culls a translucent model's back faces unless it says $nocull:
+                    // glass with an inner and an outer sheet tints the view once, not twice.
+                    // The triangle's own normal, turned to the side its vertex normals face.
+                    float3 face = cross(acrossPlace, downPlace);
+                    if (dot(face, mirror.xyz) < 0.0) face = -face;
+                    if (dot(face, eyeDelta) > 0.0) clip(-1);
+                }
                 // $color2: the material's own colour over its texture, authored for display.
                 float3 materialTint = float3(1.0, 1.0, 1.0);
                 if (materialColor != 0u) {
@@ -5434,6 +5719,9 @@ private:
                         light = extra.x < 0.0 ? float3(1.0,1.0,1.0)
                             : lightmapTexture.Sample(lightmapSampler, extra.xy).rgb;
                     }
+                    // A lit opaque lens: $selfillum through the lamps' mask, its tint of 4 taken
+                    // from gamma to linear as the game's shader does.
+                    if (alphaMode != 2u) light = lerp(light, 21.1, lampMask);
                     // The scope render target already contains the scene's lighting.
                     if ((materialFlags & 64u) == 0)
                         color.rgb *= max(light, 0.0);
@@ -5446,7 +5734,7 @@ private:
                     if (dot(plane, eyeDelta) > 0.0) plane = -plane;
                     bool model = !(useInstances == 0 || extra.z > 1.5);
                     float3 facing = model && dot(mirror.xyz, mirror.xyz) > 0.25 ? normalize(mirror.xyz) : plane;
-                    color.rgb += albedo * MovingLight(eyePosition.xyz + eyeDelta, facing, !model);
+                    color.rgb += albedo * MovingLight(eyePosition.xyz + eyeDelta, facing, model);
                 }
 )" R"(
                 // A model's material names no cubemap: it mirrors the one its model is nearest.
@@ -5542,6 +5830,13 @@ private:
                         if ((shineFlags & 2u) != 0u) glintTint *= albedo;
                         color.rgb += min(glint * ranged * mask * phongBoost * glintTint, 16.0);
                     }
+                }
+                if (any(lampMask > 0.0)) {
+                    // The glow the game adds over a lit lens: an opaque one gets the mask times
+                    // itself at 0.35, a translucent one its white glow cube through the mask at
+                    // 1.3 (gamma); both by `lampBoost`, which is stronger by day.
+                    float3 lit = SrgbToLinear(lampMask);
+                    color.rgb += alphaMode == 2u ? lit * 1.78 * lampBoost : lit * lampMask * 0.35 * lampBoost;
                 }
                 if ((materialFlags & 128u) != 0u && eyePosition.w < 0.5) clip(-1);
                 if ((materialFlags & 4) != 0) {
@@ -5666,7 +5961,7 @@ private:
         texture_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         texture_range.NumDescriptors = static_cast<UINT>(MaterialSlotCount);
         texture_range.BaseShaderRegister = 3;
-        D3D12_DESCRIPTOR_RANGE instance_ranges[3]{};
+        D3D12_DESCRIPTOR_RANGE instance_ranges[4]{};
         instance_ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         instance_ranges[0].NumDescriptors = 2;
         instance_ranges[0].BaseShaderRegister = 1;
@@ -5679,6 +5974,10 @@ private:
         instance_ranges[2].NumDescriptors = 2;
         instance_ranges[2].BaseShaderRegister = 10;
         instance_ranges[2].OffsetInDescriptorsFromTableStart = 6;
+        instance_ranges[3].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        instance_ranges[3].NumDescriptors = 1;
+        instance_ranges[3].BaseShaderRegister = 19;
+        instance_ranges[3].OffsetInDescriptorsFromTableStart = 8;
         D3D12_ROOT_PARAMETER texture_parameter{};
         texture_parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         texture_parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -5687,7 +5986,7 @@ private:
         D3D12_ROOT_PARAMETER transform_parameter{};
         transform_parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         transform_parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        transform_parameter.DescriptorTable.NumDescriptorRanges = 3;
+        transform_parameter.DescriptorTable.NumDescriptorRanges = 4;
         transform_parameter.DescriptorTable.pDescriptorRanges = instance_ranges;
         D3D12_STATIC_SAMPLER_DESC sampler{};
         sampler.Filter = D3D12_FILTER_ANISOTROPIC;
@@ -6518,6 +6817,33 @@ private:
                           "Map dynamic ambient");
             std::memset(dynamic_transform_mapped_[frame], 0, dynamic_capacity_ * sizeof(Matrix4));
             std::memset(dynamic_ambient_mapped_[frame], 0, dynamic_capacity_ * sizeof(AmbientGpu));
+            // The lamp buffer's header and the materials' siren channels (see LampGpuStride).
+            std::vector<std::array<float, 4>> lamp_table(1);
+            for (const auto& material : materials) {
+                if (material.shine.pad == 0u || material.lamp_siren_channels.empty()) continue;
+                lamp_table.resize(std::max<std::size_t>(lamp_table.size(), material.shine.pad - 1u + 1u + material.lamp_siren_channels.size()));
+                lamp_table[material.shine.pad - 1u] = {static_cast<float>(material.lamp_siren_channels.size()), 0, 0, 0};
+                for (std::size_t at = 0; at < material.lamp_siren_channels.size(); ++at) {
+                    const UINT channel = material.lamp_siren_channels[at];
+                    lamp_table[material.shine.pad + at] = {static_cast<float>(channel / 4u), static_cast<float>(channel % 4u), 0, 0};
+                }
+            }
+            lamp_table[0] = {static_cast<float>(lamp_table.size()), static_cast<float>(LampGpuStride), 0, 0};
+            lamp_header_ = static_cast<UINT>(lamp_table.size());
+            const std::size_t lamp_bytes = lamp_table.size() * sizeof(lamp_table[0]) + dynamic_capacity_ * sizeof(LampGpu);
+            dynamic_lamp_buffers_[frame] = gmod::dx12::create_buffer(
+                device_.Get(), lamp_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            check_hresult(dynamic_lamp_buffers_[frame]->Map(
+                              0, &range, reinterpret_cast<void**>(&dynamic_lamp_mapped_[frame])),
+                          "Map dynamic lamps");
+            std::memset(dynamic_lamp_mapped_[frame], 0, lamp_bytes);
+            std::memcpy(dynamic_lamp_mapped_[frame], lamp_table.data(), lamp_table.size() * sizeof(lamp_table[0]));
+            D3D12_SHADER_RESOURCE_VIEW_DESC dynamic_lamp_view = dynamic_ambient_view;
+            dynamic_lamp_view.Buffer.StructureByteStride = 4 * sizeof(float);
+            dynamic_lamp_view.Buffer.NumElements = static_cast<UINT>(lamp_bytes / (4 * sizeof(float)));
+            device_->CreateShaderResourceView(
+                dynamic_lamp_buffers_[frame].Get(), &dynamic_lamp_view,
+                texture_heap_.cpu(instance_table_slot(frame) + 8));
             device_->CreateShaderResourceView(
                 dynamic_transform_buffers_[frame].Get(), &dynamic_transform_view,
                 texture_heap_.cpu(instance_table_slot(frame) + 4));
@@ -7072,6 +7398,10 @@ private:
     bool palette_dirty_ = false;
     std::array<Matrix4*, FrameCount> dynamic_transform_mapped_{};
     std::array<AmbientGpu*, FrameCount> dynamic_ambient_mapped_{};
+    std::array<ComPtr<ID3D12Resource>, FrameCount> dynamic_lamp_buffers_;
+    // Float4s, the first lamp_header_ of them the header and siren table (see LampGpuStride).
+    std::array<std::array<float, 4>*, FrameCount> dynamic_lamp_mapped_{};
+    UINT lamp_header_ = 1;
     UINT dynamic_capacity_ = 1;
     std::vector<DynamicPose> dynamic_poses_;
     std::vector<std::size_t> dynamic_instances_;
@@ -7251,6 +7581,20 @@ public:
         ProfileScope driver_section("driver:setup");
         for (const auto& actor : actors_)
             if (actor.kind == 4 && actor.model >= 0) wearer_copies_.insert({actor.index, actor.entry, actor.model});
+        // Lens glow is the recording client's: older clients drew only the larger glows.
+        if (outfit_ && outfit_->registry.vehicle_lens_glow)
+            for (const auto& actor : actors_)
+                if (actor.kind == 2 && actor.index >= 0 && actor.lamp_regions != 0u) {
+                    car_lamp_regions_[actor.index] |= actor.lamp_regions;
+                    if (actor.lamp_sirens != 0u) car_lamp_sirens_[actor.index] |= actor.lamp_sirens;
+                }
+        if (outfit_) {
+            const auto names = siren_mask_names(outfit_->registry);
+            for (std::size_t index = 0; index < names.size() && index < MaxSirenMasks; ++index)
+                siren_mask_index_[names[index]] = static_cast<int>(index);
+        }
+        std::cout << "LENS_GLOW recorded=" << (outfit_ && outfit_->registry.vehicle_lens_glow ? 1 : 0)
+                  << " cars=" << car_lamp_regions_.size() << "\n";
         for (const auto& clip : demo_.voice) {
             max_voice_duration_ = std::max(max_voice_duration_, clip.duration);
         }
@@ -8383,6 +8727,19 @@ public:
                         {GetRValue(line.color), GetGValue(line.color), GetBValue(line.color), 255}});
                 channels.push_back(std::move(shown));
             }
+            // TeamSpeak sits in the first column the radio left free.
+            if (auto teamspeak = build_teamspeak_channel(); !teamspeak.talking.empty()) {
+                for (const float column : {0.4f, 0.6f, 0.8f, 0.2f}) {
+                    const bool taken = std::any_of(channels.begin(), channels.end(), [&](const auto& channel) {
+                        return std::fabs((channel.primary ? 0.4f : 0.6f) - column) < 0.01f;
+                    });
+                    if (taken) continue;
+                    teamspeak.across = column;
+                    break;
+                }
+                if (teamspeak.across < 0.0f) teamspeak.across = 0.8f;
+                channels.push_back(std::move(teamspeak));
+            }
             if (!channels.empty()) {
                 gmod::ui::perp::Canvas canvas(dc, width, height);
                 gmod::ui::perp::paint_radio(canvas, channels);
@@ -8529,6 +8886,64 @@ private:
             != sync->channels.end();
     }
 
+    // True when both the player and the recording player are on TeamSpeak, so the
+    // recorder hears the player wherever they are.
+    bool on_teamspeak_with_recorder(int player, float time) const {
+        const int recorder = demo_.recorder_player;
+        if (recorder < 0 || player == recorder || player < 0) return false;
+        const auto on = [&](int index) {
+            return gmod::demo::timed_int_at(demo_.players[static_cast<std::size_t>(index)].teamspeak, time, 0) > 0;
+        };
+        return on(recorder) && on(player);
+    }
+
+    // "SGT | Zovetta Aren" in the player's job colour, as the radio overlay lists talkers.
+    gmod::ui::RadioHudLine talker_line(std::size_t index) const {
+        const auto& player = demo_.players[index];
+        std::string title;
+        unsigned char rgb[3]{0, 255, 0};
+        if (outfit_) {
+            title = gmod::demo::job_title_at(outfit_->registry, player, time_);
+            gmod::demo::job_color_at(outfit_->registry, player, time_, rgb);
+        }
+        std::string who = gmod::demo::character_name_at(player, time_);
+        if (who.empty()) who = display_name(index);
+        // The server's HUD shows rank and name for emergency services.
+        const bool service = outfit_
+            && gmod::demo::timed_int_at(player.job_team, time_, outfit_->registry.team_citizen)
+                != outfit_->registry.team_citizen;
+        return {to_wide((service && !title.empty() ? title + " | " : std::string()) + who), RGB(rgb[0], rgb[1], rgb[2])};
+    }
+
+    // Who the recording player hears over TeamSpeak right now: everyone else on it who is
+    // speaking, listed like a radio channel. Empty unless the recorder is on TeamSpeak.
+    gmod::ui::perp::RadioChannel build_teamspeak_channel() const {
+        gmod::ui::perp::RadioChannel channel{L"TeamSpeak", false, false, {}};
+        const int recorder = demo_.recorder_player;
+        if (recorder < 0 || gmod::demo::timed_int_at(
+                demo_.players[static_cast<std::size_t>(recorder)].teamspeak, time_, 0) <= 0) return channel;
+        std::vector<int> speaking;
+        const auto first = std::lower_bound(
+            demo_.voice.begin(), demo_.voice.end(), time_ - max_voice_duration_,
+            [](const gmod::demo::DemoVoiceClip& clip, float value) { return clip.time < value; });
+        for (auto it = first; it != demo_.voice.end() && it->time <= time_; ++it) {
+            if (time_ >= it->time + it->duration) continue;
+            if (!on_teamspeak_with_recorder(it->player, time_)) continue;
+            if (std::find(speaking.begin(), speaking.end(), it->player) == speaking.end())
+                speaking.push_back(it->player);
+        }
+        std::sort(speaking.begin(), speaking.end());
+        // Nobody on a job can use TeamSpeak, so each line is just the name, outlined in the
+        // server's TeamSpeak chat colour.
+        for (const int index : speaking) {
+            const auto& player = demo_.players[static_cast<std::size_t>(index)];
+            std::string who = gmod::demo::character_name_at(player, time_);
+            if (who.empty()) who = display_name(static_cast<std::size_t>(index));
+            channel.talking.push_back({to_wide(who), {17, 174, 127, 255}});
+        }
+        return channel;
+    }
+
     // The NPC dialogue box: opened by perpheads_npc_used (the NPC's name comes from its Lua
     // definition) or by a perpheads_npc_notify message, which carries its own text.
     gmod::ui::DialogHudState build_dialog_state() const {
@@ -8599,21 +9014,7 @@ private:
             for (std::size_t index = 0; index < demo_.players.size(); ++index) {
                 const auto& player = demo_.players[index];
                 if (gmod::demo::timed_int_at(player.radio_channel, time_, 0) != id) continue;
-                std::string text;
-                std::string title;
-                unsigned char rgb[3]{0, 255, 0};
-                if (outfit_) {
-                    title = gmod::demo::job_title_at(outfit_->registry, player, time_);
-                    gmod::demo::job_color_at(outfit_->registry, player, time_, rgb);
-                }
-                std::string who = gmod::demo::character_name_at(player, time_);
-                if (who.empty()) who = display_name(index);
-                // The server's HUD shows rank and name for emergency services.
-                const bool service = outfit_
-                    && gmod::demo::timed_int_at(player.job_team, time_, outfit_->registry.team_citizen)
-                        != outfit_->registry.team_citizen;
-                text = (service && !title.empty() ? title + " | " : std::string()) + who;
-                channel.talking.push_back({to_wide(text), RGB(rgb[0], rgb[1], rgb[2])});
+                channel.talking.push_back(talker_line(index));
             }
             if (channel.talking.empty() && !channel.muted) continue;
             state.channels.push_back(std::move(channel));
@@ -8683,9 +9084,11 @@ private:
             float position[3];
             if (!position_of(*it, position)) continue;
             // Someone transmitting on a channel the recorder is in is heard everywhere,
-            // unless the radio is muted (then only proximity voice remains). An isolated
-            // voice is played flat too, so distance never hides it.
-            const bool flat = only >= 0 || radio;
+            // unless the radio is muted (then only proximity voice remains), and so is
+            // someone on TeamSpeak with the recorder. An isolated voice is played flat too,
+            // so distance never hides it.
+            const bool teamspeak = !it->proximity && on_teamspeak_with_recorder(it->player, it->time + 0.2f);
+            const bool flat = only >= 0 || radio || teamspeak;
             if (voice_active_.insert(id).second) {
                 audio->voice_start(id, it->file, time_ - it->time, rate, position, flat);
             } else {
@@ -9358,9 +9761,124 @@ private:
         }
         return lamps;
     }
-    // Whether the car's lamp texture comes with the masks the game lights its lenses through;
-    // without them it draws its older, larger glows.
-    bool car_has_lens_glow(const gmod::demo::DemoProp&) const { return false; }
+    // The LampRegion bits of the masks the car's lamp texture comes with, which the game lights
+    // its lenses through; 0 when it has none or the recording's client did not, and then it
+    // draws its older, larger glows.
+    UINT car_lens_regions(const gmod::demo::DemoProp& car) const {
+        if (car_lamp_regions_.empty() || demo_.props.empty() || &car < demo_.props.data()
+            || &car >= demo_.props.data() + demo_.props.size()) return 0;
+        const auto found = car_lamp_regions_.find(static_cast<int>(&car - demo_.props.data()));
+        return found == car_lamp_regions_.end() ? 0u : found->second;
+    }
+    bool car_has_lens_glow(const gmod::demo::DemoProp& car) const { return car_lens_regions(car) != 0u; }
+    // Its indicators glow through masks too (the game's HasIndicatorGlow).
+    bool car_has_indicator_glow(const gmod::demo::DemoProp& car) const {
+        return (car_lens_regions(car) & (LampIndicatorLeft | LampIndicatorRight | LampIndicator)) != 0u;
+    }
+    // The place in siren_mask_names of the mask a siren light glows through, when the car's lenses
+    // have that mask (the game's isSirenMasked); -1 when it draws its larger sprites instead.
+    int car_siren_mask(const gmod::demo::DemoProp& car, const gmod::demo::VehicleSirenDef::Light& light) const {
+        if (light.mask.empty() || car_lamp_sirens_.empty() || car_lens_regions(car) == 0u) return -1;
+        const auto index = siren_mask_index_.find(light.mask);
+        if (index == siren_mask_index_.end()) return -1;
+        const auto found = car_lamp_sirens_.find(static_cast<int>(&car - demo_.props.data()));
+        return found != car_lamp_sirens_.end() && (found->second >> index->second & 1u) != 0u ? index->second : -1;
+    }
+    // A siren's colour as its glow takes it: the weaker channels as linear shares of the peak,
+    // so a gamma colour's glow is not turned pink or cyan (GetSirenGlowColor).
+    static void siren_glow_color(const float color[3], float out[3]) {
+        const float peak = std::max({color[0], color[1], color[2], 1.0f});
+        for (int channel = 0; channel < 3; ++channel) out[channel] = peak * std::pow(color[channel] / peak, 2.2f);
+    }
+    // The pattern step a car's sirens are at (cl_vehicle_lights' drawSirens).
+    std::size_t siren_step(const gmod::demo::DemoProp& car, const gmod::demo::VehicleSirenDef& def) const {
+        const auto steps = static_cast<long long>(def.lights.front().pattern.size());
+        if (steps <= 0) return 0;
+        return static_cast<std::size_t>(
+            ((static_cast<long long>(std::floor(time_/0.055f))+car.entity*7ll)%steps+steps)%steps);
+    }
+    // What the car's lamps do to its lenses this frame (VehicleMaterials:SetLightState and
+    // SetIndicatorState), for the scene's pixel shader. Empty for a car without lens glow.
+    LampGpu car_lens_state(const gmod::demo::DemoProp& car, const gmod::demo::PropPose& pose) const {
+        LampGpu out{};
+        if (!car_has_lens_glow(car)) return out;
+        const auto def = outfit_->registry.vehicle_lights.find(gmod::demo::timed_text_at(car.vehicle_id, time_));
+        const bool known = def != outfit_->registry.vehicle_lights.end();
+        const CarLamps lamps = car_lamps(car, pose, known ? def->second.cycle : 0.4f);
+        // The levels the game's lamps settle at (head, tail, brake, reverse) at a time.
+        using gmod::demo::timed_int_at;
+        const auto targets = [&](float when, float level[4]) {
+            const bool head = timed_int_at(car.headlights, when, 0) != 0;
+            const bool engine = timed_int_at(car.engine_on, when, 0) != 0;
+            const bool foot = engine && timed_int_at(car.foot_brake, when, 0) != 0;
+            bool backing = false;
+            gmod::demo::PropPose now, before;
+            if (timed_int_at(car.hand_brake, when, 0) == 0 && gmod::demo::sample_prop(car, when, now)
+                && gmod::demo::sample_prop(car, when - 0.1f, before)) {
+                const float origin[3]{}, angles[]{now.pitch, now.yaw, now.roll};
+                const auto turn = gmod::source::model::matrix_from_source_angles(origin, angles);
+                const float speed = -((now.x - before.x) * turn[1] + (now.y - before.y) * turn[5]
+                                      + (now.z - before.z) * turn[9]) / 0.1f;
+                backing = speed > 10.0f && speed < 2000.0f;
+            }
+            const bool on = head || ((foot || backing) && engine);
+            const bool brake = on && foot, reverse = on && backing;
+            level[0] = head ? 1.0f : 0.0f;
+            level[1] = brake ? 0.85f : head ? 0.6f : 0.0f;
+            level[2] = brake ? 0.85f : 0.0f;
+            level[3] = reverse ? 0.5f : 0.0f;
+        };
+        // It fades between them at ten a second (BakeLightMasks): from where they stood a tenth
+        // of a second ago, which a full change takes, towards each moment's since.
+        targets(time_ - 0.1f, out.levels);
+        for (int tick = 1; tick <= 10; ++tick) {
+            float level[4];
+            targets(time_ - 0.1f + static_cast<float>(tick) * 0.01f, level);
+            for (int region = 0; region < 4; ++region)
+                out.levels[region] += std::clamp(level[region] - out.levels[region], -0.1f, 0.1f);
+        }
+        if (car_has_indicator_glow(car)) {
+            const bool lit = lamps.indicating && lamps.indicator_lit;
+            out.indicators[0] = lit && (lamps.hazard || lamps.side) ? 1.0f : 0.0f;
+            out.indicators[1] = lit && (lamps.hazard || !lamps.side) ? 1.0f : 0.0f;
+            out.indicators[2] = std::max(out.indicators[0], out.indicators[1]);
+        }
+        out.indicators[3] = static_cast<float>(1 | (lamps.head ? 2 : 0) | (lamps.indicating ? 4 : 0));
+        // The lens of a headlight is the script's headlight colour halfway to white.
+        const float* color = known ? def->second.head_color : nullptr;
+        for (int channel = 0; channel < 3; ++channel)
+            out.head[channel] = ((color ? color[channel] : 255.0f) + 255.0f) / 2.0f / 255.0f;
+        // Lit lamps glow four times as strong in daylight, to stand out against the lit scene.
+        out.head[3] = 4.0f - 3.0f * lens_eye_dark_;
+        // The siren lights lit at this step paint their glow colours on their masks: the left
+        // ones on "_left" masks, the right on "_right" (a light at the middle is on both), the
+        // brighter of each channel where two share one.
+        if (!car_lamp_sirens_.empty() && !car.siren_lights.empty()
+            && timed_int_at(car.siren_lights, time_, 0) != 0) {
+            const auto sirens = outfit_->registry.vehicle_sirens.find(gmod::demo::timed_text_at(car.vehicle_id, time_));
+            if (sirens != outfit_->registry.vehicle_sirens.end() && !sirens->second.lights.empty()) {
+                const std::size_t step = siren_step(car, sirens->second);
+                for (const auto& light : sirens->second.lights) {
+                    if (step >= light.pattern.size() || !light.pattern[step]) continue;
+                    const int index = car_siren_mask(car, light);
+                    if (index < 0) continue;
+                    bool left = false, right = false;
+                    for (const auto& at : light.positions) {
+                        left = left || at[0] < 1.0f;
+                        right = right || at[0] > -1.0f;
+                    }
+                    float glow[3];
+                    siren_glow_color(light.color, glow);
+                    for (int side = 0; side < 2; ++side) {
+                        if (!(side == 0 ? left : right)) continue;
+                        for (int channel = 0; channel < 3; ++channel)
+                            out.sirens[index][side][channel] = std::max(out.sirens[index][side][channel], glow[channel] / 255.0f);
+                    }
+                }
+            }
+        }
+        return out;
+    }
 
     // Emergency lamps, as cl_vehicle_lights draws them while a car's "slights" switch is on:
     // the lamps its vehicle script lists flash through their patterns, and a light bar's
@@ -9423,11 +9941,18 @@ private:
             return std::max(night, 1.0f - std::clamp(length / 0.3f, 0.0f, 1.0f));
         };
         const float eye_dark = dark_at(eye.data());
+        // How far from the eye cars' lamps light their surroundings (Graphics: Car light range).
+        const float light_range = static_cast<float>(gmod::ui::settings().car_light_range);
+        lens_eye_dark_ = eye_dark;
         const auto distance_to_eye = [&](const float at[3]) {
             return std::sqrt((at[0]-eye[0])*(at[0]-eye[0])+(at[1]-eye[1])*(at[1]-eye[1])+(at[2]-eye[2])*(at[2]-eye[2]));
         };
         // A pool of light on the street: the engine's dynamic light, with a cone when `way` is given.
         const auto pool = [&](const float at[3], const float* way, float cone, const float rgb[3], float brightness, float reach) {
+            // The game casts these only where it is dark (getDarkness over 0.1); here they fade
+            // to a third in full daylight instead, so a lit car still colours what is round it.
+            const float shade = std::clamp(dark_at(at) / 0.25f, 0.0f, 1.0f);
+            brightness *= 0.35f + 0.65f * shade * shade * (3.0f - 2.0f * shade);
             MovingLamp lamp{};
             for (int axis = 0; axis < 3; ++axis) {
                 lamp.at[axis] = at[axis];
@@ -9438,6 +9963,18 @@ private:
             lamp.cos_outer = way ? std::cos(cone * 0.0174533f) : 2.0f;
             lamp.cos_inner = way ? std::cos(cone * 0.4f * 0.0174533f) : 2.0f;
             pools.push_back(lamp);
+        };
+        // The pattern steps of the last tenth of a second and how much of it each covered (the
+        // game's getBlurredSteps): cast lights follow these, not the step of the moment, so the
+        // street is washed in a steady pulse instead of strobing. Steps are given uncounted
+        // (`each` seconds long, started `offset` steps in); `visit(step, weight)`.
+        const auto blurred_steps = [&](float each, float offset, const auto& visit) {
+            const double last = static_cast<double>(time_) / each + offset;
+            const double first = last - 0.1 / each;
+            for (long long step = static_cast<long long>(std::floor(first)); step <= static_cast<long long>(std::floor(last)); ++step) {
+                const double weight = (std::min(last, static_cast<double>(step + 1)) - std::max(first, static_cast<double>(step))) * each / 0.1;
+                if (weight > 0.0) visit(step, static_cast<float>(weight));
+            }
         };
         // A projected light, as the game's ProjectedTexture: from `at`, along the first axis of
         // `turn`, `across` and `tall` degrees wide and high.
@@ -9523,9 +10060,9 @@ private:
             if (!state.lights_on && !state.indicating) continue;
             const float origin[]{pose.x, pose.y, pose.z}, angles[]{pose.pitch, pose.yaw, pose.roll};
             const auto world = gmod::source::model::matrix_from_source_angles(origin, angles);
-            const bool in_range = distance_to_eye(origin) < 1000.0f;
-            const bool cast = in_range && dark_at(origin) > 0.1f;
-            const bool lens = car_has_lens_glow(car);
+            const bool in_range = distance_to_eye(origin) < light_range;
+            const bool cast = in_range;
+            const bool lens = car_has_lens_glow(car), lens_indicators = car_has_indicator_glow(car);
             // Where a lamp is, how far, and how the eye's line to it lies against `column` of its turn.
             const auto seen = [&](const gmod::demo::VehicleLightDef::Lamp& lamp, bool summed, int column, float sign, float at[3], float& away) {
                 place(world, lamp.at.data(), at);
@@ -9564,7 +10101,7 @@ private:
                     for (float& value : middle) value /= static_cast<float>(count);
                     const float tipped[3]{first->angles[0]+15.0f, first->angles[1]+90.0f, first->angles[2]};
                     beam(rigid_compose(world, gmod::source::model::matrix_from_source_angles(middle, tipped)),
-                         125.0f, 50.0f, 20.0f, 1000.0f, rgb, (night + 0.2f) * 2.0f);
+                         125.0f, 50.0f, 20.0f, light_range, rgb, (night + 0.2f) * 2.0f);
                 }
                 for (const auto& lamp : def.head) {
                     float at[3], away = 0.0f;
@@ -9577,7 +10114,10 @@ private:
                         const float half[3]{rgb[0]*0.5f, rgb[1]*0.5f, rgb[2]*0.5f};
                         const float size = (55.0f * eye_dark + 20.0f) * facing;
                         if (away < 4000.0f) glow(at, size, size, half, 1.0f);
-                        far_corona(at, facing, (rgb[0]+255.0f)*0.5f, (rgb[1]+255.0f)*0.5f, (rgb[2]+255.0f)*0.5f);
+                        // The corona takes the lens's colour: the script's own headlight colour
+                        // halfway to white, whatever colour the lamps were switched to.
+                        far_corona(at, facing, (def.head_color[0]+255.0f)*0.5f, (def.head_color[1]+255.0f)*0.5f,
+                                   (def.head_color[2]+255.0f)*0.5f);
                     } else if (away < 4000.0f) {
                         const float wide = (75.0f * night + 50.0f) * facing;
                         const float tall = wide * (0.5f - night * 0.25f);
@@ -9662,7 +10202,7 @@ private:
                         const float dot = seen(lamp, false, 0, 1.0f, at, away);
                         if (dot < 0.0f) continue;
                         ++car_lamps_lit;
-                        if (lens) {
+                        if (lens_indicators) {
                             far_corona(at, 1.0f, 255.0f, 105.0f, 0.0f);
                         } else if (away < 4000.0f) {
                             const float size = std::clamp((night + 0.1f) * 48.0f, 32.0f, 64.0f);
@@ -9760,19 +10300,28 @@ private:
                 || !gmod::demo::sample_prop(car, time_, pose)) continue;
             const float origin[]{pose.x, pose.y, pose.z}, angles[]{pose.pitch, pose.yaw, pose.roll};
             const auto world = gmod::source::model::matrix_from_source_angles(origin, angles);
-            const auto steps = static_cast<long long>(def->second.lights.front().pattern.size());
-            const auto step = static_cast<std::size_t>(
-                ((static_cast<long long>(std::floor(time_/0.055f))+car.entity*7ll)%steps+steps)%steps);
+            const std::size_t step = siren_step(car, def->second);
             for (const auto& light : def->second.lights) {
-                if (step >= light.pattern.size() || !light.pattern[step]) continue;
+                // A light whose lens glows through the car's own masks draws only a small glow
+                // and the far corona over it.
+                const bool masked = car_siren_mask(car, light) >= 0;
                 if (light.cast > 0 && static_cast<std::size_t>(light.cast) <= light.positions.size()
-                    && distance_to_eye(origin) < 1000.0f && dark_at(origin) > 0.1f) {
-                    // The pool the flashing lamp throws on the street, from a little above it.
-                    float at[3];
-                    place(world, light.positions[static_cast<std::size_t>(light.cast - 1)].data(), at);
-                    at[2] += 20.0f;
-                    pool(at, nullptr, 0.0f, light.color, night * 1.5f + 2.5f, 400.0f);
+                    && distance_to_eye(origin) < light_range && !light.pattern.empty()) {
+                    // The pool the flashing lamp throws on the street, from a little above it,
+                    // as lit as its pattern was over the last tenth of a second (drawSirenLight).
+                    const auto steps = static_cast<long long>(light.pattern.size());
+                    float level = 0.0f;
+                    blurred_steps(0.055f, car.entity * 7.0f, [&](long long raw, float weight) {
+                        if (light.pattern[static_cast<std::size_t>((raw % steps + steps) % steps)]) level += weight;
+                    });
+                    if (level > 0.0f) {
+                        float at[3];
+                        place(world, light.positions[static_cast<std::size_t>(light.cast - 1)].data(), at);
+                        at[2] += 20.0f;
+                        pool(at, nullptr, 0.0f, light.color, (night * 1.5f + 2.5f) * level, 400.0f);
+                    }
                 }
+                if (step >= light.pattern.size() || !light.pattern[step]) continue;
                 for (const auto& local : light.positions) {
                     float at[3];
                     place(world, local.data(), at);
@@ -9786,6 +10335,15 @@ private:
                         if (away < 1.0f) continue;
                         const float facing = (view[0]*into[0]+view[1]*into[1]+view[2]*into[2])/away;
                         if (std::acos(std::clamp(facing,-1.0f,1.0f))*57.29578f > light.cone) continue;
+                    }
+                    if (masked) {
+                        float tone[3];
+                        siren_glow_color(light.color, tone);
+                        const float size = light.size * (eye_dark + 0.4f);
+                        glow(at, size, size, tone, 0.5f);
+                        far_corona(at, 1.0f, tone[0], tone[1], tone[2]);
+                        ++lamps;
+                        continue;
                     }
                     const float wide = light.size*night+light.size*0.75f;
                     const float tall = wide*(light.squish >= 0.0f ? light.squish : 0.4f-night*0.2f);
@@ -9850,34 +10408,34 @@ private:
             };
             const int step = step_of(times[pattern], counts[pattern]);
             const int rear_step = step_of(0.045f, 8);
-            float cast_sum[2][3]{}, cast_weight[2]{};
             const auto colors = outfit_->registry.vehicle_sirens.find(gmod::demo::timed_text_at(car->vehicle_id, time_));
             const float fallback[2][3]{{20.0f,155.0f,255.0f},{247.0f,68.0f,79.0f}};
             const auto& sides = colors == outfit_->registry.vehicle_sirens.end() ? fallback : colors->second.bar_colors;
+            const float soft[3]{200.0f,200.0f,200.0f};
+            // What a cell shows at a step of the pattern: 0 nothing, 1 its side's colour, 2 white;
+            // `level` how strongly.
+            const auto shown_at = [&](const Cell& cell, int at_step, float& level) {
+                level = 1.0f;
+                if (pattern == 0) {
+                    return at_step <= 5 ? sweep(cell, at_step, true, level)
+                        : at_step <= 10 ? sweep(cell, at_step-5, false, level) : wig_wag(cell, at_step-10);
+                }
+                if (pattern == 1) {
+                    return cell.row != 1 ? (flash(at_step, cell.side == 1 ? 1 : 9, 4) ? 1 : 0)
+                        : (flash((at_step-1)%8+1, ring(cell) >= 3.0f ? 1 : 5, 2) ? 1 : 0);
+                }
+                if (pattern == 2) {
+                    if (cell.row == 1) return flash(rear_step, static_cast<int>(cell.column)%2 == 1 ? 1 : 5, 2) ? 1 : 0;
+                    if (cell.row == 0 && ring(cell) <= 2.0f && (at_step == 5 || at_step == 11)) return 2;
+                    return flash(at_step, cell.side == 1 ? 1 : 7, 2) ? 1 : 0;
+                }
+                return flash(at_step, (cell.side == 1) == (cell.row != 1) ? 1 : 5, 2) ? 1 : 0;
+            };
             for (const auto& cell : Cells) {
                 float level = 1.0f;
-                int shown = 0;
-                if (pattern == 0) {
-                    shown = step <= 5 ? sweep(cell, step, true, level)
-                        : step <= 10 ? sweep(cell, step-5, false, level) : wig_wag(cell, step-10);
-                } else if (pattern == 1) {
-                    shown = cell.row != 1 ? (flash(step, cell.side == 1 ? 1 : 9, 4) ? 1 : 0)
-                        : (flash((step-1)%8+1, ring(cell) >= 3.0f ? 1 : 5, 2) ? 1 : 0);
-                } else if (pattern == 2) {
-                    if (cell.row == 1) {
-                        shown = flash(rear_step, static_cast<int>(cell.column)%2 == 1 ? 1 : 5, 2) ? 1 : 0;
-                    } else if (cell.row == 0 && ring(cell) <= 2.0f && (step == 5 || step == 11)) shown = 2;
-                    else shown = flash(step, cell.side == 1 ? 1 : 7, 2) ? 1 : 0;
-                } else {
-                    shown = flash(step, (cell.side == 1) == (cell.row != 1) ? 1 : 5, 2) ? 1 : 0;
-                }
+                const int shown = shown_at(cell, step, level);
                 if (shown == 0) continue;
-                const float soft[3]{200.0f,200.0f,200.0f};
                 const float* rgb = shown == 2 ? soft : sides[cell.side-1];
-                if (cell.row != 1) {
-                    for (int channel = 0; channel < 3; ++channel) cast_sum[cell.side-1][channel] += rgb[channel] * level;
-                    cast_weight[cell.side-1] += level;
-                }
                 float at[3], normal[3];
                 place(*world, cell.at, at);
                 turn(*world, cell.normal, normal);
@@ -9921,18 +10479,41 @@ private:
                     glow(at, corona*4.0f, corona*4.0f, bright, core*(0.4f+0.05f*night));
                 }
             }
-            // The pools the bar throws: one from each half, in the colour its lit cells mix to.
+            // The pools the bar throws: one from each half, in the colour its lit front and end
+            // cells mix to, over the steps of the last tenth of a second (castLightBarLights).
             const float bar_at[3]{(*world)[3], (*world)[7], (*world)[11]};
-            if (distance_to_eye(bar_at) < 1000.0f && dark_at(bar_at) > 0.1f) {
+            if (distance_to_eye(bar_at) < light_range) {
+                float cast_sum[2][3]{}, cast_strength[2]{};
+                const int count = counts[pattern];
+                blurred_steps(times[pattern], car->entity * 7.0f, [&](long long raw, float weight) {
+                    const int at_step = static_cast<int>((raw % count + count) % count) + 1;
+                    float sum[2][3]{}, lit[2]{};
+                    for (const auto& cell : Cells) {
+                        if (cell.row == 1) continue;  // the rear lights the other side's colour as well
+                        float level = 1.0f;
+                        const int shown = shown_at(cell, at_step, level);
+                        if (shown == 0) continue;
+                        const float* rgb = shown == 2 ? soft : sides[cell.side-1];
+                        for (int channel = 0; channel < 3; ++channel) sum[cell.side-1][channel] += rgb[channel] * level;
+                        lit[cell.side-1] += level;
+                    }
+                    for (int half = 0; half < 2; ++half) {
+                        if (lit[half] <= 0.0f) continue;
+                        const float strength = std::min(lit[half] / 4.0f, 1.0f) * weight;
+                        for (int channel = 0; channel < 3; ++channel)
+                            cast_sum[half][channel] += sum[half][channel] / lit[half] * strength;
+                        cast_strength[half] += strength;
+                    }
+                });
                 for (int half = 0; half < 2; ++half) {
-                    if (cast_weight[half] <= 0.0f) continue;
-                    const float mixed[3]{cast_sum[half][0]/cast_weight[half], cast_sum[half][1]/cast_weight[half],
-                                         cast_sum[half][2]/cast_weight[half]};
+                    if (cast_strength[half] <= 0.0f) continue;
+                    const float mixed[3]{cast_sum[half][0]/cast_strength[half], cast_sum[half][1]/cast_strength[half],
+                                         cast_sum[half][2]/cast_strength[half]};
                     const float local[3]{half == 0 ? -14.0f : 14.0f, 0.0f, 4.0f};
                     float at[3];
                     place(*world, local, at);
                     at[2] += 20.0f;
-                    pool(at, nullptr, 0.0f, mixed, (night * 1.5f + 2.5f) * std::min(cast_weight[half] / 4.0f, 1.0f), 400.0f);
+                    pool(at, nullptr, 0.0f, mixed, (night * 1.5f + 2.5f) * cast_strength[half], 400.0f);
                 }
             }
         }
@@ -12497,9 +13078,12 @@ private:
                         [](float value, const auto& key) { return value < key.time; });
                     if (hold != holds.begin()) changed = std::max(changed, std::prev(hold)->time);
                 }
-                if (changed >= 0.0f && time_ - changed < gmod::demo::WeaponBlendSeconds) {
+                // A stance first seen as the player renders in is not a switch: it is instant.
+                const bool rendered_in = changed - appeared_at(demo_.players[index]) < RenderInGrace;
+                if (!rendered_in && changed >= 0.0f && time_ - changed < gmod::demo::WeaponBlendSeconds) {
                     input.previous_hold = stance_at(changed - 0.001f);
-                    input.hold_blend = (time_ - changed) / gmod::demo::WeaponBlendSeconds;                }
+                    input.hold_blend = (time_ - changed) / gmod::demo::WeaponBlendSeconds;
+                }
             }
             const auto* melee_attack=gmod::demo::player_attack_at(demo_.players[index],time_);
             if(held.class_name=="roleplay_fists" && melee_attack && time_-melee_attack->time<1.0f) input.hold="fist";
@@ -12547,6 +13131,22 @@ private:
             }
             renderer.set_bone_palette(index, palette_scratch_);
         }
+    }
+
+    // Players entering view network their weapon and gesture states as they appear, which
+    // would otherwise read as a fresh switch and ease in slowly. Changes within the grace
+    // after the player rendered in show at once instead.
+    static constexpr float RenderInGrace = 0.25f;
+
+    // When the player last rendered in (entered view or spawned) at or before now.
+    float appeared_at(const gmod::demo::DemoPlayer& player) const {
+        const auto after = std::upper_bound(player.presence.begin(), player.presence.end(), time_,
+            [](float value, const gmod::demo::PresenceEvent& event) { return value < event.time; });
+        for (auto it = after; it != player.presence.begin();) {
+            --it;
+            if (it->present) return it->time;
+        }
+        return player.connected_at;
     }
 
     // The act the server last started on the player (an emote), as a sequence of the
@@ -12610,7 +13210,10 @@ private:
         // HandleCustomGesture: each weight approaches its condition at 6 per second, and one
         // still fading out keeps the slot, so the first non-zero weight in this order wins.
         constexpr float Fade = 1.0f / 6.0f;
+        // Just after rendering in, the states arriving with the player show at once.
+        const bool rendering_in = time_ - appeared_at(player) < RenderInGrace + Fade;
         const auto eased = [&](const std::vector<gmod::demo::TimedInt>& keys) {
+            if (rendering_in) return gmod::demo::timed_int_at(keys, time_, 0) != 0 ? 1.0f : 0.0f;
             return gmod::demo::eased_state_at(keys, time_, Fade);
         };
         const auto index = static_cast<int>(&player - demo_.players.data());
@@ -13382,6 +13985,7 @@ private:
                             pose.ambient.color[channel + 1][3] = rgb[channel];
                         }
                         pose.ambient.color[4][3] = 1.0f;
+                        pose.lamps = car_lens_state(demo_prop, prop);
                     } else {
                         // Placed props mostly sit still: their light is only looked up again
                         // when one has been moved.
@@ -13697,6 +14301,13 @@ private:
     std::optional<gmod::source::bsp::LightStyleWeights> probe_start_styles_;
     bool day_logged_ = false;
     float day_twilight_ = 0.0f;  // 0 by day to 1 at night, as the lamps' script takes it
+    // Cars whose lenses glow through their lamps' masks: the LampRegion bits, by demo prop.
+    std::unordered_map<int, UINT> car_lamp_regions_;
+    // Which siren masks (bits by their place in siren_mask_names) each car's lenses have.
+    std::unordered_map<int, std::uint32_t> car_lamp_sirens_;
+    std::unordered_map<std::string, int> siren_mask_index_;
+    // How dark it is where the eye is, as the lamps' script takes it (last frame's).
+    float lens_eye_dark_ = 0.0f;
     bool lamps_logged_ = false;
     bool car_lamps_logged_ = false;
     std::unordered_set<std::string> unknown_lamps_logged_;
@@ -14394,6 +15005,7 @@ LoadedScene load_scene(
             inherit(parsed.additive, parsed.states_additive, parent.additive, parent.states_additive);
             inherit(parsed.no_cull, parsed.states_no_cull, parent.no_cull, parent.states_no_cull);
             if (parsed.surface_prop.empty()) parsed.surface_prop = parent.surface_prop;
+            parsed.vehicle_lights = parsed.vehicle_lights || parent.vehicle_lights;
             inherit(parsed.blend_tint_by_base_alpha, parsed.states_blend_tint_by_base_alpha,
                     parent.blend_tint_by_base_alpha, parent.states_blend_tint_by_base_alpha);
             if (!parsed.states_color2 && parent.states_color2) {
@@ -16867,6 +17479,7 @@ LoadedScene load_scene(
             job.known = known_materials.contains(material);
         }
     }
+    const auto siren_masks = siren_mask_names(outfit->registry);
     const auto resolve_material = [&](MaterialJob& job) {
         const std::string& material = *job.material;
         std::ostringstream log;
@@ -16917,6 +17530,8 @@ LoadedScene load_scene(
         if (resolved.alpha_mode == 2u && parsed.base_texture == "models/jarheads/props/bank_window/bank_window_glass") {
             resolved.material_flags |= 1024u;
         }
+        if (resolved.alpha_mode == 2u && resolved.prop_material && !parsed.no_cull)
+            resolved.material_flags |= 4096u;  // back faces culled, as the game does
         if (is_cloud_material(material)) {
             resolved.material_flags |= 512u;  // neither lit nor fogged
             log << "CLOUD_MATERIAL " << material << " alpha_mode=" << resolved.alpha_mode << "\n";
@@ -17142,6 +17757,25 @@ LoadedScene load_scene(
                 resolved.detail = static_cast<UINT>(parsed.detail_blend_mode + 1)
                     | static_cast<UINT>(std::clamp(std::lround(parsed.detail_blend_factor * 127.0f), 0l, 255l)) << 4
                     | static_cast<UINT>(std::clamp(std::lround(parsed.detail_scale * 1024.0f), 1l, 1048575l)) << 12;
+            }
+        }
+        // A car's lamp lens: the masks its lamps light through take the second texture.
+        if (resolved.prop_material && resolved.vtf2.empty() && (resolved.material_flags & 13u) == 0u
+            && !resolved.vtf.empty()) {
+            std::string name = material;
+            std::transform(name.begin(), name.end(), name.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            std::replace(name.begin(), name.end(), '\\', '/');
+            const std::string file = name.substr(name.find_last_of('/') + 1);
+            if (parsed.vehicle_lights || file == "lights" || file == "tlights") {
+                UINT regions = 0;
+                const auto made = lamp_mask_texture(name, find_file, siren_masks, regions, resolved.lamp_sirens);
+                if (!made.empty()) {
+                    resolved.vtf2 = made;
+                    resolved.lamp_regions = regions;
+                    resolved.material_flags |= 2048u;
+                    log << "LAMP_MASKS " << material << " regions=" << regions << "\n";
+                }
             }
         }
         // A map's material names its cubemap; a model's says "env_cubemap" and mirrors the one
@@ -17671,6 +18305,52 @@ LoadedScene load_scene(
         scene.cubemap_names = std::move(names);
         std::wcout << L"Reflections: " << mirrored << L" materials mirror " << scene.cubemap_names.size()
                    << L" cubemaps\n";
+    }
+    {
+        // The lamp masks each demo actor's model has, which its lamps light its lenses through.
+        std::unordered_map<std::string, UINT> lamp_materials;
+        std::unordered_map<std::string, std::uint32_t> lamp_material_sirens;
+        // Siren masks: their places in this demo's list of masks, and where each material's
+        // list of them starts in the lamp table (its first entry is the table's own header).
+        const auto siren_masks = siren_mask_names(outfit->registry);
+        UINT table = 1;
+        for (auto& material : material_textures) {
+            material.lamp_siren_channels.clear();
+            material.shine.pad = 0;
+            if ((material.material_flags & 2048u) == 0u) continue;
+            lamp_materials[material.material] |= material.lamp_regions;
+            std::uint32_t masks = 0;
+            for (const auto& channel : material.lamp_sirens) {
+                const auto bar = channel.find('|');
+                const auto found = std::find(siren_masks.begin(), siren_masks.end(), channel.substr(0, bar));
+                const UINT index = found == siren_masks.end() ? 255u : static_cast<UINT>(found - siren_masks.begin());
+                material.lamp_siren_channels.push_back(index * 4u + static_cast<UINT>(std::stoi(channel.substr(bar + 1))));
+                if (index < 32u) masks |= 1u << index;
+            }
+            if (!material.lamp_siren_channels.empty()) {
+                material.shine.pad = table + 1u;
+                table += 1u + static_cast<UINT>(material.lamp_siren_channels.size());
+            }
+            lamp_material_sirens[material.material] |= masks;
+        }
+        if (!lamp_materials.empty()) {
+            std::size_t lit = 0;
+            for (const auto& batch : prop_data.batches) {
+                const auto found = lamp_materials.find(batch.material);
+                if (found == lamp_materials.end() || batch.variant >= prop_data.variants.size()) continue;
+                const auto& variant = prop_data.variants[batch.variant];
+                for (UINT at = variant.first_instance;
+                     at < variant.first_instance + variant.instance_count && at < prop_data.instances.size(); ++at) {
+                    const UINT transform = prop_data.instances[at].transform;
+                    if ((transform & DynamicBit) == 0u || (transform & DynamicSlotMask) >= prop_data.actors.size()) continue;
+                    auto& actor = prop_data.actors[transform & DynamicSlotMask];
+                    if (actor.lamp_regions == 0u) ++lit;
+                    actor.lamp_regions |= found->second;
+                    actor.lamp_sirens |= lamp_material_sirens[batch.material];
+                }
+            }
+            std::cout << "LAMP_MASKS materials=" << lamp_materials.size() << " actors=" << lit << "\n";
+        }
     }
     scene.material_textures = std::move(material_textures);
     scene.prop_data = std::move(prop_data);

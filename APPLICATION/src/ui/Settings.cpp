@@ -141,6 +141,7 @@ void ViewerSettings::load() {
         else if (key == "antialiasing")
             antialiasing = value >= 8 ? 8 : value >= 4 ? 4 : value >= 2 ? 2 : 1;
         else if (key == "game_draw_distance") game_draw_distance = flag;
+        else if (key == "car_light_range") car_light_range = std::clamp(value, 1000, 3000);
         else if (key == "borderless") borderless = flag;
         else if (key == "chase_distance") chase_distance = std::clamp(value, min_chase_distance, max_chase_distance);
         else if (key == "volume") volume = std::clamp(value, 0, 100);
@@ -211,6 +212,7 @@ bool ViewerSettings::save() const {
            << "\nreflections=" << reflections << "\nlighting=" << lighting
            << "\nhdr=" << hdr << "\nbloom=" << bloom << "\nantialiasing=" << antialiasing
            << "\ngame_draw_distance=" << game_draw_distance
+           << "\ncar_light_range=" << car_light_range
            << "\nborderless=" << borderless << "\nchase_distance=" << chase_distance
            << "\nvolume=" << volume
            << "\ncars_volume=" << cars_volume

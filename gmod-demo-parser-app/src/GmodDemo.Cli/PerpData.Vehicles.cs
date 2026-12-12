@@ -94,6 +94,7 @@ internal static partial class PerpData
                         if l.col and l.pos and l.pattern and #l.pos > 0 and #l.pattern > 0 then
                             lights[#lights+1] = {col=l.col, pos=l.pos, pattern=l.pattern, size=l.size or 40,
                                 squish=l.sizesquish, dir=type(angle[1]) == "string" and angle[1] or nil,
+                                mask=type(l.mask) == "string" and l.mask or nil,
                                 cast=type(l.castLight) == "number" and l.castLight or nil,
                                 cone=type(angle[2]) == "number" and angle[2] or nil}
                         end
@@ -168,6 +169,10 @@ internal static partial class PerpData
             ["skins"] = skins,
             ["sirens"] = sirens.Table.Length == 0 ? new JsonArray() : Convert(sirens),
             ["lights"] = lights.Table.Length == 0 ? new JsonArray() : Convert(lights),
+            // Newer clients light lamp lenses through masks next to the lamp texture
+            // (VehicleMaterials:InitializeLightMaterials) instead of drawing larger glows.
+            ["lensGlow"] = files.Any(f => !Gluapack.IsStub(f.Text)
+                && f.Text.Contains("function VehicleMaterials:InitializeLightMaterials", StringComparison.Ordinal)),
         };
     }
 }
