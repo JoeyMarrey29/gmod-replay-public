@@ -17245,7 +17245,9 @@ LoadedScene load_scene(
         }
         for (auto& worker : pool) worker.join();
     }
-    {
+    // baked_props points into the jobs' imported meshes: map loads release them after the
+    // baked vertex light below has read them.
+    if (map_scene) {
         ProfileScope section("prop:release_jobs");
         jobs.clear();
     }
@@ -17336,6 +17338,9 @@ LoadedScene load_scene(
             }
             std::wcout << L"Baked vertex light: " << lit << L" props, " << refused << L" refused, of "
                        << baked_props.size() << L" candidates\n";
+            baked_props.clear();
+            ProfileScope section("prop:release_jobs");
+            jobs.clear();
         }
         for (auto& instance : prop_data.instances) {
             if (!instance.dynamic) {
