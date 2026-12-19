@@ -1383,7 +1383,7 @@ void MainMenu::activate_item(HWND window, int item) {
     if (item == 0) {
         choose_file(window);
     } else if (item == 1) {
-        result_.action = MenuResult::Action::FreeRoam;
+        finish_after_update_check({MenuResult::Action::FreeRoam, {}});
     } else if (item == 2) {
         refresh_assets(window);
     } else if (item == 3) {
@@ -1598,17 +1598,33 @@ bool MainMenu::poll_updates() {
     const bool deferred = update_prompt_deferred_ && !cache_open_;
     if (changed || deferred) {
         const auto status = updates_.value("status");
-        if (status == "error" || (status == "ready" && !update_prompt_dismissed_)) {
+        // Prompt as soon as an update is found, not after the download, so it is seen before a demo is opened.
+        const bool prompt = status == "error"
+            || ((status == "ready" || status == "downloading") && !update_prompt_dismissed_);
+        if (prompt && (status != prompted_status_ || deferred)) {
             update_prompt_deferred_ = cache_open_;
             if (!cache_open_) {
+                prompted_status_ = status;
+                hold_panel_ = false;
                 updates_open_ = true;
                 update_log_open_ = false;
                 selection_active_ = false;
             }
-        } else {
+        } else if (!prompt) {
             update_prompt_deferred_ = false;
+            prompted_status_.clear();
+        }
+        if (install_when_ready_) {
+            if (status == "ready" && !updates_.busy()) {
+                install_when_ready_ = false;
+                updates_.start("install");
+                close_when_install_ready_ = updates_.busy();
+            } else if (status == "error") {
+                install_when_ready_ = false;
+            }
         }
         if (close_when_install_ready_) {
+            held_result_.reset();
             if (status == "waiting") {
                 close_when_install_ready_ = false;
                 result_.action = MenuResult::Action::Quit;
@@ -1617,7 +1633,42 @@ bool MainMenu::poll_updates() {
             }
         }
     }
-    return changed || deferred;
+    bool held_changed = false;
+    if (held_result_) {
+        if (install_when_ready_ || close_when_install_ready_) {
+            held_result_.reset();
+            hold_panel_ = false;
+            held_changed = true;
+        } else if (hold_panel_) {
+            // Still only waiting for the answer; an update would have turned this into a prompt.
+            if (!updates_.checking_on_launch() || GetTickCount64() >= held_deadline_) {
+                updates_open_ = false;
+                hold_panel_ = false;
+            }
+        }
+        if (held_result_ && !updates_open_) {
+            result_ = *held_result_;
+            held_result_.reset();
+            held_changed = true;
+        }
+    }
+    return changed || deferred || held_changed;
+}
+
+// Opening a demo before the launch check answers would skip the update prompt, so wait a
+// few seconds for it. Offline or slow checks never block for longer than the deadline.
+void MainMenu::finish_after_update_check(MenuResult result) {
+    if (!updates_.checking_on_launch()) {
+        result_ = std::move(result);
+        return;
+    }
+    held_result_ = std::move(result);
+    held_deadline_ = GetTickCount64() + 4000;
+    hold_panel_ = true;
+    updates_open_ = true;
+    update_log_open_ = false;
+    selection_active_ = false;
+    update_button_ = 0;
 }
 
 void MainMenu::update_action(const std::string& action) {
@@ -1629,6 +1680,10 @@ void MainMenu::update_action(const std::string& action) {
     } else if (action == "close") {
         updates_open_ = false;
         if (updates_.value("status") == "ready") update_prompt_dismissed_ = true;
+    } else if (action == "open-held") {
+        updates_open_ = false;
+    } else if (action == "install-when-ready") {
+        install_when_ready_ = true;
     } else if (action == "install-now") {
         updates_.start("install");
         close_when_install_ready_ = updates_.busy();
@@ -1637,6 +1692,7 @@ void MainMenu::update_action(const std::string& action) {
     } else if (action == "not-now") {
         updates_open_ = false;
         update_prompt_dismissed_ = true;
+        install_when_ready_ = false;
     } else if (action == "browser") {
         const auto result = reinterpret_cast<INT_PTR>(
             ShellExecuteW(nullptr, L"open", L"https://github.com/login/device", nullptr, nullptr, SW_SHOWNORMAL));
@@ -1736,20 +1792,33 @@ void MainMenu::draw_updates(HDC dc, int width, int height) {
         button({x + 220, y + 250, right - 146, y + 287}, L"Update on app close",
                "install-later", !working);
         button({right - 130, y + 250, right - 24, y + 287}, L"Not now", "not-now", true);
+    } else if (status == "downloading") {
+        button({x + 24, y + 250, x + 286, y + 287},
+               install_when_ready_ ? L"Installing after download..." : L"Update now",
+               "install-when-ready", !install_when_ready_);
+        text({x + 300, y + 250, right - 146, y + 287}, L"Downloading in the background",
+             RGB(143, 165, 195), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        button({right - 130, y + 250, right - 24, y + 287}, L"Not now", "not-now", true);
     } else {
         button({x + 24, y + 250, x + 206, y + 287}, L"Check for updates", "check",
                !working && (gmod::edition::is_public || linked));
-        text({x + 225, y + 250, right - 24, y + 287},
-             working ? L"Working in the background..." : L"Updates install only with your approval.",
-             RGB(143, 165, 195), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        if (hold_panel_) {
+            button({x + 220, y + 250, x + 400, y + 287}, L"Open now", "open-held", true);
+        } else {
+            text({x + 225, y + 250, right - 24, y + 287},
+                 working ? L"Working in the background..." : L"Updates install only with your approval.",
+                 RGB(143, 165, 195), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
     }
     const bool linking = !gmod::edition::is_public &&
         (status == "linking" || (working && !updates_.value("code").empty()));
     fill({x + 24, y + 304, right - 24, bottom - 72}, RGB(13, 22, 36));
     SelectObject(dc, header);
     const wchar_t* status_title = status == "error" ? L"Update needs attention" :
-        status == "ready" ? L"Update ready" : status == "uptodate" ? L"You're up to date" :
+        status == "ready" ? L"Update ready" : status == "downloading" ? L"Update available" :
+        status == "uptodate" ? L"You're up to date" :
         status == "waiting" ? L"Waiting for you to close the viewer" :
+        hold_panel_ ? L"Checking for updates first" :
         linking ? L"Link your GitHub account" : working ? L"Update service" : L"Update status";
     text({x + 42, y + 318, right - 42, y + 346}, status_title,
          status == "error" ? RGB(255, 163, 145) : RGB(116, 189, 255), DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1788,8 +1857,7 @@ void MainMenu::activate_row(int row) {
         toggle(node);
         return;
     }
-    result_.action = MenuResult::Action::OpenDemo;
-    result_.demo = node.path;
+    finish_after_update_check({MenuResult::Action::OpenDemo, node.path});
 }
 
 void MainMenu::detect_folder() {
@@ -1860,8 +1928,7 @@ void MainMenu::choose_file(HWND window) {
     if (is_folder(folder_)) dialog.lpstrInitialDir = initial_text.c_str();
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
     if (GetOpenFileNameW(&dialog)) {
-        result_.action = MenuResult::Action::OpenDemo;
-        result_.demo = file;
+        finish_after_update_check({MenuResult::Action::OpenDemo, file});
     }
 }
 

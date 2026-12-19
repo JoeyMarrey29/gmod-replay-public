@@ -196,8 +196,28 @@ $helpersWork = & {
             Assert ((Read-ReplayToken) -eq 'fixture-refreshed-token') 'An expired access token must be refreshed before update requests.'
             Assert ($apiTokens.Contains('fixture-refreshed-token')) 'Update requests must use the refreshed access token.'
             Assert ($received.Count -eq 1) 'Manual checking must download the installer once.'
+            $stale = Join-Path $fixture 'GModReplay-Setup-0.1.9-test.20261020-win-x64.exe'
+            [IO.File]::WriteAllBytes($stale, [byte[]](9))
             Invoke-ReplayUpdates 'check'
             Assert ($received.Count -eq 1) 'Verified cached installers must be reused.'
+            Assert (!(Test-Path $stale)) 'Installers for other releases must be removed.'
+            Assert (Test-Path (Join-Path $fixture 'GModReplay-Setup-0.1.11-test.20261021-win-x64.exe')) 'The current update installer must be kept.'
+            Assert (Test-Path $binary) 'Files that are not installers must be left alone.'
+            $oldStatus = Join-Path $fixture 'ui-4242.status'
+            $recentStatus = Join-Path $fixture 'ui-4343.status'
+            foreach ($file in @($oldStatus, $recentStatus)) { [IO.File]::WriteAllText($file, 'status=idle') }
+            (Get-Item $oldStatus).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-3)
+            $releaseFile = Join-Path $fixture 'release.json'
+            $releaseText = Get-Content -LiteralPath $releaseFile -Raw
+            $releaseText.Replace('0.1.10-test.20261021', '0.1.11-test.20261021') | Set-Content -LiteralPath $releaseFile
+            Invoke-ReplayUpdates 'check'
+            $upToDate = Get-Content $StatusFile -Raw
+            Assert ($upToDate -match 'status=uptodate' -and $upToDate -match 'Removed%201%20old%20update%20installer%20') 'Being up to date must remove the installed update and say so.'
+            Assert (!(Test-Path (Join-Path $fixture 'GModReplay-Setup-0.1.11-test.20261021-win-x64.exe'))) 'Installed updates must not stay cached.'
+            Assert (!(Test-Path $oldStatus) -and (Test-Path $recentStatus)) 'Only day-old status files from earlier launches may be removed.'
+            Invoke-ReplayUpdates 'check'
+            Assert ((Get-Content $StatusFile -Raw) -notmatch 'Removed') 'Nothing to clean must add no message.'
+            $releaseText | Set-Content -LiteralPath $releaseFile
             Assert-Throws { Invoke-ReplayUpdates 'install' } 'Installation without viewer approval must be rejected.'
             Assert ((Get-Content $StatusFile -Raw) -match 'status=error') 'Installer rejection must be shown in-app.'
             & {
@@ -305,7 +325,7 @@ $helpersWork = & {
         $digest = (Get-FileHash $binary -Algorithm SHA256).Hash.ToLowerInvariant()
         function Invoke-GitHubJson([string]$Url, [string]$Token = '', [hashtable]$Form = $null) {
             Assert (!$Token -and $null -eq $Form) 'The public edition must never sign in or send credentials.'
-            Assert ($Url -eq 'https://api.github.com/repos/JoeyMarrey29/gmod-replay-public/releases?per_page=100') 'The public edition must only read public releases.'
+            Assert ($Url -eq 'https://api.github.com/repos/JoeyMarrey29/gmod-replay-public/releases?per_page=30') 'The public edition must only read public releases.'
             return [pscustomobject]@{ tag_name = 'v0.1.11-test.20261021'; draft = $false; prerelease = $true
                 assets = @([pscustomobject]@{ name = 'GModReplay-Public-Setup-0.1.11-test.20261021-win-x64.exe'
                     url = 'https://api.github.com/repos/JoeyMarrey29/gmod-replay-public/releases/assets/123'

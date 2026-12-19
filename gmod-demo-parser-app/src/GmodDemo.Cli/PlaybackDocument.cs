@@ -236,6 +236,15 @@ public sealed class PlaybackDocument
                     break;
                 }
 
+                case GlassEvent glass when InWindow(glass.T, fromTick, toTick):
+                    objects.Add(new ObjectRow { T = glass.T, Type = "glass", Entity = glass.E, Glass = glass.Glass });
+                    break;
+                case RopeEvent rope when InWindow(rope.T, fromTick, toTick):
+                    objects.Add(new ObjectRow { T = rope.T, Type = "rope", Entity = rope.E, Rope = rope.Rope });
+                    break;
+                case BeamEvent beam when InWindow(beam.T, fromTick, toTick):
+                    objects.Add(new ObjectRow { T = beam.T, Type = "beam", Entity = beam.E, Beam = beam.Beam });
+                    break;
                 case VisibilityEvent visibility when InWindow(visibility.T,fromTick,toTick):
                     objects.Add(new ObjectRow {
                         T=visibility.T,Type="visibility",Entity=visibility.E,Hidden=visibility.Hidden
@@ -718,6 +727,96 @@ public sealed class PlaybackDocument
             writer.WriteBoolean("deleted", true);
         }
 
+        if (row.Rope is { } ropeChange)
+        {
+            var rope = ropeChange.Rope;
+            WriteRopeEnd(writer, "start", rope.StartHandle, rope.StartOffset, rope.StartAttachment, rope.StartBone,
+                ropeChange.StartPos);
+            WriteRopeEnd(writer, "end", rope.EndHandle, rope.EndOffset, rope.EndAttachment, rope.EndBone,
+                ropeChange.EndPos);
+            if (ropeChange.Origin is { } ropeOrigin)
+            {
+                writer.WriteNumber("x", ropeOrigin.X);
+                writer.WriteNumber("y", ropeOrigin.Y);
+                writer.WriteNumber("z", ropeOrigin.Z);
+            }
+
+            writer.WriteNumber("slack", rope.Slack);
+            writer.WriteNumber("length", rope.Length);
+            writer.WriteNumber("width", rope.Width);
+            writer.WriteNumber("segments", rope.Segments);
+            writer.WriteNumber("subdiv", rope.Subdiv);
+            writer.WriteNumber("textureScale", rope.TextureScale);
+            writer.WriteNumber("ropeFlags", rope.Flags);
+            writer.WriteNumber("locked", rope.LockedPoints);
+            if (rope.Color != -1)
+            {
+                writer.WriteNumber("color", rope.Color);
+            }
+
+            if (_precache.MaterialPath(rope.MaterialIndex) is { Length: > 0 } ropeMaterial)
+            {
+                writer.WriteString("material", ropeMaterial);
+            }
+        }
+
+        if (row.Beam is { } beamChange)
+        {
+            var beam = beamChange.Beam;
+            writer.WriteNumber("owner", beamChange.Owner);
+            writer.WriteNumber("target", EntityIdentity.DecodeHandle(beam.TargetHandle) ?? -1);
+            writer.WriteBoolean("on", beam.On);
+            writer.WriteNumber("bone", beam.PhysBone);
+            writer.WriteNumber("holdX", beam.HoldPos.X);
+            writer.WriteNumber("holdY", beam.HoldPos.Y);
+            writer.WriteNumber("holdZ", beam.HoldPos.Z);
+            if (beamChange.TargetPos is { } held)
+            {
+                writer.WriteNumber("x", held.X);
+                writer.WriteNumber("y", held.Y);
+                writer.WriteNumber("z", held.Z);
+            }
+
+            if (beamChange.Color is { } color)
+            {
+                writer.WriteNumber("colorR", color.X);
+                writer.WriteNumber("colorG", color.Y);
+                writer.WriteNumber("colorB", color.Z);
+            }
+        }
+
+        if (row.Glass is { } glass)
+        {
+            writer.WriteBoolean("broken", glass.Broken);
+            // The standing panels as 64 hex digits, panel 0 the lowest bit of the first pair.
+            Span<char> panels = stackalloc char[64];
+            for (var b = 0; b < 32; b++)
+            {
+                var value = (byte)(glass.Panels[b >> 3] >> ((b & 7) * 8));
+                panels[b * 2] = "0123456789abcdef"[value >> 4];
+                panels[(b * 2) + 1] = "0123456789abcdef"[value & 15];
+            }
+
+            writer.WriteString("panels", panels);
+            writer.WriteNumber("wide", glass.Wide);
+            writer.WriteNumber("high", glass.High);
+            writer.WriteNumber("panelWidth", glass.PanelWidth);
+            writer.WriteNumber("panelHeight", glass.PanelHeight);
+            if (glass.Corner is { } corner)
+            {
+                writer.WriteNumber("cornerX", corner.X);
+                writer.WriteNumber("cornerY", corner.Y);
+                writer.WriteNumber("cornerZ", corner.Z);
+            }
+
+            if (glass.Normal is { } normal)
+            {
+                writer.WriteNumber("normalX", normal.X);
+                writer.WriteNumber("normalY", normal.Y);
+                writer.WriteNumber("normalZ", normal.Z);
+            }
+        }
+
         if (row.GameId is { } gameId)
         {
             writer.WriteNumber("id", gameId);
@@ -756,6 +855,33 @@ public sealed class PlaybackDocument
         }
 
         writer.WriteEndObject();
+    }
+
+    // One end of a rope: the entity it hangs from (-1 for none, 0 the world), the offset,
+    // attachment and bone on it, and where it was in the world when that was known.
+    private static void WriteRopeEnd(Utf8JsonWriter writer, string name, long handle, Vec3 offset,
+        int attachment, int bone, Vec3? at)
+    {
+        writer.WriteNumber(name, EntityIdentity.DecodeHandle(handle) ?? -1);
+        writer.WriteNumber(name + "OffsetX", offset.X);
+        writer.WriteNumber(name + "OffsetY", offset.Y);
+        writer.WriteNumber(name + "OffsetZ", offset.Z);
+        if (attachment != 0)
+        {
+            writer.WriteNumber(name + "Attachment", attachment);
+        }
+
+        if (bone != 0)
+        {
+            writer.WriteNumber(name + "Bone", bone);
+        }
+
+        if (at is { } point)
+        {
+            writer.WriteNumber(name + "X", point.X);
+            writer.WriteNumber(name + "Y", point.Y);
+            writer.WriteNumber(name + "Z", point.Z);
+        }
     }
 
     private double Time(int tick) => _tickRate > 0 ? tick / _tickRate : 0;
@@ -1066,6 +1192,12 @@ public sealed class PlaybackDocument
         public bool Hidden { get; set; }
 
         public bool Deleted { get; set; }
+
+        public EntityGlassChange? Glass { get; set; }
+
+        public EntityRopeChange? Rope { get; set; }
+
+        public EntityBeamChange? Beam { get; set; }
 
         public bool IsVehicle { get; set; }
 

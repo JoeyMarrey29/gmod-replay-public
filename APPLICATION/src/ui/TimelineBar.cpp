@@ -12,13 +12,20 @@ constexpr wchar_t ClassName[] = L"GmodReplayTimelineBar";
 constexpr int Margin = 16;
 constexpr int TrackTop = 22;
 constexpr int TrackBottom = 44;
-constexpr int ButtonTop = 48;
+// Event lanes, one under another below the seek track.
+constexpr int LaneTop = 48;
+constexpr int LaneHeight = 6;
+constexpr int LaneGap = 4;
+constexpr int LaneCount = 2;
+constexpr int LanesBottom = LaneTop + LaneCount * LaneHeight + (LaneCount - 1) * LaneGap;
+constexpr int ButtonTop = 68;
 constexpr int ButtonHeight = 34;
 constexpr int ButtonWidth = 46;
 constexpr int ButtonGap = 6;
 constexpr int ChipGap = 4;
 constexpr int NoHit = -1;
 constexpr int TrackHit = 10;
+constexpr int LaneHit = 11;
 constexpr int ChipBase = 100;
 constexpr int EspHit = 200;
 constexpr int EspButtonWidth = 148;
@@ -37,6 +44,14 @@ constexpr COLORREF PlayedColor = RGB(232, 62, 62);
 constexpr COLORREF Hover = RGB(52, 57, 70);
 constexpr COLORREF Text = RGB(236, 238, 244);
 constexpr COLORREF MutedText = RGB(150, 156, 172);
+constexpr COLORREF LaneColor = RGB(34, 38, 48);
+
+int lane_top(int lane) { return LaneTop + lane * (LaneHeight + LaneGap); }
+
+COLORREF blend(COLORREF a, COLORREF b, float t) {
+    const auto mix = [t](int x, int y) { return static_cast<BYTE>(std::lround(x + (y - x) * t)); };
+    return RGB(mix(GetRValue(a), GetRValue(b)), mix(GetGValue(a), GetGValue(b)), mix(GetBValue(a), GetBValue(b)));
+}
 
 std::wstring clock_text(float seconds) {
     const int total = static_cast<int>(std::max(seconds, 0.0f));
@@ -276,6 +291,41 @@ float TimelineBar::time_at(int x) const {
     return fraction * state_.duration;
 }
 
+void TimelineBar::set_lanes(std::vector<TimelineLane> lanes) {
+    lanes_ = std::move(lanes);
+    dirty_ = true;
+    if (visible_) InvalidateRect(window_, nullptr, FALSE);
+}
+
+std::pair<int, int> TimelineBar::mark_at(int x, int y) const {
+    if (state_.duration <= 0.0f) return {-1, -1};
+    RECT client{};
+    GetClientRect(window_, &client);
+    const auto lay = layout(client.right - client.left);
+    const float span = static_cast<float>(std::max<LONG>(lay.track.right - lay.track.left, 1));
+    const auto pixel = [&](float time) -> int {
+        return static_cast<int>(lay.track.left) + static_cast<int>(std::lround(std::clamp(time / state_.duration, 0.0f, 1.0f) * span));
+    };
+    for (int lane = 0; lane < static_cast<int>(lanes_.size()) && lane < LaneCount; ++lane) {
+        const int top = lane_top(lane);
+        if (y < top - 2 || y >= top + LaneHeight + 2) continue;
+        // The nearest mark within a few pixels; of overlapping ones, the latest (drawn on top).
+        int best = -1, best_distance = 4;
+        const auto& marks = lanes_[lane].marks;
+        for (int index = 0; index < static_cast<int>(marks.size()); ++index) {
+            const int left = pixel(marks[index].start);
+            const int right = std::max(pixel(std::max(marks[index].end, marks[index].start)), left + 2);
+            const int distance = x < left ? left - x : x > right ? x - right : 0;
+            if (distance < best_distance || (distance == best_distance && best >= 0)) {
+                best = index;
+                best_distance = distance;
+            }
+        }
+        return {best < 0 ? -1 : lane, best};
+    }
+    return {-1, -1};
+}
+
 void TimelineBar::mouse_move(int x, int y) {
     hover_x_ = x;
     hover_y_ = y;
@@ -298,6 +348,9 @@ int hit_test(const RECT& track, const RECT* buttons, const RECT& esp, const RECT
     if (y >= TrackTop - 2 && y < TrackBottom && x >= track.left - 8 && x < track.right + 8) {
         return TrackHit;
     }
+    if (y >= TrackBottom && y < LanesBottom + 2 && x >= track.left - 8 && x < track.right + 8) {
+        return LaneHit;
+    }
     for (int index = 0; index < ButtonCount; ++index) {
         if (inside(buttons[index], x, y)) return index;
     }
@@ -317,7 +370,11 @@ void TimelineBar::mouse_down(int x, int y) {
     GetClientRect(window_, &client);
     const auto lay = layout(client.right - client.left);
     const int hit = hit_test(lay.track, lay.buttons, lay.esp, lay.crosshair, lay.view, lay.chips, x, y);
-    if (hit == TrackHit) {
+    const auto [mark_lane, mark] = hit == LaneHit ? mark_at(x, y) : std::pair{-1, -1};
+    if (mark >= 0) {
+        // A couple of seconds early, to see what led up to it.
+        if (actions_.seek) actions_.seek(std::max(lanes_[mark_lane].marks[mark].start - 2.0f, 0.0f));
+    } else if (hit == TrackHit || hit == LaneHit) {
         scrubbing_ = true;
         if (actions_.scrub) actions_.scrub(true);
         if (actions_.seek) actions_.seek(time_at(x));
@@ -417,7 +474,9 @@ void TimelineBar::draw(HDC dc, int width) {
     const auto lay = layout(width);
     const int hit = hover_x_ >= 0
         ? hit_test(lay.track, lay.buttons, lay.esp, lay.crosshair, lay.view, lay.chips, hover_x_, hover_y_) : NoHit;
-    const bool track_active = scrubbing_ || hit == TrackHit;
+    const auto [hover_lane, hover_mark] = hit == LaneHit && !scrubbing_
+        ? mark_at(hover_x_, hover_y_) : std::pair{-1, -1};
+    const bool track_active = scrubbing_ || hit == TrackHit || (hit == LaneHit && hover_mark < 0);
 
     // Seek track.
     const int center = (TrackTop + TrackBottom) / 2 + 2;
@@ -434,8 +493,68 @@ void TimelineBar::draw(HDC dc, int width) {
     }
     disc(dc, thumb_x, center, track_active ? 8 : 6, PlayedColor);
 
+    // Event lanes: a dark strip each, spans in their colour (dimmed while not yet solid) and
+    // instants as ticks standing out of the strip.
+    const float span = static_cast<float>(std::max<LONG>(lay.track.right - lay.track.left, 1));
+    const auto pixel = [&](float time) -> int {
+        return static_cast<int>(lay.track.left) + static_cast<int>(std::lround(
+            (state_.duration > 0.0f ? std::clamp(time / state_.duration, 0.0f, 1.0f) : 0.0f) * span));
+    };
+    for (int lane = 0; lane < LaneCount; ++lane) {
+        const int top = lane_top(lane);
+        RECT strip{lay.track.left, top, lay.track.right, top + LaneHeight};
+        fill(dc, strip, LaneColor);
+        if (lane >= static_cast<int>(lanes_.size()) || state_.duration <= 0.0f) continue;
+        const auto& marks = lanes_[lane].marks;
+        for (int index = 0; index < static_cast<int>(marks.size()); ++index) {
+            const auto& mark = marks[index];
+            const bool hovered = lane == hover_lane && index == hover_mark;
+            const COLORREF color = hovered ? blend(mark.color, RGB(255, 255, 255), 0.45f) : mark.color;
+            const int left = pixel(mark.start);
+            if (mark.end <= mark.start) {
+                RECT tick{left - 1, top - 2, left + 2, top + LaneHeight + 2};
+                fill(dc, tick, color);
+                continue;
+            }
+            const int right = std::max(pixel(mark.end), left + 2);
+            const int solid = mark.solid_from < 0.0f ? left
+                : mark.solid_from >= mark.end ? right : std::clamp(pixel(mark.solid_from), left, right);
+            if (solid > left) {
+                RECT dim{left, top, solid, top + LaneHeight};
+                fill(dc, dim, blend(color, LaneColor, 0.6f));
+            }
+            if (right > solid) {
+                RECT full{solid, top, right, top + LaneHeight};
+                fill(dc, full, color);
+            }
+            // Where it began stands out even under later, overlapping spans.
+            RECT begin{left, top - 2, left + 2, top + LaneHeight + 2};
+            fill(dc, begin, color);
+        }
+    }
+
+    // Hover over a mark: what it is and when.
+    if (hover_mark >= 0) {
+        const auto& mark = lanes_[hover_lane].marks[hover_mark];
+        std::wstring label = lanes_[hover_lane].name + L"  " + clock_text(mark.start);
+        if (mark.end > mark.start) label += L"\u2013" + clock_text(mark.end);
+        label += L"   " + mark.label;
+        SelectObject(dc, small_font_);
+        SIZE extent{};
+        GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()), &extent);
+        const int half = std::min<int>(extent.cx / 2 + 10, width / 2 - Margin);
+        const int px = std::clamp(hover_x_, static_cast<int>(lay.track.left), static_cast<int>(lay.track.right));
+        RECT box{px - half, 2, px + half, 20};
+        const int shift = std::max<int>(0, Margin - box.left)
+            - std::max<int>(0, box.right - (width - Margin));
+        OffsetRect(&box, shift, 0);
+        rounded(dc, box, 6, Hover);
+        RECT inner{box.left + 8, box.top, box.right - 8, box.bottom};
+        text_in(dc, label, inner, DT_CENTER | DT_VCENTER, Text);
+    }
+
     // Hover preview: the time under the cursor.
-    if (track_active && state_.duration > 0.0f) {
+    if (track_active && hover_mark < 0 && state_.duration > 0.0f) {
         const int px = std::clamp(hover_x_, static_cast<int>(lay.track.left),
                                   static_cast<int>(lay.track.right));
         std::wstring label = clock_text(time_at(px));

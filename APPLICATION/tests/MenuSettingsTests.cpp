@@ -247,6 +247,46 @@ int main(int argc, char** argv) {
             click(window,200,106);
             require(settings.names, "Names toggle could not be restored.");
             menu.set_visible(false);
+            menu.set_visible(true);
+            // Controls: sliders and rebindable keys.
+            using gmod::ui::KeyAction;
+            require(settings.keys_for(KeyAction::Forward)[0] == 'W'
+                && settings.keys_for(KeyAction::Down)[0] == VK_CONTROL && settings.keys_for(KeyAction::Down)[1] == 'C',
+                "Key defaults are incorrect.");
+            click(window, 200, 350); // Controls submenu.
+            capture("controls-page.bmp");
+            {
+                RECT controls_rect{};
+                GetClientRect(window, &controls_rect);
+                require(controls_rect.bottom <= 644, "Controls menu exceeds a 660px client area.");
+            }
+            click(window, 40, 127); // Mouse sensitivity -.
+            require(settings.mouse_sensitivity == 90, "Mouse sensitivity button failed.");
+            click(window, 210, 250); // Move forward, first key.
+            require(menu.capturing_key() && settings.capturing_key, "Clicking a key box must wait for a key.");
+            capture("controls-waiting.bmp");
+            menu.capture_key('K');
+            require(!menu.capturing_key() && !settings.capturing_key, "A key must end the wait.");
+            require(settings.keys_for(KeyAction::Forward)[0] == 'K', "Key was not bound.");
+            click(window, 210, 250);
+            menu.capture_key(VK_ESCAPE);
+            require(settings.keys_for(KeyAction::Forward)[0] == 'K', "Escape must cancel without changing the key.");
+            click(window, 290, 250); // Move forward, second key.
+            menu.capture_key(VK_XBUTTON1);
+            capture("controls.bmp");
+            restored.load();
+            require(restored.keys_for(KeyAction::Forward)[0] == 'K' && restored.keys_for(KeyAction::Forward)[1] == VK_XBUTTON1
+                && restored.mouse_sensitivity == 90, "Controls did not persist.");
+            click(window, 290, 250);
+            menu.capture_key(VK_DELETE);
+            require(settings.keys_for(KeyAction::Forward)[1] == 0, "Delete must clear a key.");
+            require(gmod::ui::key_name(VK_ADD) == L"Num +" && gmod::ui::key_name(0) == L"-"
+                && gmod::ui::key_name('K') == L"K", "Key names are wrong.");
+            click(window, 300, 500); // Reset keys to defaults.
+            require(settings.keys == gmod::ui::default_key_bindings(), "Reset did not restore the default keys.");
+            click(window, 210, 250);
+            menu.set_visible(false);
+            require(!settings.capturing_key, "Closing the menu must stop waiting for a key.");
         }
         DestroyWindow(owner);
         std::filesystem::remove(root / "GModReplay" / "settings.ini");

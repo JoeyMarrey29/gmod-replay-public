@@ -167,6 +167,9 @@ struct PerpheadsRegistry {
     std::unordered_map<std::string, SwepInfo> swep_info;
     // GunSounds registration index (ph_bullet_sound) -> the sound (sh_gun_sounds.lua).
     std::unordered_map<int, GunSoundEntry> gun_sounds;
+    // sound.Add scripts by lower-case name ("ak47_magout", "dry_rifle"): what view model
+    // animation events play (sound_scripts.json).
+    std::unordered_map<std::string, GunSoundEntry> sound_scripts;
     std::unordered_map<int, WeaponAttachmentDef> weapon_attachments;
     std::unordered_map<std::string, VehiclePlateDef> vehicle_plates;
     std::unordered_map<std::string, PlateSkinDef> plate_skins;

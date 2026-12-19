@@ -75,9 +75,9 @@ internal static partial class Program
 
     private static int RunDataTables(string[] args)
     {
-        if (args.Length != 1)
+        if (args.Length is < 1 or > 2)
         {
-            return Fail("datatables requires a file path.");
+            return Fail("datatables requires a file path, optionally followed by a server class name.");
         }
 
         DataTableSet? tables = null;
@@ -130,6 +130,24 @@ internal static partial class Program
             foreach (var prop in baseEntity.Props.Take(20))
             {
                 Console.WriteLine($"  {Term.Muted(prop.Type.ToString().PadRight(10))}  {prop.Name}");
+            }
+        }
+
+        if (args.Length == 2)
+        {
+            var named = tables.Classes.FirstOrDefault(c => c.Name == args[1]);
+            if (named is null)
+            {
+                Console.WriteLine(Term.Warn($"  no server class named {args[1]}"));
+            }
+            else
+            {
+                Term.Heading($"{named.Name} ({named.DataTableName})");
+                foreach (var prop in named.Flattened)
+                {
+                    Console.WriteLine(
+                        $"  {Term.Muted(prop.Index.ToString().PadLeft(4))}  {Term.Muted(prop.Prop.Type.ToString().PadRight(10))}  {prop.Table}.{prop.Name}  {Term.Muted($"bits={prop.Prop.Bits}")}");
+                }
             }
         }
 

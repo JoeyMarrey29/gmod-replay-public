@@ -69,7 +69,8 @@ public sealed partial class PerpheadsMessageDecoder
 
     /// <summary>Radio and NPC messages: a flat record per event (see WriteUiEvents).</summary>
     private sealed record UiEvent(
-        int Tick, string Kind, int Id, int Entity, string? Text, string? Text2, int[] List, int[] List2);
+        int Tick, string Kind, int Id, int Entity, string? Text, string? Text2, int[] List, int[] List2,
+        string? Text3 = null);
 
     private readonly List<UiEvent> _uiEvents = [];
     private readonly List<PerpheadsSoundPlay> _soundPlays = [];
@@ -454,6 +455,84 @@ public sealed partial class PerpheadsMessageDecoder
                     var bits = new Bits(body);
                     var text = bits.String();
                     _uiEvents.Add(new UiEvent(tick, "notify", (int)bits.UInt(4), 0, text, null, [], []));
+                    break;
+                }
+                // Dispatch incidents (cl_dispatcher_emergency.lua), sent to the dispatcher and
+                // emergency services. setdata: id (16), caller, message, location, position,
+                // hours (8), minutes (8), status (8); sync adds the assigned units and the name.
+                case "perpheads_emergency_setdata":
+                case "perpheads_emergency_sync":
+                {
+                    var bits = new Bits(body);
+                    var id = (int)bits.UInt(16);
+                    var caller = bits.String();
+                    var message = bits.String();
+                    var location = bits.String();
+                    _uiEvents.Add(new UiEvent(tick, "emergency", id, 0, caller, message, [], [], location));
+                    if (name == "perpheads_emergency_sync")
+                    {
+                        bits.Vector();
+                        bits.UInt(8);
+                        bits.UInt(8);
+                        bits.UInt(8);
+                        for (var i = bits.UInt(8); i > 0; i--) bits.UInt(16);
+                        var title = bits.String();
+                        if (title.Length > 0)
+                            _uiEvents.Add(new UiEvent(tick, "emergencyName", id, 0, title, null, [], []));
+                    }
+
+                    break;
+                }
+                case "perpheads_emergency_setname":
+                {
+                    var bits = new Bits(body);
+                    var id = (int)bits.UInt(16);
+                    _uiEvents.Add(new UiEvent(tick, "emergencyName", id, 0, bits.String(), null, [], []));
+                    break;
+                }
+                case "perpheads_emergency_editmessage":
+                {
+                    var bits = new Bits(body);
+                    var id = (int)bits.UInt(16);
+                    _uiEvents.Add(new UiEvent(tick, "emergencyMessage", id, 0, bits.String(), null, [], []));
+                    break;
+                }
+                case "perpheads_emergency_close":
+                case "perpheads_emergency_delete":
+                    _uiEvents.Add(new UiEvent(tick, "emergencyClose", (int)new Bits(body).UInt(16), 0, null, null, [], []));
+                    break;
+                case "perpheads_emergency_clear":
+                    _uiEvents.Add(new UiEvent(tick, "emergencyClear", 0, 0, null, null, [], []));
+                    break;
+                // The player who pressed a panic button (entity, 16).
+                case "perpheads_dispatcher_panic":
+                    _uiEvents.Add(new UiEvent(tick, "dispatchPanic", 0, (int)new Bits(body).UInt(16), null, null, [], []));
+                    break;
+                // A 911 call or alarm to emergency services: message, zone, entity (16), and
+                // whether an officer created it (a trailing bool older servers leave out).
+                case "phone_emergency_broadcast":
+                {
+                    var bits = new Bits(body);
+                    var message = bits.String();
+                    var zone = bits.String();
+                    var entity = (int)bits.UInt(16);
+                    var byOfficer = bits.Remaining > 0 && bits.Bool();
+                    _uiEvents.Add(new UiEvent(tick, "emergencyBroadcast", byOfficer ? 1 : 0, entity, message, zone, [], []));
+                    break;
+                }
+                // cl_phone.lua: calling, connected and hung-up calls, as caller and callee entities
+                // (16 each), sent to the two players and those near them; a call adds a fake caller ID.
+                case "perpheads_phonesystem_call":
+                case "perpheads_phonesystem_connect":
+                case "perpheads_phonesystem_drop":
+                {
+                    var bits = new Bits(body);
+                    var from = (int)bits.UInt(16);
+                    var to = (int)bits.UInt(16);
+                    var kind = name == "perpheads_phonesystem_call" ? "phoneCall"
+                        : name == "perpheads_phonesystem_connect" ? "phoneConnect" : "phoneDrop";
+                    var callerId = kind == "phoneCall" && bits.Remaining >= 8 ? bits.String() : null;
+                    _uiEvents.Add(new UiEvent(tick, kind, to, from, string.IsNullOrEmpty(callerId) ? null : callerId, null, [], []));
                     break;
                 }
                 default:
@@ -889,6 +968,11 @@ public sealed partial class PerpheadsMessageDecoder
             if (item.Text2 is not null)
             {
                 writer.WriteString("text2", item.Text2);
+            }
+
+            if (item.Text3 is not null)
+            {
+                writer.WriteString("text3", item.Text3);
             }
 
             if (item.Kind == "radioSync")

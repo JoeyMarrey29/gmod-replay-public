@@ -1,5 +1,6 @@
 #pragma once
 
+#include "source/model/Flex.h"
 #include "source/model/VvdReader.h"
 
 #include <array>
@@ -40,6 +41,10 @@ struct StaticPropMeshResult {
     // vertex, and how many colours such a file holds for the model.
     std::vector<std::uint32_t> baked_index;
     std::size_t baked_count = 0;
+    // Facial flexes of a skinned mesh (see ModelFlexes): vertex i moves by the deltas
+    // flex_deltas[flex_first[i] .. flex_first[i + 1]). Both are empty when nothing flexes.
+    std::vector<std::uint32_t> flex_first;
+    std::vector<FlexVertexDelta> flex_deltas;
 };
 
 // Which model each bodygroup shows. `body` is the engine's packed entity body

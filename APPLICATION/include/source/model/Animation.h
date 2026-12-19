@@ -92,6 +92,21 @@ public:
     }
     std::size_t sequence_count() const noexcept { return sequences_.size(); }
     const std::string& sequence_name(int sequence) const { return sequences_.at(static_cast<std::size_t>(sequence)).name; }
+
+    // An animation event (QC "event"): at `cycle` (0..1) of its sequence the engine runs
+    // `event` with `options`, e.g. 5004 (CL_EVENT_SOUND) "Weapon_AK47.MagIn". New-style
+    // events carry their name ("AE_CL_PLAYSOUND") instead of a number.
+    struct Event {
+        float cycle = 0.0f;
+        int event = 0;
+        std::string name;
+        std::string options;
+    };
+    const std::vector<Event>& events(int sequence) const {
+        static const std::vector<Event> none;
+        if (sequence < 0 || static_cast<std::size_t>(sequence) >= sequences_.size()) return none;
+        return sequences_[static_cast<std::size_t>(sequence)].events;
+    }
     // One line about a sequence for diagnostics: flags, weighted bones, layers, IK use.
     std::string describe_sequence(int sequence) const;
     // Whether the sequence's animation carries IK rules (a hand locked to the head, say).
@@ -173,6 +188,7 @@ private:
         std::vector<int> anims;
         std::vector<float> weights;  // per bone; empty = all ones
         std::vector<AutoLayer> layers;
+        std::vector<Event> events;
     };
     struct PoseParameter {
         std::string name;

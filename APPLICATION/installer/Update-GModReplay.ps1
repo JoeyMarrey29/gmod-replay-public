@@ -230,7 +230,7 @@ function Update-ReplayAccess([string]$Token) {
     return $true
 }
 
-function Receive-ReplayInstaller([object]$Asset, [string]$Token, [string]$Destination) {
+function Receive-ReplayInstaller([object]$Asset, [string]$Token, [string]$Destination, [string]$Release = '') {
     $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $Asset.Url)
     $request.Headers.Accept.ParseAdd('application/octet-stream')
     if ($Token) { $request.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Token) }
@@ -257,12 +257,21 @@ function Receive-ReplayInstaller([object]$Asset, [string]$Token, [string]$Destin
         if (!$response.IsSuccessStatusCode) { throw "Installer download failed: HTTP $([int]$response.StatusCode)." }
         $inputStream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
         $stream = [IO.File]::Create($Destination)
-        $buffer = New-Object byte[] 65536
+        $buffer = New-Object byte[] 1048576
         [long]$total = 0
+        $reported = -1
+        $clock = [Diagnostics.Stopwatch]::StartNew()
         while (($count = $inputStream.ReadAsync($buffer,0,$buffer.Length,$deadline.Token).GetAwaiter().GetResult()) -gt 0) {
             $total += $count
             if ($total -gt $Asset.Size) { throw 'Download exceeds the expected installer size.' }
             $stream.Write($buffer,0,$count)
+            # The menu shows the update prompt during the download, so keep its percentage moving.
+            $percent = [int][Math]::Floor(100.0 * $total / $Asset.Size)
+            if ($percent -ne $reported -and ($clock.ElapsedMilliseconds -ge 250 -or $percent -eq 100)) {
+                $reported = $percent
+                $clock.Restart()
+                Write-UiStatus 'downloading' "Downloading $Release... $percent%" @{ release = $Release; progress = $percent }
+            }
         }
     } finally {
         if ($null -ne $stream) { $stream.Dispose() }
@@ -270,6 +279,37 @@ function Receive-ReplayInstaller([object]$Asset, [string]$Token, [string]$Destin
         $request.Dispose()
         $deadline.Dispose()
     }
+}
+
+# Installers are kept only until they are installed or replaced; before 0.6.7 every release
+# stayed in the updates folder (about 30 MB each). Each viewer launch also left a small status
+# file behind. Returns a sentence for the panel when installers were removed.
+function Remove-StaleInstallers([string]$Keep = '') {
+    [long]$freed = 0
+    $removed = 0
+    $cutoff = [DateTime]::UtcNow.AddDays(-1)
+    foreach ($file in @(Get-ChildItem -LiteralPath $state -File -ErrorAction SilentlyContinue)) {
+        $installer = $file.Name -cmatch '^GModReplay(-Public)?-Setup-.+-win-x64\.exe(\.part)?$'
+        $oldStatus = $file.Name -cmatch '^ui-[0-9]+\.status(\.tmp|\.cancel)?$' -and
+            $file.LastWriteTimeUtc -lt $cutoff -and !($StatusFile -and $file.FullName -ieq $StatusFile)
+        if (!$installer -and !$oldStatus) { continue }
+        if ($Keep -and $file.FullName -ieq $Keep) { continue }
+        try {
+            $size = $file.Length
+            Remove-Item -LiteralPath $file.FullName -Force
+            if ($installer) {
+                $freed += $size
+                ++$removed
+                Write-UpdateLog "Removed old installer $($file.Name)."
+            }
+        } catch {
+            Write-UpdateLog "Could not remove $($file.Name): $($_.Exception.Message)"
+        }
+    }
+    if ($removed -eq 0) { return '' }
+    $amount = if ($freed -ge 1GB) { '{0:N1} GB' -f ($freed / 1GB) } else { '{0:N0} MB' -f [Math]::Ceiling($freed / 1MB) }
+    $noun = if ($removed -eq 1) { 'installer' } else { 'installers' }
+    return " Removed $removed old update $noun ($amount freed)."
 }
 
 function Invoke-ReplayUpdates([string]$RequestedOperation = $Operation) {
@@ -397,17 +437,18 @@ function Invoke-ReplayUpdates([string]$RequestedOperation = $Operation) {
             return
         }
         Write-UiStatus 'checking' 'Checking GitHub Releases for a newer version...'
-        $releases = @(Invoke-GitHubJson ("https://api.github.com/repos/$($config.repository)/releases?per_page=100") $token)
+        $releases = @(Invoke-GitHubJson ("https://api.github.com/repos/$($config.repository)/releases?per_page=30") $token)
         $update = Find-ReplayUpdate $releases $config.version
         if ($null -eq $update) {
             Write-UpdateLog "No newer eligible release than $($config.version)."
-            Write-UiStatus 'uptodate' "You are up to date ($($config.version))."
+            $cleaned = Remove-StaleInstallers
+            Write-UiStatus 'uptodate' "You are up to date ($($config.version)).$cleaned"
             return
         }
         $asset = Get-ReplayInstaller $update $config.repository $(if ($public) { 'GModReplay-Public-Setup' } else { 'GModReplay-Setup' })
         $download = Join-Path $state $asset.Name
         $partial = $download + '.part'
-        Write-UiStatus 'downloading' "Downloading and verifying $($update.tag_name)..." @{ release = $update.tag_name }
+        Write-UiStatus 'downloading' "Update $($update.tag_name) found. Preparing download..." @{ release = $update.tag_name }
         $cached = $false
         if (Test-Path -LiteralPath $download) {
             $cached = (Get-Item -LiteralPath $download).Length -eq $asset.Size -and
@@ -416,7 +457,8 @@ function Invoke-ReplayUpdates([string]$RequestedOperation = $Operation) {
         }
         if (!$cached) {
             try {
-                Receive-ReplayInstaller $asset $token $partial
+                Receive-ReplayInstaller $asset $token $partial $update.tag_name
+                Write-UiStatus 'downloading' "Verifying $($update.tag_name)..." @{ release = $update.tag_name; progress = 100 }
                 Test-ReplayInstaller $partial $asset
                 Move-Item -LiteralPath $partial -Destination $download -Force
             } finally {
@@ -424,6 +466,7 @@ function Invoke-ReplayUpdates([string]$RequestedOperation = $Operation) {
             }
         }
         Write-UpdateLog "Downloaded and SHA256-verified $($asset.Name)."
+        $null = Remove-StaleInstallers $download
         if ($Operation -ne 'install') {
             Write-UiStatus 'ready' "Update $($update.tag_name) is downloaded and verified. Install when ready; your settings and cached content will be kept." @{
                 release = $update.tag_name

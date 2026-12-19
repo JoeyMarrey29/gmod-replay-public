@@ -132,14 +132,15 @@ int main(int argc,char** argv) try {
         require(render(960,540,0,bar)==blank,"Closed Tab controls appeared in capture");
         timeline.set_visible(true);
         const auto controls = render(960,540,1,bar);
-        require(std::count(controls.begin()+960*(540-88),controls.end(),0xff181210u)>1000,
+        require(std::count(controls.begin()+960*(540-gmod::ui::TimelineBar::Height),controls.end(),0xff181210u)>1000,
                 "Tab playback bar missing from raw GPU frame");
         ShowWindow(owner,SW_SHOWNOACTIVATE);
         timeline.update({90,120,false,false,1,L"Other Steam Player",3600});
         const HWND bar_window=FindWindowW(L"GmodReplayTimelineBar",nullptr);
         require(bar_window!=nullptr,"Playback bar window missing");
-        SendMessageW(bar_window,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(576,65));
-        SendMessageW(bar_window,WM_LBUTTONUP,0,MAKELPARAM(576,65));
+        // The ESP selector, in the button row under the seek track and its event lanes.
+        SendMessageW(bar_window,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(576,85));
+        SendMessageW(bar_window,WM_LBUTTONUP,0,MAKELPARAM(576,85));
         require(esp_mode==1,"Playback bar ESP selector did not cycle to Outline");
         timeline.update({90,120,false,false,1,L"Other Steam Player",3600});
         const auto outline = render(960,540,2,bar);

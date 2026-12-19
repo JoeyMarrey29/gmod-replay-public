@@ -101,6 +101,18 @@ public sealed record DoorEvent(int T, int Entity, Vec3? Origin, int? DoorState, 
 public sealed record VisibilityEvent(int T, int Entity, bool Hidden)
     : GameEvent(T, "visibility", null, Entity);
 
+/// <summary>A func_breakable_surf breaking, or panels of it falling out (see EntityGlassChange).</summary>
+public sealed record GlassEvent(int T, EntityGlassChange Glass)
+    : GameEvent(T, "glass", null, Glass.Entity);
+
+/// <summary>A rope entering or changing (see EntityRopeChange).</summary>
+public sealed record RopeEvent(int T, EntityRopeChange Rope)
+    : GameEvent(T, "rope", null, Rope.Entity);
+
+/// <summary>A physgun beam switching on or off, or taking hold of something (see EntityBeamChange).</summary>
+public sealed record BeamEvent(int T, EntityBeamChange Beam)
+    : GameEvent(T, "beam", null, Beam.Entity);
+
 public sealed record SourceGameEvent(
     int T,
     int Id,
@@ -1339,6 +1351,15 @@ public sealed class EventCollector
                     break;
                 case EntityVisibilityChange visibility:
                     target.Add(new VisibilityEvent(visibility.Tick,visibility.Entity,visibility.Hidden));
+                    break;
+                case EntityGlassChange glass:
+                    target.Add(new GlassEvent(glass.Tick, glass));
+                    break;
+                case EntityRopeChange rope:
+                    target.Add(new RopeEvent(rope.Tick, rope));
+                    break;
+                case EntityBeamChange beam:
+                    target.Add(new BeamEvent(beam.Tick, beam));
                     break;
             }
         }

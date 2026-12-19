@@ -105,6 +105,7 @@ void Updates::start(const std::string& operation) {
         }
         CloseHandle(process.hThread);
         process_ = process.hProcess;
+        operation_ = operation;
         last_status_.clear();
         status_["status"] = "working";
         status_["message"] = operation == "link" ? "Requesting a GitHub sign-in code..." :

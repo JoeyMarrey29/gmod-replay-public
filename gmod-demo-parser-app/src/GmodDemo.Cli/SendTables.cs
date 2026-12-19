@@ -64,7 +64,10 @@ public sealed record ServerClassDef(int ClassId, string Name, string DataTableNa
 public sealed record FlattenedProp(int Index, string Table, string Name, SendPropDef Prop, SendPropDef? ArrayElement)
 {
     /// <summary>Which of the properties the entity world follows this is, if any.</summary>
-    public PropKind Kind { get; } = PropKinds.Of(Name);
+    public PropKind Kind { get; } = PropKinds.Of(Table, Name);
+
+    /// <summary>The panel an <c>m_RawPanelBitVec</c> element is for, or -1.</summary>
+    public int GlassPanel { get; } = Table == "m_RawPanelBitVec" && int.TryParse(Name, out var panel) ? panel : -1;
 
     /// <summary>What a weapon's update of this property is logged as, if anything.</summary>
     public WeaponPropTag WeaponTag { get; } = PropKinds.WeaponTagOf(Table, Name);
@@ -111,6 +114,13 @@ public enum PropKind : byte
     ScriptName, OwnerEntity, Owner, ActiveWeapon, Vehicle, Player, DoorState, Effects, MoveParent,
     CreationId, MapCreatedId, CreationTime, ModelScale, RealClassName,
     GmodString0, GmodString1, GmodString2, GmodString3, TickBase,
+    // func_breakable_surf (DT_BreakableSurface): its panel grid and which panels still stand.
+    GlassBroken, GlassPanel, GlassWide, GlassHigh, GlassPanelWidth, GlassPanelHeight, GlassNormal, GlassCorner,
+    // A rope (DT_RopeKeyframe) and a physgun beam (DT_PhysBeam): every property of each is one
+    // kind, told apart by name, as the kind mask has few bits left.
+    Rope, Beam,
+    // DT_GMOD_Player.m_WeaponColor: the colour of the player's physgun beam.
+    WeaponColor,
 }
 
 public static class PropKinds
@@ -159,6 +169,26 @@ public static class PropKinds
             || !int.TryParse(name.AsSpan(open + 1, close - open - 1).Trim(), out var bone)
             ? null : bone;
     }
+
+    public static PropKind Of(string table, string name) => table switch
+    {
+        "m_RawPanelBitVec" => PropKind.GlassPanel,
+        "DT_BreakableSurface" => name switch
+        {
+            "m_bIsBroken" => PropKind.GlassBroken,
+            "m_nNumWide" => PropKind.GlassWide,
+            "m_nNumHigh" => PropKind.GlassHigh,
+            "m_flPanelWidth" => PropKind.GlassPanelWidth,
+            "m_flPanelHeight" => PropKind.GlassPanelHeight,
+            "m_vNormal" => PropKind.GlassNormal,
+            "m_vCorner" => PropKind.GlassCorner,
+            _ => PropKind.Other,
+        },
+        "DT_RopeKeyframe" => name is "m_vecOrigin" or "moveparent" or "m_iParentAttachment" ? Of(name) : PropKind.Rope,
+        "DT_PhysBeam" => PropKind.Beam,
+        "DT_GMOD_Player" when name == "m_WeaponColor" => PropKind.WeaponColor,
+        _ => Of(name),
+    };
 
     public static PropKind Of(string name) => name switch
     {
@@ -296,7 +326,7 @@ public sealed class ServerClass
         var writers = new int[64];
         foreach (var prop in Flattened)
         {
-            if (prop.Kind != PropKind.Other)
+            if (prop.Kind is not (PropKind.Other or PropKind.GlassPanel or PropKind.Rope or PropKind.Beam))
             {
                 writers[KindGroup(prop.Kind)]++;
             }
@@ -319,7 +349,7 @@ public sealed class ServerClass
         var seen = new HashSet<PropKind>();
         foreach (var prop in Flattened)
         {
-            if (prop.Kind != PropKind.Other && !seen.Add(prop.Kind))
+            if (prop.Kind is not (PropKind.Other or PropKind.GlassPanel or PropKind.Rope or PropKind.Beam) && !seen.Add(prop.Kind))
             {
                 return false;
             }

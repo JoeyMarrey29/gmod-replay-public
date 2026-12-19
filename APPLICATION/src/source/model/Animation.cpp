@@ -353,6 +353,31 @@ AnimationModel::AnimationModel(const std::filesystem::path& mdl, const std::file
                     sequence.layers.push_back(entry);
                 }
             }
+            // mstudioevent_t: cycle, event, type, options[64], szeventindex (80 bytes).
+            const auto event_count = bytes.get<std::int32_t>(base + 24);
+            const auto event_offset = bytes.get<std::int32_t>(base + 28);
+            if (event_count > 0 && event_count <= 256 && event_offset > 0) try {
+                for (int item = 0; item < event_count; ++item) {
+                    const auto at = base + static_cast<std::size_t>(event_offset) + static_cast<std::size_t>(item) * 80;
+                    Event entry;
+                    entry.cycle = bytes.get<float>(at);
+                    entry.event = bytes.get<std::int32_t>(at + 4);
+                    const auto type = bytes.get<std::int32_t>(at + 8);
+                    for (std::size_t c = 0; c < 64; ++c) {
+                        const char ch = static_cast<char>(bytes.get<std::uint8_t>(at + 12 + c));
+                        if (ch == '\0') break;
+                        entry.options.push_back(ch);
+                    }
+                    if ((type & 0x400) != 0) {
+                        if (const auto name_offset = bytes.get<std::int32_t>(at + 76); name_offset > 0) {
+                            entry.name = read_name(bytes, at + static_cast<std::size_t>(name_offset));
+                        }
+                    }
+                    sequence.events.push_back(std::move(entry));
+                }
+            } catch (const std::exception&) {
+                sequence.events.clear();
+            }
             if (const auto weight_offset = bytes.get<std::int32_t>(base + 156); weight_offset > 0) {
                 std::vector<float> weights;
                 for (std::size_t bone = 0; bone < bones_.size(); ++bone) {

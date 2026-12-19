@@ -233,11 +233,21 @@ template<class A> void fields(A& a, DemoProp& v) {
       v.vehicle_id, v.registration, v.plate_skin, v.owner, v.flashbang,
       v.light_bar, v.engine_attachment, v.siren_lights, v.siren, v.siren_loud,
       v.headlights, v.headlight_colors, v.foot_brake, v.hand_brake, v.hazard, v.indicating,
-      v.indicator_side, v.engine_on, v.lamp_on, v.lamp_colors, v.render_colors);
+      v.indicator_side, v.engine_on, v.lamp_on, v.lamp_colors, v.render_colors, v.glass_grid, v.glass);
 }
 template<class A> void fields(A& a, DemoDoor& v) { a(v.entity, v.has_origin, v.origin, v.keys, v.yaws, v.hidden); }
+template<class A> void fields(A& a, RopeKey& v) {
+    a(v.time, v.gone, v.start, v.end, v.start_offset, v.end_offset, v.has_start_pos, v.has_end_pos, v.start_pos,
+      v.end_pos, v.has_origin, v.origin, v.slack, v.length, v.width, v.texture_scale, v.segments, v.subdiv, v.flags, v.color,
+      v.material);
+}
+template<class A> void fields(A& a, DemoRope& v) { a(v.entity, v.keys); }
+template<class A> void fields(A& a, BeamKey& v) {
+    a(v.time, v.gone, v.on, v.owner, v.target, v.bone, v.hold, v.has_pos, v.pos, v.has_color, v.color);
+}
+template<class A> void fields(A& a, DemoBeam& v) { a(v.entity, v.keys); }
 template<class A> void fields(A& a, DemoEffect& v) {
-    a(v.time, v.kind, v.name, v.origin, v.start, v.normal, v.entity, v.scale, v.material);
+    a(v.time, v.kind, v.name, v.origin, v.start, v.normal, v.entity, v.scale, v.material, v.force, v.width, v.height, v.color);
 }
 template<class A> void fields(A& a, DemoClothingEvent& v) {
     a(v.time, v.name, v.entity, v.entry, v.model_index, v.model_path, v.skin, v.visible);
@@ -263,6 +273,9 @@ template<class A> void fields(A& a, DemoData::LightSwitch& v) { a(v.time,v.style
 template<class A> void fields(A& a, DemoData::InventoryEvent& v) { a(v.time, v.inventory, v.op, v.values); }
 template<class A> void fields(A& a, DemoData::InventoryHolder& v) { a(v.time, v.inventory, v.entity); }
 template<class A> void fields(A& a, DemoData::ProgressBar& v) { a(v.time, v.duration, v.title, v.cancellable); }
+template<class A> void fields(A& a, DemoData::DispatchIncident& v) { a(v.id, v.start, v.end, v.caller, v.message, v.location, v.name); }
+template<class A> void fields(A& a, DemoData::DispatchAlert& v) { a(v.time, v.entity, v.panic, v.message, v.zone); }
+template<class A> void fields(A& a, DemoData::PhoneCall& v) { a(v.start, v.connected, v.end, v.caller, v.callee, v.caller_id); }
 template<class A> void fields(A& a, DemoData::TableAttachments& v) { a(v.time, v.entity, v.side, v.attached); }
 template<class A> void fields(A& a, DemoData::PlanterKey& v) { a(v.time, v.entity, v.slot, v.what, v.value); }
 template<class A> void fields(A& a, DemoLogLine& v) { a(v.time, v.kind, v.category, v.entity, v.text, v.sender); }
@@ -274,10 +287,11 @@ template<class A> void fields(A& a, DemoData& v) {
     // path comes from the opened recording, voice_store from the extracted voice payload.
     a(v.perp_data, v.perp_data_note, v.gun_sounds, v.map_name, v.client_name, v.recorder_player,
       v.recorder_camera, v.tick_rate, v.duration, v.models, v.model_paths_by_index, v.players,
-      v.props, v.recorded_map_entities, v.doors, v.effects, v.clothing, v.weapon_view_models, v.voice, v.clothing_records,
+      v.props, v.recorded_map_entities, v.doors, v.ropes, v.beams, v.effects, v.clothing, v.weapon_view_models, v.voice, v.clothing_records,
       v.weapons, v.class_holds, v.ragdolls, v.radio_sync, v.cloud_cover, v.high_clouds, v.day_clock, v.radio_channel_names, v.npc_uses,
       v.npc_notices, v.npc_gui, v.log, v.sounds, v.view_model, v.light_switches, v.fires,
-      v.inventory_events, v.recorder_inventory, v.recorder_storage, v.inventory_holders, v.planter_keys, v.progress_bars, v.table_attachments);
+      v.inventory_events, v.recorder_inventory, v.recorder_storage, v.inventory_holders, v.planter_keys, v.progress_bars, v.table_attachments,
+      v.dispatch_incidents, v.dispatch_alerts, v.phone_calls);
 }
 
 struct RemoveTemporary {

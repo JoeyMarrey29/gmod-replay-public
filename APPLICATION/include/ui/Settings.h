@@ -1,8 +1,31 @@
 #pragma once
 
+#include <array>
 #include <string>
 
 namespace gmod::ui {
+
+// Everything the keyboard (or an extra mouse button) does in a replay that can be rebound on
+// the Controls settings page. Esc, F1, the console key and Ctrl+C stay fixed.
+enum class KeyAction : int {
+    Forward, Back, Left, Right, Up, Down, FlyFaster, SpeedUp, SpeedDown,
+    FreeView, Person, PlayPause, Playback, PlayerList,
+    Inventory, Storage, RadioMute, Mute, CopyPosition, Borderless,
+    Count
+};
+constexpr int KeyActionCount = static_cast<int>(KeyAction::Count);
+// Two keys per action (0 = none), so an action can have a second key such as the keypad's +.
+using KeyBindings = std::array<std::array<int, 2>, KeyActionCount>;
+
+struct KeyActionInfo {
+    const char* id;          // settings.ini name: key_<id>=<first>,<second>
+    const wchar_t* label;    // shown on the Controls page
+    std::array<int, 2> keys; // the default virtual-key codes
+};
+const KeyActionInfo& key_action_info(KeyAction action);
+KeyBindings default_key_bindings();
+// A key's name as printed on the keyboard ("W", "Space", "Num +", "Mouse 4"); "-" for none.
+std::wstring key_name(int virtual_key);
 
 // One choice for everything the viewer writes over the picture. Analytic shows all there is
 // to know, Cinematic nothing, Perp what a player of the server sees; Custom is any other mix.
@@ -81,6 +104,12 @@ struct ViewerSettings {
     int chase_distance = 220;         // third-person camera distance (mouse wheel)
     static constexpr int min_chase_distance = 40;
     static constexpr int max_chase_distance = 1000;
+    int free_speed = 100;             // free view flying speed, percent of normal (mouse wheel)
+    static constexpr int min_free_speed = 10;
+    static constexpr int max_free_speed = 1000;
+    int mouse_sensitivity = 100;      // mouse look speed, percent of normal
+    static constexpr int min_mouse_sensitivity = 10;
+    static constexpr int max_mouse_sensitivity = 300;
     bool borderless = false;          // windowed borderless: captionless window covering the monitor (F11)
     int volume = 100;                 // 0..100
     int cars_volume = 100;
@@ -97,6 +126,16 @@ struct ViewerSettings {
     static constexpr int max_demo_cache_gb = 100;
     int demo_cache_gb = 25;           // disk budget in GiB; least-recently-used recordings are evicted first
     std::wstring demo_folder;         // folder the demo browser shows; empty = find Garry's Mod
+    KeyBindings keys = default_key_bindings();
+    // Not saved: true while the Controls page waits for a key to bind, so that key does
+    // nothing else.
+    bool capturing_key = false;
+
+    const std::array<int, 2>& keys_for(KeyAction action) const { return keys[static_cast<int>(action)]; }
+    // Whether any key bound to the action is held down now.
+    bool key_held(KeyAction action) const;
+    // The action's keys for help text: "W", "Ctrl / C", or "Unbound".
+    std::wstring keys_text(KeyAction action) const;
 
     void load();
     bool save() const;

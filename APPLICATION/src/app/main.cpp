@@ -60,6 +60,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cfloat>
 #include <charconv>
 #include <cctype>
@@ -117,8 +118,11 @@ bool g_dragging = false;
 POINT g_drag_last{};
 float g_drag_dx = 0.0f;
 float g_drag_dy = 0.0f;
-// Mouse wheel notches (120 each) not yet applied to the third-person camera distance.
+// Mouse wheel notches (120 each) not yet applied to the third-person camera distance, or in
+// free view to the flying speed.
 int g_chase_wheel = 0;
+// GetTickCount() when the free view speed last changed, for the brief on-screen note; 0 = never.
+DWORD g_free_speed_changed = 0;
 gmod::ui::PlayerListPanel* g_player_list = nullptr;
 // The developer console (opened with the key left of 1). While it is open it receives the
 // keyboard, and the viewer's own key shortcuts stand down.
@@ -264,6 +268,9 @@ void capture_program_output(const std::filesystem::path& log_path) {
 // Screenshot runs for automated checks: no console, no window and no overlay is ever shown,
 // so they never appear over whatever is on screen.
 bool g_headless = false;
+// Screenshot runs (--face-camera with --follow-name): the chase camera looks at the followed
+// player's face from just in front of it, for checking faces.
+bool g_face_camera = false;
 // Hidden runs: time this many frames of the captured view and report the average.
 int g_measure_frames = 0;
 // Off (--no-prop-culling) to compare a picture with every map prop in the view drawn.
@@ -1036,6 +1043,9 @@ constexpr UINT DynamicSlotMask = 0x000FFFFFu;
 constexpr UINT PaletteShift = 20;
 constexpr UINT PaletteMask = 0x7FFu;
 constexpr UINT MaxPaletteBones = 128;
+// Facial flex slots per palette: two weights each (a flex's own and its stereo pair's), kept
+// after all the palettes' bones in the same buffer.
+constexpr UINT MaxFlexSlots = 256;
 
 struct PropInstance {
     float center[3]{};
@@ -1127,6 +1137,8 @@ struct OutfitData {
     // the server networks (same structure as a view model asset).
     struct ChestAttachment { int bone=-1;std::array<float,12> bind{}; };
     std::unordered_map<int,ChestAttachment> chest_attachments;
+    // Player model index (demo model table) -> its facial flexes, for models that have any.
+    std::unordered_map<int, std::shared_ptr<const gmod::source::model::ModelFlexes>> faces;
     // Weapon class -> the model it shows in a player's hands (normalized path).
     std::unordered_map<std::string,std::string> weapon_world_models;
     std::vector<ViewModelAsset> vehicle_assets;
@@ -1172,6 +1184,20 @@ struct ActorBinding {
     // And which of siren_mask_names its siren masks light, as bits.
     std::uint32_t lamp_sirens = 0;
     bool initial_hidden = false;
+    // Brushes: the material most of it is drawn with.
+    std::string brush_material;
+    // Breakable panes: what the brush is drawn with once it breaks (its material's
+    // $crackmaterial), and its faces in its material, in its own space, which give the texture
+    // and lightmap coordinates of any point on it, as IBrushSurface's ComputeTextureCoordinate
+    // and ComputeLightmapCoordinate do (a lightmap coordinate under zero where it has none).
+    struct GlassFace {
+        float corners[3][3]{};
+        float uv[3][2]{};
+        float lightmap[3][2]{};
+        float normal[3]{};  // out of the face
+    };
+    std::string crack_material;
+    std::vector<GlassFace> glass_faces;
     float origin[3]{};
     float angles[3]{};
     // Brush actors: the middle of the brush in its own space. Its light is looked up there,
@@ -1220,6 +1246,11 @@ struct PropRenderData {
     std::vector<ActorBinding> actors;
     // Packed bone ids/weights per entry of `vertices` (see StaticPropMeshVertex).
     std::vector<std::array<std::uint32_t, 2>> skin;
+    // Facial flex records, uploaded after `skin` in the same buffer. A flexed vertex's blend
+    // is minus how far from the buffer's end its record starts: the record is a header
+    // {count, 0} and four entries a delta ({position.xy}, {position.z, slot | side << 16},
+    // {normal.xy}, {normal.z, 0}, as float bits).
+    std::vector<std::array<std::uint32_t, 2>> flex;
     // Player bone palettes: this many players, MaxPaletteBones matrices each.
     std::size_t palette_players = 0;
     std::size_t map_vertices = 0;
@@ -1243,6 +1274,76 @@ struct LampGpu {
 // how many float4s each takes), each lamp material's siren channels (their count, then each as
 // its mask and side), and then a LampGpu per demo-actor slot.
 constexpr UINT LampGpuStride = sizeof(LampGpu) / (4 * sizeof(float));
+// A broken pane (func_breakable_surf) marks its slot's lamp state with this value of the state
+// flags (indicators[3]): C_BreakableSurface no longer draws its brush, only the pieces left of
+// it (see add_broken_glass), so the shader leaves the brush out.
+constexpr float GlassLampState = 8.0f;
+
+// Source's right and up vectors for `angles` (pitch, yaw, roll in degrees), as AngleVectors.
+inline void source_angle_vectors(const float angles[3], float forward[3], float right[3], float up[3]) {
+    constexpr float Radians = 3.14159265358979f / 180.0f;
+    const float sp = std::sin(angles[0]*Radians), cp = std::cos(angles[0]*Radians);
+    const float sy = std::sin(angles[1]*Radians), cy = std::cos(angles[1]*Radians);
+    const float sr = std::sin(angles[2]*Radians), cr = std::cos(angles[2]*Radians);
+    forward[0] = cp*cy; forward[1] = cp*sy; forward[2] = -sp;
+    right[0] = -sr*sp*cy + cr*sy; right[1] = -sr*sp*sy - cr*cy; right[2] = -sr*cp;
+    up[0] = cr*sp*cy + sr*sy; up[1] = cr*sp*sy - sr*cy; up[2] = cr*cp;
+}
+// Source's VectorAngles: the pitch and yaw that face `forward`, roll 0.
+inline void source_vector_angles(const float forward[3], float angles[3]) {
+    constexpr float Degrees = 180.0f / 3.14159265358979f;
+    float yaw = 0.0f, pitch = 0.0f;
+    if (forward[1] == 0.0f && forward[0] == 0.0f) {
+        pitch = forward[2] > 0.0f ? 270.0f : 90.0f;
+    } else {
+        yaw = std::atan2(forward[1], forward[0]) * Degrees;
+        if (yaw < 0.0f) yaw += 360.0f;
+        pitch = std::atan2(-forward[2], std::sqrt(forward[0]*forward[0]+forward[1]*forward[1])) * Degrees;
+        if (pitch < 0.0f) pitch += 360.0f;
+    }
+    angles[0] = pitch; angles[1] = yaw; angles[2] = 0.0f;
+}
+
+// A broken pane's panel grid in map space, as C_BreakableSurface lays it out: from its corner,
+// one panel `across` (its width) and `up` (its height), the right and up of the angles that
+// face into it (VectorAngles of minus its normal).
+struct GlassFrame {
+    std::array<float,3> corner{}, across{}, up{}, normal{};
+};
+std::optional<GlassFrame> glass_frame(const gmod::demo::GlassGrid& grid) {
+    const float length = std::sqrt(grid.normal[0]*grid.normal[0]+grid.normal[1]*grid.normal[1]+grid.normal[2]*grid.normal[2]);
+    if (length < 0.5f || grid.panel_width <= 0.0f || grid.panel_height <= 0.0f) return std::nullopt;
+    const float inward[3]{-grid.normal[0],-grid.normal[1],-grid.normal[2]};
+    float angles[3], forward[3], right[3], up[3];
+    source_vector_angles(inward, angles);
+    source_angle_vectors(angles, forward, right, up);
+    GlassFrame frame;
+    for (int axis = 0; axis < 3; ++axis) {
+        frame.corner[axis] = grid.corner[axis];
+        frame.across[axis] = right[axis]*grid.panel_width;
+        frame.up[axis] = up[axis]*grid.panel_height;
+        frame.normal[axis] = grid.normal[axis]/length;
+    }
+    return frame;
+}
+
+// The pieces C_BreakableSurface draws a broken pane with: the solid block, then for each edge
+// style (0 to 2) its four edge types (none, full, left, right). Each is drawn through the pane's
+// $crackmaterial, the piece in place of its base texture; such a pairing is a material of its
+// own here, named by broken_glass_material.
+constexpr int BrokenGlassPieces = 13;
+constexpr const char* BrokenGlassPrefix = "brokenglass|";
+inline std::string broken_glass_material(const std::string& crack, int piece) {
+    static const char* const Names[BrokenGlassPieces]{"models/brokenglass/glassbroken_solid",
+        "models/brokenglass/glassbroken_03a", "models/brokenglass/glassbroken_03b",
+        "models/brokenglass/glassbroken_03c", "models/brokenglass/glassbroken_03d",
+        "models/brokenglass/glassbroken_02a", "models/brokenglass/glassbroken_02b",
+        "models/brokenglass/glassbroken_02c", "models/brokenglass/glassbroken_02d",
+        "models/brokenglass/glassbroken_01a", "models/brokenglass/glassbroken_01b",
+        "models/brokenglass/glassbroken_01c", "models/brokenglass/glassbroken_01d"};
+    return BrokenGlassPrefix + crack + "|" + Names[piece];
+}
+
 
 struct DynamicPose {
     bool active = false;
@@ -1257,6 +1358,11 @@ struct EffectVertex {
     float opacity = 1.0f;
     float radius = 0.0f;
     float color[3]{1,1,1};
+    // Broken glass (EffectDraw::broken): the detail texture's coordinates and the lightmap's
+    // (x under zero for none), then the face's normal (render space) and its cubemap's place
+    // in the scene's list plus one (0 for none).
+    float glass[4]{};
+    float glass_normal[4]{};
 };
 
 // Lights that move, in the map's own axes. A beam is a projected light (a car's headlights,
@@ -1279,6 +1385,9 @@ struct EffectDraw {
     bool mist = false;
     bool smoke = false;
     bool blast = false;
+    // A broken pane's pieces, as the ShatteredGlass shader draws them: the base texture times
+    // the detail, lit by the pane's lightmap, with the cubemap mirrored over it.
+    bool broken = false;
 };
 
 // What the demo's sound effects need: the floor under a foot, which step sounds a surface
@@ -2967,6 +3076,8 @@ public:
         return found == world_materials_.end() ? nullptr : &*found;
     }
 
+    const std::optional<gmod::source::bsp::SunLight>& sun_light() const { return sun_; }
+
     void set_combat_effects(std::vector<EffectVertex> vertices, std::vector<EffectDraw> draws) {
         effect_vertices_ = std::move(vertices);
         effect_draws_ = std::move(draws);
@@ -3107,6 +3218,16 @@ public:
             std::copy(matrices[bone].begin(), matrices[bone].end(),
                       palette_cpu_.begin() + static_cast<std::ptrdiff_t>(first + bone * 12));
         }
+    }
+
+    // Facial flex weights for one palette, two a slot (see MaxFlexSlots); empty = at rest.
+    void set_flex_weights(std::size_t player, const std::vector<float>& weights) {
+        const std::size_t players = palette_float_count_ / (MaxPaletteBones * 12 + MaxFlexSlots * 2);
+        if (player >= players || palette_cpu_.size() < palette_float_count_) return;
+        const auto first = players * MaxPaletteBones * 12 + player * MaxFlexSlots * 2;
+        const auto count = std::min<std::size_t>(weights.size(), MaxFlexSlots * 2);
+        std::copy_n(weights.begin(), count, palette_cpu_.begin() + static_cast<std::ptrdiff_t>(first));
+        std::fill_n(palette_cpu_.begin() + static_cast<std::ptrdiff_t>(first + count), MaxFlexSlots * 2 - count, 0.0f);
     }
 
     // Text shown in the window title next to the frame statistics.
@@ -4725,9 +4846,29 @@ private:
             camera_pitch_ = initial_camera_pitch_;
             camera_initialized_ = true;
         }
-        const bool focused = GetForegroundWindow() == window_ && !g_text_input;
-        // Hold Shift to fly faster across the map.
-        const float speed = focused && (GetAsyncKeyState(VK_SHIFT) & 0x8000) ? 2100.0f : 700.0f;
+        // Keys do nothing here while the Controls settings page waits for one to bind.
+        const bool focused = GetForegroundWindow() == window_ && !g_text_input
+            && !gmod::ui::settings().capturing_key;
+        // In free view the wheel sets the flying speed (up faster, down slower), kept between runs.
+        auto& fly = gmod::ui::settings();
+        if (!first_person_ && !follow_ && g_chase_wheel != 0) {
+            const float notches = static_cast<float>(g_chase_wheel) / WHEEL_DELTA;
+            g_chase_wheel = 0;
+            const float scaled = static_cast<float>(fly.free_speed) * std::pow(1.25f, notches);
+            const int percent = std::clamp(static_cast<int>(std::lround(scaled)),
+                gmod::ui::ViewerSettings::min_free_speed, gmod::ui::ViewerSettings::max_free_speed);
+            if (percent != fly.free_speed) {
+                fly.free_speed = percent;
+                fly.save();
+            }
+            g_free_speed_changed = std::max<DWORD>(GetTickCount(), 1);
+        }
+        // Hold the fly-faster key (Shift) to fly three times faster across the map. All keys
+        // here are the ones bound on the Controls settings page.
+        using gmod::ui::KeyAction;
+        const auto held = [&](KeyAction action) { return focused && fly.key_held(action); };
+        const float speed = (held(KeyAction::FlyFaster) ? 2100.0f : 700.0f)
+            * static_cast<float>(fly.free_speed) / 100.0f;
         const auto now = std::chrono::steady_clock::now();
         const float delta = last_camera_time_.time_since_epoch().count() == 0
             ? 1.0f / 60.0f
@@ -4743,42 +4884,43 @@ private:
         const float forward_z = look_cos * std::cos(camera_yaw_);
         const float right_x = std::cos(camera_yaw_);
         const float right_z = -std::sin(camera_yaw_);
-        if (focused && (GetAsyncKeyState('W') & 0x8000)) {
+        if (held(KeyAction::Forward)) {
             camera_x_ += forward_x * speed * delta;
             camera_y_ += forward_y * speed * delta;
             camera_z_ += forward_z * speed * delta;
         }
-        if (focused && (GetAsyncKeyState('S') & 0x8000)) {
+        if (held(KeyAction::Back)) {
             camera_x_ -= forward_x * speed * delta;
             camera_y_ -= forward_y * speed * delta;
             camera_z_ -= forward_z * speed * delta;
         }
-        if (focused && (GetAsyncKeyState('A') & 0x8000)) {
+        if (held(KeyAction::Left)) {
             camera_x_ -= right_x * speed * delta;
             camera_z_ -= right_z * speed * delta;
         }
-        if (focused && (GetAsyncKeyState('D') & 0x8000)) {
+        if (held(KeyAction::Right)) {
             camera_x_ += right_x * speed * delta;
             camera_z_ += right_z * speed * delta;
         }
-        if (focused && (GetAsyncKeyState(VK_SPACE) & 0x8000)) {
+        if (held(KeyAction::Up)) {
             camera_y_ += speed * delta;
         }
-        // Ctrl or C lowers the camera.
-        if (focused && ((GetAsyncKeyState(VK_CONTROL) & 0x8000) || (GetAsyncKeyState('C') & 0x8000))) {
+        if (held(KeyAction::Down)) {
             camera_y_ -= speed * delta;
         }
-        const bool copy_down = focused && (GetAsyncKeyState('O') & 0x8000);
+        const bool copy_down = held(KeyAction::CopyPosition);
         if (copy_down && !copy_was_down_) {
             copy_position_to_clipboard();
         }
         copy_was_down_ = copy_down;
-        const bool mute_down = focused && (GetAsyncKeyState('M') & 0x8000);
+        const bool mute_down = held(KeyAction::Mute);
         if (mute_down && !mute_was_down_ && audio_) {
             audio_->toggle_mute();
         }
         mute_was_down_ = mute_down;
 
+        // Radians per pixel of mouse movement, scaled by the Display page's mouse sensitivity.
+        const float look_rate = 0.0025f * static_cast<float>(fly.mouse_sensitivity) / 100.0f;
         POINT cursor{};
         GetCursorPos(&cursor);
         if (g_mouse_captured && !was_mouse_captured_) {
@@ -4798,8 +4940,8 @@ private:
                 last_cursor_ = center;
                 mouse_initialized_ = true;
             } else {
-                camera_yaw_ += (cursor.x - last_cursor_.x) * 0.0025f;
-                camera_pitch_ -= (cursor.y - last_cursor_.y) * 0.0025f;
+                camera_yaw_ += (cursor.x - last_cursor_.x) * look_rate;
+                camera_pitch_ -= (cursor.y - last_cursor_.y) * look_rate;
                 camera_pitch_ = std::clamp(camera_pitch_, -1.45f, 1.45f);
                 RECT client{};
                 GetClientRect(window_, &client);
@@ -4813,8 +4955,8 @@ private:
             }
         }
         if (g_drag_dx != 0.0f || g_drag_dy != 0.0f) {
-            camera_yaw_ += g_drag_dx * 0.0025f;
-            camera_pitch_ = std::clamp(camera_pitch_ - g_drag_dy * 0.0025f, -1.45f, 1.45f);
+            camera_yaw_ += g_drag_dx * look_rate;
+            camera_pitch_ = std::clamp(camera_pitch_ - g_drag_dy * look_rate, -1.45f, 1.45f);
             g_drag_dx = g_drag_dy = 0.0f;
         }
         if (first_person_) {
@@ -4852,7 +4994,7 @@ private:
                     options.save();
                 }
             }
-            const float follow_distance = static_cast<float>(options.chase_distance);
+            const float follow_distance = g_face_camera ? 40.0f : static_cast<float>(options.chase_distance);
             const float cp = std::cos(camera_pitch_);
             const float fx = cp * std::sin(camera_yaw_);
             const float fy = std::sin(camera_pitch_);
@@ -5423,6 +5565,34 @@ private:
                     if (paletteIndex != 0u) {
                         uint2 skin = skinVertices[vertexId + baseVertex];
                         uint boneCount = skin.x >> 24;
+                        float3 restPosition = input.position;
+                        float3 restNormal = input.extra;
+                        // Facial flexes (mouth, eyelids), in bind space before skinning.
+                        [branch] if (input.blend < -0.5) {
+                            uint skinCount, skinStride;
+                            skinVertices.GetDimensions(skinCount, skinStride);
+                            uint paletteRows, paletteStride;
+                            bonePalette.GetDimensions(paletteRows, paletteStride);
+                            uint palettes = paletteRows / (128u * 3u + 128u);
+                            uint flexBase = palettes * 128u * 3u + (paletteIndex - 1u) * 128u;
+                            uint header = skinCount - uint(-input.blend + 0.5);
+                            uint deltas = skinVertices[header].x;
+                            for (uint d = 0u; d < deltas; ++d) {
+                                uint at = header + 1u + d * 4u;
+                                uint2 p0 = skinVertices[at];
+                                uint2 p1 = skinVertices[at + 1u];
+                                uint2 n0 = skinVertices[at + 2u];
+                                uint2 n1 = skinVertices[at + 3u];
+                                uint slot = p1.y & 0xFFFFu;
+                                float4 pair = bonePalette[flexBase + (slot >> 1)];
+                                float2 weights = (slot & 1u) != 0u ? pair.zw : pair.xy;
+                                float weight = lerp(weights.x, weights.y, float((p1.y >> 16) & 0xFFu) / 255.0);
+                                [branch] if (weight != 0.0) {
+                                    restPosition += weight * asfloat(uint3(p0.x, p0.y, p1.x));
+                                    restNormal += weight * asfloat(uint3(n0.x, n0.y, n1.x));
+                                }
+                            }
+                        }
                         if (boneCount > 0u) {
                             float w0 = float(skin.y & 0xFFFFu) / 65535.0;
                             float w1 = float(skin.y >> 16) / 65535.0;
@@ -5438,13 +5608,13 @@ private:
                                 float4 r1 = bonePalette[paletteBase + bone * 3u + 1u];
                                 float4 r2 = bonePalette[paletteBase + bone * 3u + 2u];
                                 skinnedPosition += weight * float3(
-                                    dot(r0.xyz, input.position) + r0.w,
-                                    dot(r1.xyz, input.position) + r1.w,
-                                    dot(r2.xyz, input.position) + r2.w);
+                                    dot(r0.xyz, restPosition) + r0.w,
+                                    dot(r1.xyz, restPosition) + r1.w,
+                                    dot(r2.xyz, restPosition) + r2.w);
                                 skinnedNormal += weight * float3(
-                                    dot(r0.xyz, input.extra),
-                                    dot(r1.xyz, input.extra),
-                                    dot(r2.xyz, input.extra));
+                                    dot(r0.xyz, restNormal),
+                                    dot(r1.xyz, restNormal),
+                                    dot(r2.xyz, restNormal));
                             }
                             localPosition = skinnedPosition;
                             localNormal = normalize(skinnedNormal);
@@ -5526,7 +5696,8 @@ private:
                     output.position = float4(2.0, 2.0, 2.0, 1.0);
                 }
                 output.uv = input.uv;
-                output.blend = input.blend;
+                // A negative blend only marks a flexed vertex (see PropRenderData::flex).
+                output.blend = max(input.blend, 0.0);
                 output.extra = input.extra;
                 output.eyeDelta = worldPosition.xyz - eyePosition.xyz;
                 output.clipDistance = dot(worldPosition, waterClipPlane);
@@ -5584,6 +5755,12 @@ private:
                 tint = SrgbToLinear(tint);
                 float4 color = diffuseTexture.Sample(diffuseSampler, uv);
                 float baseAlpha = color.a;
+                [branch] if (lampSlot != 0u) {
+                    // A broken pane (see GlassLampState): what is left of it is drawn in pieces.
+                    float4 header = lampStates[0];
+                    uint at = uint(header.x + 0.5) + (lampSlot - 1u) * uint(header.y + 0.5);
+                    if (abs(lampStates[at + 1u].w - 8.0) < 0.5) clip(-1);
+                }
                 // A car's lamp lens lit through its lamps' masks, as PERP's VehicleMaterials bakes
                 // them each frame: `lampMask` the colour its lit lamps paint on it (as the game's
                 // mask holds it, 0 to 1), `lampDark` how much of an unlit lamp is darkened.
@@ -6125,15 +6302,25 @@ private:
         const std::string source = std::string(SceneShaderCommon) + R"(
             cbuffer Flash : register(b1) { float screenOpacity; };
             Texture2D baseTexture : register(t3);
+            Texture2D detailTexture : register(t4);
+            Texture2D lightmapTexture : register(t7);
+            TextureCubeArray cubemaps0 : register(t15);
+            TextureCubeArray cubemaps1 : register(t16);
+            TextureCubeArray cubemaps2 : register(t17);
+            TextureCubeArray cubemaps3 : register(t18);
             SamplerState baseSampler : register(s0);
-            struct Vertex { float3 position : POSITION; float2 uv : TEXCOORD0; float opacity : TEXCOORD1; float radius : TEXCOORD2; float3 color : COLOR0; };
-            struct Pixel { float4 position : SV_POSITION; float2 uv : TEXCOORD0; float opacity : TEXCOORD1; float3 color : COLOR0; };
+            SamplerState lightmapSampler : register(s1);
+            struct Vertex { float3 position : POSITION; float2 uv : TEXCOORD0; float opacity : TEXCOORD1; float radius : TEXCOORD2; float3 color : COLOR0;
+                            float4 glass : TEXCOORD3; float4 glassNormal : TEXCOORD4; };
+            struct Pixel { float4 position : SV_POSITION; float2 uv : TEXCOORD0; float opacity : TEXCOORD1; float3 color : COLOR0;
+                           float4 glass : TEXCOORD2; float4 glassNormal : TEXCOORD3; float3 world : TEXCOORD4; };
             Pixel vs(Vertex v) {
                 Pixel p;
                 float3 position = v.position + v.radius * (normalize(right.xyz)*(v.uv.x*2-1)
                     + normalize(up.xyz)*(1-v.uv.y*2));
                 p.position = mul(float4(position,1),viewProjection);
                 p.uv = v.uv; p.opacity = v.opacity; p.color = v.color;
+                p.glass = v.glass; p.glassNormal = v.glassNormal; p.world = position;
                 return p;
             }
             // Light added by a glowing sprite. Adding in linear light is dimmer than the display
@@ -6158,6 +6345,36 @@ private:
                 float4 color = baseTexture.Sample(baseSampler,clamp(p.uv,0.001,0.999));
                 return float4(color.rgb*SrgbToLinear(p.color),color.a*saturate(p.opacity));
             }
+            // What is left of a broken pane, as Source's ShatteredGlass shader draws it: the
+            // piece (base texture) times the crack material's detail, lit by the pane's
+            // lightmap ($unlitfactor 0), with the cubemap the material names mirrored over it at
+            // full strength ($fresnelreflection 1) by its tint (`color`). Its alpha is the two
+            // textures' alphas.
+            float4 broken(Pixel p) : SV_TARGET {
+                float4 base = baseTexture.Sample(baseSampler,p.uv);
+                float4 detail = detailTexture.Sample(baseSampler,p.glass.xy);
+                float3 light = float3(1.0,1.0,1.0);
+                if ((uint(lightColor.w) & 1u) == 0u && p.glass.z >= 0.0)
+                    light = lightmapTexture.Sample(lightmapSampler,p.glass.zw).rgb;
+                float3 result = base.rgb*detail.rgb*max(light,0.0);
+                uint cube = uint(p.glassNormal.w + 0.5);
+                if (cube != 0u && (uint(lightColor.w) & 3u) == 0u) {
+                    float3 toEye = normalize(eyePosition.xyz - p.world);
+                    float3 normal = normalize(p.glassNormal.xyz);
+                    if (dot(normal,toEye) < 0.0) normal = -normal;
+                    float3 ray = reflect(-toEye,normal);
+                    cube -= 1u;
+                    // Cubemaps are in the map's own axes; the renderer's are (-x, z, -y) of them.
+                    float4 look = float4(-ray.x,-ray.z,ray.y,float(cube % 341u));
+                    float3 seen = float3(0.0,0.0,0.0);
+                    if (cube < 341u) seen = cubemaps0.SampleLevel(baseSampler,look,0).rgb;
+                    else if (cube < 682u) seen = cubemaps1.SampleLevel(baseSampler,look,0).rgb;
+                    else if (cube < 1023u) seen = cubemaps2.SampleLevel(baseSampler,look,0).rgb;
+                    else seen = cubemaps3.SampleLevel(baseSampler,look,0).rgb;
+                    result += max(seen,0.0)*p.color;
+                }
+                return float4(result,base.a*detail.a*saturate(p.opacity));
+            }
             float4 blast(Pixel p) : SV_TARGET {
                 float radius = length(p.uv * 2 - 1);
                 return float4(SrgbToLinear(p.color)*GlowScale, saturate(1 - radius) * saturate(p.opacity));
@@ -6180,6 +6397,7 @@ private:
         const auto mist = compile("mist","ps_5_0");
         const auto smoke = compile("smoke","ps_5_0");
         const auto blast = compile("blast","ps_5_0");
+        const auto broken = compile("broken","ps_5_0");
         const auto screen = compile("screen","vs_5_0");
         const auto white = compile("white","ps_5_0");
         const D3D12_INPUT_ELEMENT_DESC input[]{
@@ -6187,8 +6405,11 @@ private:
             {"TEXCOORD",0,DXGI_FORMAT_R32G32_FLOAT,0,12,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
             {"TEXCOORD",1,DXGI_FORMAT_R32_FLOAT,0,20,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
             {"TEXCOORD",2,DXGI_FORMAT_R32_FLOAT,0,24,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
-            {"COLOR",0,DXGI_FORMAT_R32G32B32_FLOAT,0,28,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0}};
-        pipeline.InputLayout = {input,5};
+            {"COLOR",0,DXGI_FORMAT_R32G32B32_FLOAT,0,28,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+            {"TEXCOORD",3,DXGI_FORMAT_R32G32B32A32_FLOAT,0,40,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+            {"TEXCOORD",4,DXGI_FORMAT_R32G32B32A32_FLOAT,0,56,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0}};
+        static_assert(sizeof(EffectVertex) == 72, "the effect input layout follows EffectVertex");
+        pipeline.InputLayout = {input,7};
         pipeline.VS = {vs->GetBufferPointer(),vs->GetBufferSize()};
         pipeline.PS = {ps->GetBufferPointer(),ps->GetBufferSize()};
         pipeline.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
@@ -6212,6 +6433,9 @@ private:
         pipeline.PS = {smoke->GetBufferPointer(),smoke->GetBufferSize()};
         check_hresult(device_->CreateGraphicsPipelineState(&pipeline,IID_PPV_ARGS(&smoke_pipeline_)),
                       "Create smoke puff pipeline");
+        pipeline.PS = {broken->GetBufferPointer(),broken->GetBufferSize()};
+        check_hresult(device_->CreateGraphicsPipelineState(&pipeline,IID_PPV_ARGS(&broken_glass_pipeline_)),
+                      "Create broken glass pipeline");
         pipeline.InputLayout = {};
         pipeline.VS = {screen->GetBufferPointer(),screen->GetBufferSize()};
         pipeline.PS = {white->GetBufferPointer(),white->GetBufferSize()};
@@ -6253,7 +6477,8 @@ private:
             const auto* material = effect_material(draw.material);
             if (!material || material->vtf.empty()) continue;
             const auto index = static_cast<std::size_t>(material-world_materials_.data());
-            command_list_->SetPipelineState(draw.smoke ? smoke_pipeline_.Get() : draw.mist ? mist_pipeline_.Get()
+            command_list_->SetPipelineState(draw.broken ? broken_glass_pipeline_.Get()
+                : draw.smoke ? smoke_pipeline_.Get() : draw.mist ? mist_pipeline_.Get()
                 : draw.additive ? flash_pipeline_.Get() : decal_pipeline_.Get());
             command_list_->SetGraphicsRootDescriptorTable(1,texture_heap_.gpu(material_slot(index)));
             command_list_->DrawInstanced(draw.count,1,draw.first,0);
@@ -6697,10 +6922,21 @@ private:
             throw std::runtime_error("Static-prop skin data does not match its vertices.");
         }
         const bool has_skin = !prop_data.skin.empty();
-        prop_skin_buffer_ = create_static_buffer(
-            has_skin ? prop_data.skin.data() : &kEmptySkin,
-            (has_skin ? prop_data.skin.size() : 1) * sizeof(kEmptySkin),
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        if (has_skin && !prop_data.flex.empty()) {
+            // Kept until the next load: a batched upload copies from it later, on another thread.
+            auto& skin_and_flex = skin_and_flex_upload_;
+            skin_and_flex.clear();
+            skin_and_flex.reserve(prop_data.skin.size() + prop_data.flex.size());
+            skin_and_flex.insert(skin_and_flex.end(), prop_data.skin.begin(), prop_data.skin.end());
+            skin_and_flex.insert(skin_and_flex.end(), prop_data.flex.begin(), prop_data.flex.end());
+            prop_skin_buffer_ = create_static_buffer(skin_and_flex.data(),
+                skin_and_flex.size() * sizeof(kEmptySkin), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        } else {
+            prop_skin_buffer_ = create_static_buffer(
+                has_skin ? prop_data.skin.data() : &kEmptySkin,
+                (has_skin ? prop_data.skin.size() : 1) * sizeof(kEmptySkin),
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        }
     }
 
     void upload_prop_geometry(const PropRenderData& prop_data) {
@@ -6742,12 +6978,12 @@ private:
         skin_view.Format = DXGI_FORMAT_UNKNOWN;
         skin_view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
         skin_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        skin_view.Buffer.NumElements = static_cast<UINT>(has_skin ? prop_data.skin.size() : 1);
+        skin_view.Buffer.NumElements = static_cast<UINT>(has_skin ? prop_data.skin.size() + prop_data.flex.size() : 1);
         skin_view.Buffer.StructureByteStride = sizeof(empty_skin);
         // Player bone palettes (t11): MaxPaletteBones 3x4 matrices per player,
         // rewritten every frame.
         palette_float_count_ = std::max<std::size_t>(prop_data.palette_players, 1)
-            * MaxPaletteBones * 12;
+            * (MaxPaletteBones * 12 + MaxFlexSlots * 2);
         palette_cpu_.assign(palette_float_count_, 0.0f);
         D3D12_SHADER_RESOURCE_VIEW_DESC palette_view = skin_view;
         palette_view.Buffer.NumElements = static_cast<UINT>(palette_float_count_ / 4);
@@ -7313,6 +7549,7 @@ private:
     float flash_opacity_ = 0;
     ComPtr<ID3D12PipelineState> mist_pipeline_;
     ComPtr<ID3D12PipelineState> smoke_pipeline_;
+    ComPtr<ID3D12PipelineState> broken_glass_pipeline_;
     std::array<ComPtr<ID3D12Resource>,FrameCount> effect_buffers_;
     std::array<std::size_t,FrameCount> effect_capacity_{};
     std::vector<EffectVertex> effect_vertices_;
@@ -7391,6 +7628,7 @@ private:
     std::array<ComPtr<ID3D12Resource>, FrameCount> dynamic_transform_buffers_;
     std::array<ComPtr<ID3D12Resource>, FrameCount> dynamic_ambient_buffers_;
     ComPtr<ID3D12Resource> prop_skin_buffer_;
+    std::vector<std::array<std::uint32_t, 2>> skin_and_flex_upload_;
     std::array<ComPtr<ID3D12Resource>, FrameCount> palette_buffers_;
     std::array<float*, FrameCount> palette_mapped_{};
     std::vector<float> palette_cpu_;
@@ -7598,6 +7836,8 @@ public:
         for (const auto& clip : demo_.voice) {
             max_voice_duration_ = std::max(max_voice_duration_, clip.duration);
         }
+        voice_levels_.clear();
+        voice_levels_read_.clear();
         if (follow_recorder) {
             int recorder = demo_.recorder_player;
             if (recorder < 0 && !demo_.client_name.empty()) {
@@ -8716,8 +8956,13 @@ public:
         paint_crosshair(dc,width,height,renderer.view_projection());
         gmod::ui::Hud::paint(dc, width, height, build_hud_state());
         paint_chat_box(dc, width, height);
-        if (!paint_storage(dc, width, height)) paint_inventory(dc, width, height);
-        paint_progress(dc, width, height);
+        // The inventory, storage windows and action bars are the recording player's own:
+        // spectating anyone else must never show them.
+        const bool viewing_recorder = !(follow_ >= 0 && !free_view_ && follow_ != demo_.recorder_player);
+        if (viewing_recorder) {
+            if (!paint_storage(dc, width, height)) paint_inventory(dc, width, height);
+            paint_progress(dc, width, height);
+        }
         if (gmod::ui::settings().radio_hud) {
             std::vector<gmod::ui::perp::RadioChannel> channels;
             for (const auto& channel : build_radio_state().channels) {
@@ -8758,6 +9003,7 @@ public:
             player_card_->paint_frame(dc, width, height);
         }
         if (timeline_ && (timeline_->visible() || preview_timeline_)) {
+            sync_timeline_lanes();
             timeline_->update({time_, demo_.duration, playing_, reverse_, speed_index_,
                                free_view_ ? std::wstring() : follow_name(), real_start_});
             timeline_->paint_preview(dc, width, height);
@@ -8854,6 +9100,7 @@ public:
             console_->update();
         }
         if (timeline_) {
+            sync_timeline_lanes();
             timeline_->update({time_, demo_.duration, playing_, reverse_, speed_index_,
                                free_view_ ? std::wstring() : follow_name(), real_start_});
         }
@@ -9160,6 +9407,20 @@ private:
         if (demo_.recorder_player >= 0)
             recorder_shots_ = gmod::demo::recorded_shot_times(demo_,demo_.recorder_player,recorder_view_shots());
         return recorder_shots_;
+    }
+
+    // How fast the recorder's rebuilt tracers fly: the speed the demo's own tracers carry
+    // (the server's weapon base sends 20000), or 20000 when the demo has none.
+    float recorder_tracer_speed() {
+        if (recorder_tracer_speed_ > 0.0f) return recorder_tracer_speed_;
+        recorder_tracer_speed_ = 20000.0f;
+        for (const auto& effect : demo_.effects) {
+            if (effect.kind == "dispatch" && effect.name == "Tracer" && effect.scale > 1.0f) {
+                recorder_tracer_speed_ = effect.scale;
+                break;
+            }
+        }
+        return recorder_tracer_speed_;
     }
 
     void build_muzzle_smoke() {
@@ -9525,11 +9786,12 @@ private:
                         eyes = {camera.x,camera.y,camera.z+gmod::demo::player_eye_height(
                             gmod::demo::sample_player(demo_.players[static_cast<std::size_t>(recorder)],*shot,body) ? body.flags : 0)};
                     }
-                    constexpr float Range = 8192.0f;
+                    // SWEP:BulletTracer aims 5000 units out from the eyes.
+                    constexpr float Range = 5000.0f;
                     gmod::source::WorldTrace::Hit hit;
                     const float distance = audio_assets_->trace.trace(eyes.data(),aim,Range,hit) ? hit.distance : Range;
                     const std::array<float,3> to{eyes[0]+aim[0]*distance,eyes[1]+aim[1]*distance,eyes[2]+aim[2]*distance};
-                    if (streak(from,to,*shot,5000.0f)) ++streaks;
+                    if (streak(from,to,*shot,recorder_tracer_speed())) ++streaks;
                 }
             }
             draw.count = static_cast<UINT>(vertices.size())-draw.first;
@@ -9673,8 +9935,747 @@ private:
             draw.count = static_cast<UINT>(vertices.size())-draw.first;
             if (draw.count) draws.push_back(std::move(draw));
         }
+        add_broken_glass(renderer, vertices, draws);
+        add_glass_flecks(renderer, vertices, draws);
         add_emergency_lights(renderer, vertices, draws);
+        add_ropes(renderer, vertices, draws);
+        add_physgun_beams(renderer, vertices, draws);
         renderer.set_combat_effects(std::move(vertices),std::move(draws));
+    }
+
+    // What is left of each broken pane, as C_BreakableSurface draws it once it is broken
+    // (DrawSolidBlocks, then DrawRenderList): each column's runs of standing panels as one
+    // block, then the jagged edge pieces on the fallen panels next to standing ones, all
+    // through the pane's crack material, laid on the pane's own texture and lightmap.
+    // Where a point in an entity's own space is at `time`, for the entities the viewer follows
+    // itself: the world (entity 0, where the point is a world point), a rope, a prop or vehicle,
+    // a ragdoll's physics object `bone`, or a player. None for any other entity.
+    std::optional<std::array<float,3>> entity_point(int entity, const float local[3], float time, int bone = 0) {
+        if (entity < 0) return std::nullopt;
+        if (entity == 0) return std::array<float,3>{local[0],local[1],local[2]};
+        if (!entity_lookup_built_) {
+            entity_lookup_built_ = true;
+            for (std::size_t i = 0; i < demo_.props.size(); ++i)
+                if (demo_.props[i].entity > 0) props_by_entity_[demo_.props[i].entity].push_back(i);
+            for (std::size_t i = 0; i < demo_.ropes.size(); ++i) ropes_by_entity_[demo_.ropes[i].entity] = i;
+            for (std::size_t i = 0; i < demo_.players.size(); ++i)
+                if (demo_.players[i].entity > 0) players_by_entity_[demo_.players[i].entity].push_back(i);
+            for (std::size_t i = 0; i < demo_.ragdolls.size(); ++i)
+                ragdolls_by_entity_[demo_.ragdolls[i].entity].push_back(i);
+        }
+        const auto place = [&](const float origin[3], const float angles[3]) {
+            const auto m = gmod::source::model::matrix_from_source_angles(origin, angles);
+            return std::array<float,3>{m[0]*local[0]+m[1]*local[1]+m[2]*local[2]+m[3],
+                                       m[4]*local[0]+m[5]*local[1]+m[6]*local[2]+m[7],
+                                       m[8]*local[0]+m[9]*local[1]+m[10]*local[2]+m[11]};
+        };
+        if (const auto rope = ropes_by_entity_.find(entity); rope != ropes_by_entity_.end()) {
+            if (const auto* key = rope_key_at(demo_.ropes[rope->second], time); key && !key->gone && key->has_origin) {
+                const float none[3]{};
+                return place(key->origin, none);
+            }
+        }
+        if (const auto props = props_by_entity_.find(entity); props != props_by_entity_.end()) {
+            for (const auto index : props->second) {
+                gmod::demo::PropPose pose;
+                if (!gmod::demo::sample_prop(demo_.props[index], time, pose)) continue;
+                const float origin[3]{pose.x,pose.y,pose.z}, angles[3]{pose.pitch,pose.yaw,pose.roll};
+                return place(origin, angles);
+            }
+        }
+        if (const auto ragdolls = ragdolls_by_entity_.find(entity); ragdolls != ragdolls_by_entity_.end()) {
+            for (const auto index : ragdolls->second) {
+                const auto& keys = demo_.ragdolls[index].keys;
+                const auto after = std::upper_bound(keys.begin(), keys.end(), time,
+                    [](float value, const auto& key) { return value < key.time; });
+                if (after == keys.begin()) continue;
+                const auto& key = *(after - 1);
+                const std::size_t at = static_cast<std::size_t>(std::max(bone, 0)) * 3;
+                const std::size_t use = at + 2 < key.pos.size() && at + 2 < key.ang.size() ? at : 0;
+                if (key.pos.size() < 3 || key.ang.size() < 3) continue;
+                return place(&key.pos[use], &key.ang[use]);
+            }
+        }
+        if (const auto players = players_by_entity_.find(entity); players != players_by_entity_.end()) {
+            for (const auto index : players->second) {
+                gmod::demo::PlayerPose pose;
+                if (!gmod::demo::sample_player(demo_.players[index], time, pose)) continue;
+                const float origin[3]{pose.x,pose.y,pose.z}, angles[3]{0.0f,pose.yaw,0.0f};
+                return place(origin, angles);
+            }
+        }
+        return std::nullopt;
+    }
+
+    static const gmod::demo::RopeKey* rope_key_at(const gmod::demo::DemoRope& rope, float time) {
+        const auto after = std::upper_bound(rope.keys.begin(), rope.keys.end(), time,
+            [](float value, const auto& key) { return value < key.time; });
+        return after == rope.keys.begin() ? nullptr : &*(after - 1);
+    }
+
+    // A strip facing the eye along `points` (Source space), `half` wide each side of them
+    // (never under about a pixel), with u across and v from `along` (one per point).
+    static void add_strip(std::vector<EffectVertex>& out, const std::array<float,3>& eye,
+                          const std::vector<std::array<float,3>>& points, const std::vector<float>& along,
+                          float half, float opacity, const float color[3]) {
+        for (std::size_t i = 0; i + 1 < points.size(); ++i) {
+            std::array<float,3> corners[4];
+            for (int end = 0; end < 2; ++end) {
+                const auto& p = points[i + end];
+                const auto& a = points[i == 0 && end == 0 ? 0 : i + end - 1];
+                const auto& b = points[std::min(i + end + 1, points.size() - 1)];
+                const float tangent[3]{b[0]-a[0],b[1]-a[1],b[2]-a[2]};
+                const float to_eye[3]{eye[0]-p[0],eye[1]-p[1],eye[2]-p[2]};
+                float side[3]{tangent[1]*to_eye[2]-tangent[2]*to_eye[1],tangent[2]*to_eye[0]-tangent[0]*to_eye[2],
+                              tangent[0]*to_eye[1]-tangent[1]*to_eye[0]};
+                const float length = std::sqrt(side[0]*side[0]+side[1]*side[1]+side[2]*side[2]);
+                if (length < 1e-6f) { side[0] = 0; side[1] = 0; side[2] = 1; }
+                else for (float& value : side) value /= length;
+                const float away = std::sqrt(to_eye[0]*to_eye[0]+to_eye[1]*to_eye[1]+to_eye[2]*to_eye[2]);
+                const float w = std::max(half, away*0.0008f);
+                corners[end*2] = {p[0]-side[0]*w,p[1]-side[1]*w,p[2]-side[2]*w};
+                corners[end*2+1] = {p[0]+side[0]*w,p[1]+side[1]*w,p[2]+side[2]*w};
+            }
+            const float uv[4][2]{{0.0f,along[i]},{1.0f,along[i]},{0.0f,along[i+1]},{1.0f,along[i+1]}};
+            for (const int corner : {0,1,3,0,3,2}) {
+                const auto& c = corners[corner];
+                out.push_back({{-c[0],c[2],-c[1]},{uv[corner][0],uv[corner][1]},opacity,0.0f,
+                               {color[0],color[1],color[2]}});
+            }
+        }
+    }
+
+    // Ropes as C_RopeKeyframe draws them: a lit strip of the rope's material facing the eye,
+    // hanging between its two ends. The rope's own simulation is not run; it hangs in the
+    // curve its length (rest length plus slack) gives it under gravity.
+    void add_ropes(Dx12Foundation& renderer, std::vector<EffectVertex>& vertices, std::vector<EffectDraw>& draws) {
+        if (demo_.ropes.empty()) return;
+        const auto eye = renderer.listener_source();
+        const auto& sun = renderer.sun_light();
+        if (rope_light_.size() != demo_.ropes.size()) rope_light_.assign(demo_.ropes.size(), {});
+        for (auto& [material, batch] : rope_batches_) batch.clear();
+        std::vector<std::array<float,3>> points;
+        std::vector<float> along;
+        int drawn = 0;
+        for (std::size_t index = 0; index < demo_.ropes.size(); ++index) {
+            const auto& rope = demo_.ropes[index];
+            const auto* key = rope_key_at(rope, time_);
+            if (!key || key->gone) continue;
+            const auto end_of = [&](int entity, const float offset[3], bool has, const float pos[3])
+                -> std::optional<std::array<float,3>> {
+                if (entity < 0) return std::nullopt;
+                if (entity == rope.entity) {
+                    if (!key->has_origin) return has ? std::optional(std::array<float,3>{pos[0],pos[1],pos[2]}) : std::nullopt;
+                    return std::array<float,3>{key->origin[0]+offset[0],key->origin[1]+offset[1],key->origin[2]+offset[2]};
+                }
+                if (auto at = entity_point(entity, offset, time_)) return at;
+                if (has) return std::array<float,3>{pos[0],pos[1],pos[2]};
+                return std::nullopt;
+            };
+            const auto a = end_of(key->start, key->start_offset, key->has_start_pos, key->start_pos);
+            const auto b = end_of(key->end, key->end_offset, key->has_end_pos, key->end_pos);
+            if (!a || !b) continue;
+            const float span[3]{(*b)[0]-(*a)[0],(*b)[1]-(*a)[1],(*b)[2]-(*a)[2]};
+            const float d = std::sqrt(span[0]*span[0]+span[1]*span[1]+span[2]*span[2]);
+            if (d < 0.5f || d > 16384.0f) continue;
+            const std::array<float,3> middle{((*a)[0]+(*b)[0])*0.5f,((*a)[1]+(*b)[1])*0.5f,((*a)[2]+(*b)[2])*0.5f};
+            const float to_eye[3]{middle[0]-eye[0],middle[1]-eye[1],middle[2]-eye[2]};
+            const float away = std::sqrt(to_eye[0]*to_eye[0]+to_eye[1]*to_eye[1]+to_eye[2]*to_eye[2]);
+            if (away - d*0.5f > 12000.0f) continue;
+            std::string material = key->material.empty() ? "cable/cable2" : key->material;
+            const auto* texture = renderer.effect_material(material);
+            if (!texture || texture->vtf.empty()) {
+                material = "cable/cable2";
+                texture = renderer.effect_material(material);
+                if (!texture || texture->vtf.empty()) continue;
+            }
+            // A rope of length L between ends d apart sags about sqrt(3 d (L - d) / 8) at its
+            // middle (the parabola of that length). ROPE_NO_GRAVITY (256) keeps it straight.
+            const float length = key->length + key->slack;
+            float sag = 0.0f;
+            if ((key->flags & 256) == 0 && length > d) sag = std::min(std::sqrt(3.0f*d*(length-d)/8.0f), length*0.5f);
+            int count = std::clamp(static_cast<int>(d/24.0f)+4, 4, 24);
+            if (sag < 0.5f) count = 2;
+            else if (away > 3000.0f) count = std::min(count, 8);
+            points.clear();
+            along.clear();
+            const float texture_height = texture->mapping_size[1] > 0.0f ? texture->mapping_size[1] : 32.0f;
+            // "The default resolution is 4 pixels per inch": the texture repeats every
+            // height * scale / 4 units along the rope.
+            const float per_unit = 4.0f / (std::max(key->texture_scale, 0.01f) * texture_height);
+            float travelled = 0.0f;
+            for (int i = 0; i < count; ++i) {
+                const float t = static_cast<float>(i) / static_cast<float>(count - 1);
+                const float drop = 4.0f*sag*t*(1.0f-t);
+                points.push_back({(*a)[0]+span[0]*t,(*a)[1]+span[1]*t,(*a)[2]+span[2]*t-drop});
+                if (i > 0) {
+                    const auto& p = points[i-1]; const auto& q = points[i];
+                    travelled += std::sqrt((q[0]-p[0])*(q[0]-p[0])+(q[1]-p[1])*(q[1]-p[1])+(q[2]-p[2])*(q[2]-p[2]));
+                }
+                along.push_back(travelled*per_unit);
+            }
+            // The light at the rope's lowest point, kept while the rope stays put.
+            auto& light = rope_light_[index];
+            const std::array<float,3> low{middle[0],middle[1],middle[2]-sag};
+            if (!light.valid || std::fabs(light.at[0]-low[0]) + std::fabs(light.at[1]-low[1])
+                    + std::fabs(light.at[2]-low[2]) > 16.0f || light.lighting != gmod::ui::settings().lighting) {
+                light.valid = true;
+                light.at = low;
+                light.lighting = gmod::ui::settings().lighting;
+                const auto cube = ambient_at(low.data(), 0.0f);
+                float linear[3]{};
+                for (int channel = 0; channel < 3; ++channel) {
+                    for (int face = 0; face < 6; ++face) linear[channel] += cube.color[face][channel] / 6.0f;
+                    if (sun && std::fmod(cube.color[0][3], 2.0f) >= 1.0f) linear[channel] += sun->color[channel] * 0.35f;
+                }
+                if (!gmod::ui::settings().lighting) linear[0] = linear[1] = linear[2] = 1.0f;
+                if (key->color != -1) {
+                    for (int channel = 0; channel < 3; ++channel)
+                        linear[channel] *= static_cast<float>((static_cast<unsigned>(key->color) >> (8*channel)) & 255u) / 255.0f;
+                }
+                // The smoke pass takes its tint as a display colour.
+                for (int channel = 0; channel < 3; ++channel) {
+                    const float c = std::max(linear[channel], 0.0f);
+                    light.color[channel] = c <= 0.0031308f ? c*12.92f : 1.055f*std::pow(c, 1.0f/2.4f)-0.055f;
+                }
+            }
+            add_strip(rope_batches_[material], eye, points, along, std::max(key->width, 0.5f)*0.5f, 1.0f, light.color);
+            ++drawn;
+        }
+        for (auto& [material, batch] : rope_batches_) {
+            if (batch.empty()) continue;
+            EffectDraw draw{static_cast<UINT>(vertices.size()),static_cast<UINT>(batch.size()),material,false,false,true};
+            vertices.insert(vertices.end(), batch.begin(), batch.end());
+            draws.push_back(std::move(draw));
+        }
+        if (g_headless && drawn != last_ropes_logged_) {
+            last_ropes_logged_ = drawn;
+            std::cout << "ROPES time=" << time_ << " drawn=" << drawn << " of " << demo_.ropes.size() << "\n";
+        }
+    }
+
+    // GMod's physgun beam (physgun_beam): while it is on, a glowing beam in the holder's weapon
+    // colour bends from the gun's muzzle, out along their aim, to the point it holds, with a
+    // glow at each end.
+    void add_physgun_beams(Dx12Foundation& renderer, std::vector<EffectVertex>& vertices, std::vector<EffectDraw>& draws) {
+        if (demo_.beams.empty()) return;
+        const auto eye = renderer.listener_source();
+        constexpr const char* BeamMaterial = "sprites/physbeama";
+        constexpr const char* EndGlow = "sprites/physg_glow1";
+        constexpr const char* MuzzleGlow = "sprites/physg_glow2";
+        const auto has = [&](const char* name) { const auto* m = renderer.effect_material(name); return m && !m->vtf.empty(); };
+        if (!has(BeamMaterial)) return;
+        std::vector<EffectVertex> beam_vertices, end_glows, muzzle_glows;
+        std::vector<std::array<float,3>> points;
+        std::vector<float> along;
+        const float to_radians = 3.14159265f/180.0f;
+        int drawn = 0;
+        for (const auto& beam : demo_.beams) {
+            const auto after = std::upper_bound(beam.keys.begin(), beam.keys.end(), time_,
+                [](float value, const auto& key) { return value < key.time; });
+            if (after == beam.keys.begin()) continue;
+            const auto& key = *(after - 1);
+            if (key.gone || !key.on || key.owner <= 0) continue;
+            if (!entity_lookup_built_) { const float none[3]{}; entity_point(0, none, time_); }
+            const auto players = players_by_entity_.find(key.owner);
+            if (players == players_by_entity_.end()) continue;
+            int player = -1;
+            gmod::demo::PlayerPose body;
+            for (const auto index : players->second) {
+                if (gmod::demo::sample_player(demo_.players[index], time_, body)) { player = static_cast<int>(index); break; }
+            }
+            if (player < 0 || gmod::demo::player_incapacitated(demo_.players[static_cast<std::size_t>(player)], time_)) continue;
+            float pitch = 0.0f, yaw = body.yaw;
+            gmod::demo::sample_player_look(demo_, player, time_, pitch, yaw);
+            const float sp = std::sin(pitch*to_radians), cp = std::cos(pitch*to_radians);
+            const float sy = std::sin(yaw*to_radians), cy = std::cos(yaw*to_radians);
+            const float forward[3]{cp*cy, cp*sy, -sp}, right[3]{sy, -cy, 0.0f}, up[3]{sp*cy, sp*sy, cp};
+            const std::array<float,3> eyes{body.x, body.y, body.z + gmod::demo::player_eye_height(body.flags)};
+            std::array<float,3> muzzle{};
+            const auto held = std::find_if(active_muzzles_.begin(), active_muzzles_.end(),
+                [&](const auto& value) { return value.player == player; });
+            if (held != active_muzzles_.end()) muzzle = {-held->point[0], -held->point[2], held->point[1]};
+            else for (int axis = 0; axis < 3; ++axis)
+                muzzle[axis] = eyes[axis] + forward[axis]*22.0f + right[axis]*7.0f - up[axis]*9.0f;
+            std::optional<std::array<float,3>> end;
+            if (key.target >= 0) end = entity_point(key.target, key.hold, time_, key.bone);
+            if (!end && key.target >= 0 && key.has_pos) end = std::array<float,3>{key.pos[0],key.pos[1],key.pos[2]};
+            if (!end) {
+                // On, holding nothing: the beam reaches as far as the aim meets the world.
+                constexpr float Range = 4096.0f;
+                float distance = Range;
+                gmod::source::WorldTrace::Hit hit;
+                if (audio_assets_ && audio_assets_->trace.trace(eyes.data(), forward, Range, hit)) distance = hit.distance;
+                end = std::array<float,3>{eyes[0]+forward[0]*distance, eyes[1]+forward[1]*distance, eyes[2]+forward[2]*distance};
+            }
+            const float span[3]{(*end)[0]-muzzle[0],(*end)[1]-muzzle[1],(*end)[2]-muzzle[2]};
+            const float reach = std::sqrt(span[0]*span[0]+span[1]*span[1]+span[2]*span[2]);
+            if (reach < 1.0f) continue;
+            // Out along the aim first, then bending onto the held point.
+            const float control[3]{muzzle[0]+forward[0]*reach*0.5f, muzzle[1]+forward[1]*reach*0.5f,
+                                   muzzle[2]+forward[2]*reach*0.5f};
+            points.clear();
+            along.clear();
+            const int count = std::clamp(static_cast<int>(reach/16.0f)+4, 6, 32);
+            float travelled = 0.0f;
+            for (int i = 0; i < count; ++i) {
+                const float t = static_cast<float>(i)/static_cast<float>(count-1), u = 1.0f-t;
+                std::array<float,3> p{};
+                for (int axis = 0; axis < 3; ++axis)
+                    p[axis] = u*u*muzzle[axis] + 2.0f*u*t*control[axis] + t*t*(*end)[axis];
+                if (i > 0) {
+                    const auto& q = points.back();
+                    travelled += std::sqrt((p[0]-q[0])*(p[0]-q[0])+(p[1]-q[1])*(p[1]-q[1])+(p[2]-q[2])*(p[2]-q[2]));
+                }
+                points.push_back(p);
+                along.push_back(travelled/48.0f - time_*2.0f);
+            }
+            // The weapon colour (GMod's default 0.30 1.80 2.10 when none was set), brought
+            // into display range.
+            float color[3]{0.30f, 1.80f, 2.10f};
+            if (key.has_color && key.color[0]+key.color[1]+key.color[2] > 0.01f)
+                for (int channel = 0; channel < 3; ++channel) color[channel] = key.color[channel];
+            const float peak = std::max({color[0], color[1], color[2], 1.0f});
+            for (float& channel : color) channel /= peak;
+            add_strip(beam_vertices, eye, points, along, 1.0f, 1.0f, color);
+            add_strip(beam_vertices, eye, points, along, 3.0f, 0.35f, color);
+            const auto glow = [&](std::vector<EffectVertex>& out, const std::array<float,3>& at, float radius, float strength) {
+                for (const int corner : {0,1,2,0,2,3}) {
+                    const float x = corner == 0 || corner == 3 ? -1.0f : 1.0f, y = corner < 2 ? -1.0f : 1.0f;
+                    out.push_back({{-at[0],at[2],-at[1]},{(x+1)*0.5f,(y+1)*0.5f},strength,radius,{color[0],color[1],color[2]}});
+                }
+            };
+            glow(end_glows, *end, 8.0f, 1.0f);
+            glow(muzzle_glows, muzzle, 5.0f, 1.0f);
+            ++drawn;
+        }
+        const auto submit = [&](std::vector<EffectVertex>& batch, const char* material) {
+            if (batch.empty() || !has(material)) return;
+            EffectDraw draw{static_cast<UINT>(vertices.size()),static_cast<UINT>(batch.size()),material,true};
+            vertices.insert(vertices.end(), batch.begin(), batch.end());
+            draws.push_back(std::move(draw));
+        };
+        submit(beam_vertices, BeamMaterial);
+        submit(end_glows, EndGlow);
+        submit(muzzle_glows, MuzzleGlow);
+        if (g_headless && drawn != last_beams_logged_) {
+            last_beams_logged_ = drawn;
+            std::cout << "PHYSGUN_BEAMS time=" << time_ << " drawn=" << drawn << "\n";
+        }
+    }
+
+    void add_broken_glass(Dx12Foundation& renderer, std::vector<EffectVertex>& vertices,
+                          std::vector<EffectDraw>& draws) {
+        using V = std::array<float,3>;
+        struct Quad { int piece; V start, width, height; std::array<std::array<float,2>,4> uv; };
+        int panes = 0, quads_drawn = 0;
+        for (const auto& actor : actors_) {
+            if (actor.kind != 8 || actor.index < 0 || actor.crack_material.empty() || actor.glass_faces.empty()) continue;
+            const auto index = static_cast<std::size_t>(actor.index);
+            const auto& prop = demo_.props[index];
+            const auto* key = gmod::demo::glass_at(prop,time_);
+            if (!key || gmod::demo::timed_int_at(prop.hidden,time_,actor.initial_hidden ? 1 : 0) != 0) continue;
+            const auto& grid = prop.glass_grid;
+            const auto frame = glass_frame(grid);
+            if (!frame) continue;
+            const auto matrix = recorded_prop_matrix(demo_,index,time_).value_or(
+                gmod::source::model::matrix_from_source_angles(actor.origin,actor.angles));
+            const int wide = std::min(grid.wide,256), high = std::min(grid.high,256);
+            const auto solid = [&](int w, int h) {
+                const int panel = w+h*wide;
+                return panel < 256 && ((key->standing[panel/64] >> (panel%64)) & 1u) != 0;
+            };
+            // HavePanel: past the pane's edge counts as standing.
+            const auto have = [&](int w, int h) { return w < 0 || h < 0 || w >= wide || h >= high || solid(w,h); };
+            const auto place = [&](int w, int h) {
+                return V{frame->corner[0]+frame->across[0]*w+frame->up[0]*h,
+                         frame->corner[1]+frame->across[1]*w+frame->up[1]*h,
+                         frame->corner[2]+frame->across[2]*w+frame->up[2]*h};
+            };
+            std::vector<Quad> quads;
+            // The solid blocks: the texture stretched once over each run.
+            for (int w = 0; w < wide; ++w) {
+                int run = 0;
+                for (int h = 0; h <= high; ++h) {
+                    if (h < high && solid(w,h)) { ++run; continue; }
+                    if (run > 0) {
+                        quads.push_back({0,place(w,h-run),frame->across,
+                            {frame->up[0]*run,frame->up[1]*run,frame->up[2]*run},{{{0,1},{0,0},{1,0},{1,1}}}});
+                    }
+                    run = 0;
+                }
+            }
+            // The edges (UpdateEdgeType). Sides: bottom, right, top, left; edge types: none,
+            // full, left, right, or -1 for no piece. Each side of a panel keeps a style, picked
+            // at random by the game and here from the panel and side.
+            enum { Bottom, Right, Top, Left };
+            std::vector<Quad> edges;
+            for (int h = 0; h < high; ++h) {
+                for (int w = 0; w < wide; ++w) {
+                    if (solid(w,h)) continue;
+                    const bool up = have(w,h+1), down = have(w,h-1), left = have(w-1,h), right = have(w+1,h);
+                    const bool up_left = have(w-1,h+1), up_right = have(w+1,h+1);
+                    const bool down_left = have(w-1,h-1), down_right = have(w+1,h-1);
+                    const auto pick = [](bool a, bool b, int only_a, int only_b) {
+                        return a && b ? 1 : a ? only_a : b ? only_b : 0;
+                    };
+                    int type[4]{-1,-1,-1,-1};
+                    if (up) type[Top] = pick(!left && up_left, !right && up_right, 2, 3);
+                    if (down) type[Bottom] = pick(!left && down_left, !right && down_right, 3, 2);
+                    if (left) type[Left] = pick(!up && up_left, !down && down_left, 3, 2);
+                    if (right) type[Right] = pick(!up && up_right, !down && down_right, 2, 3);
+                    for (int side = 0; side < 4; ++side) {
+                        if (type[side] < 0) continue;
+                        std::uint32_t seed = static_cast<std::uint32_t>(prop.entity)*2654435761u
+                            ^ static_cast<std::uint32_t>(w+h*wide)*40503u ^ static_cast<std::uint32_t>(side)*0x9E3779B9u;
+                        seed ^= seed >> 15; seed *= 0x2C1B3C6Du; seed ^= seed >> 12;
+                        const int style = static_cast<int>(seed % 3u);
+                        static constexpr float Corners[4][4][2]{
+                            {{1,1},{0,1},{0,0},{1,0}},   // bottom
+                            {{1,0},{1,1},{0,1},{0,0}},   // right
+                            {{0,0},{1,0},{1,1},{0,1}},   // top
+                            {{0,1},{0,0},{1,0},{1,1}}};  // left
+                        Quad quad{1+style*4+type[side],place(w,h),frame->across,frame->up,{}};
+                        for (int corner = 0; corner < 4; ++corner)
+                            quad.uv[corner] = {Corners[side][corner][0],Corners[side][corner][1]};
+                        edges.push_back(quad);
+                    }
+                }
+            }
+            // The render list is kept in runs of one texture.
+            std::stable_sort(edges.begin(),edges.end(),[](const Quad& a,const Quad& b) { return a.piece < b.piece; });
+            quads.insert(quads.end(),edges.begin(),edges.end());
+            // The pane's faces where they are now, to find each corner's texture and lightmap
+            // coordinates on the face of the pane that faces out.
+            struct Face { V corner[3]; V normal; const ActorBinding::GlassFace* source; };
+            std::vector<Face> faces;
+            for (const auto& source : actor.glass_faces) {
+                Face face{};
+                face.source = &source;
+                for (int c = 0; c < 3; ++c)
+                    for (int row = 0; row < 3; ++row)
+                        face.corner[c][row] = matrix[row*4]*source.corners[c][0]+matrix[row*4+1]*source.corners[c][1]
+                            +matrix[row*4+2]*source.corners[c][2]+matrix[row*4+3];
+                for (int row = 0; row < 3; ++row)
+                    face.normal[row] = matrix[row*4]*source.normal[0]+matrix[row*4+1]*source.normal[1]+matrix[row*4+2]*source.normal[2];
+                faces.push_back(face);
+            }
+            const auto dot = [](const V& a, const V& b) { return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; };
+            bool facing_out = false;
+            for (const auto& face : faces) facing_out = facing_out || dot(face.normal,frame->normal) > 0.5f;
+            const auto surface = [&](const V& point, float out[4]) {
+                float best = -FLT_MAX;
+                for (const auto& face : faces) {
+                    if (facing_out && dot(face.normal,frame->normal) <= 0.5f) continue;
+                    const V e1{face.corner[1][0]-face.corner[0][0],face.corner[1][1]-face.corner[0][1],face.corner[1][2]-face.corner[0][2]};
+                    const V e2{face.corner[2][0]-face.corner[0][0],face.corner[2][1]-face.corner[0][1],face.corner[2][2]-face.corner[0][2]};
+                    const V d{point[0]-face.corner[0][0],point[1]-face.corner[0][1],point[2]-face.corner[0][2]};
+                    const float a = dot(e1,e1), b = dot(e1,e2), c = dot(e2,e2), p = dot(d,e1), q = dot(d,e2);
+                    const float det = a*c-b*b;
+                    if (std::fabs(det) < 1e-8f) continue;
+                    const float s = (c*p-b*q)/det, t = (a*q-b*p)/det;
+                    const float inside = std::min({1.0f-s-t,s,t});
+                    if (inside <= best) continue;
+                    best = inside;
+                    const float weight[3]{1.0f-s-t,s,t};
+                    const auto& source = *face.source;
+                    out[0] = out[1] = out[2] = out[3] = 0.0f;
+                    for (int corner = 0; corner < 3; ++corner) {
+                        out[0] += source.uv[corner][0]*weight[corner];
+                        out[1] += source.uv[corner][1]*weight[corner];
+                        out[2] += source.lightmap[corner][0]*weight[corner];
+                        out[3] += source.lightmap[corner][1]*weight[corner];
+                    }
+                    if (source.lightmap[0][0] < 0.0f) out[2] = -1.0f;
+                }
+                return best > -FLT_MAX;
+            };
+            ++panes;
+            for (std::size_t at = 0; at < quads.size();) {
+                const auto material = broken_glass_material(actor.crack_material,quads[at].piece);
+                const auto* texture = renderer.effect_material(material);
+                EffectDraw draw{static_cast<UINT>(vertices.size()),0,material};
+                draw.broken = true;
+                const int piece = quads[at].piece;
+                for (; at < quads.size() && quads[at].piece == piece; ++at) {
+                    if (!texture || texture->vtf.empty() || texture->vtf2.empty() || texture->detail == 0) continue;
+                    const auto& quad = quads[at];
+                    const float detail_scale = static_cast<float>(texture->detail >> 12)/1024.0f;
+                    const UINT cube = texture->envmap & 4095u;
+                    const float tint[3]{static_cast<float>(texture->envmap_tint & 1023u)/255.0f,
+                        static_cast<float>((texture->envmap_tint >> 10) & 1023u)/255.0f,
+                        static_cast<float>((texture->envmap_tint >> 20) & 1023u)/255.0f};
+                    EffectVertex corners[4]{};
+                    for (int corner = 0; corner < 4; ++corner) {
+                        V point = quad.start;
+                        for (int axis = 0; axis < 3; ++axis) {
+                            if (corner == 1 || corner == 2) point[axis] += quad.width[axis];
+                            if (corner >= 2) point[axis] += quad.height[axis];
+                        }
+                        float coordinates[4]{0.0f,0.0f,-1.0f,0.0f};
+                        surface(point,coordinates);
+                        auto& vertex = corners[corner];
+                        vertex.position[0] = -point[0]; vertex.position[1] = point[2]; vertex.position[2] = -point[1];
+                        float u = quad.uv[corner][0], v = quad.uv[corner][1];
+                        texture->place(u,v);
+                        vertex.uv[0] = u; vertex.uv[1] = v;
+                        vertex.opacity = 1.0f;
+                        for (int channel = 0; channel < 3; ++channel) vertex.color[channel] = tint[channel];
+                        vertex.glass[0] = coordinates[0]*detail_scale;
+                        vertex.glass[1] = coordinates[1]*detail_scale;
+                        vertex.glass[2] = coordinates[2];
+                        vertex.glass[3] = coordinates[3];
+                        vertex.glass_normal[0] = -frame->normal[0];
+                        vertex.glass_normal[1] = frame->normal[2];
+                        vertex.glass_normal[2] = -frame->normal[1];
+                        vertex.glass_normal[3] = cube == 4095u ? 0.0f : static_cast<float>(cube);
+                    }
+                    for (const int corner : {0,1,2,0,2,3}) vertices.push_back(corners[corner]);
+                    ++quads_drawn;
+                }
+                draw.count = static_cast<UINT>(vertices.size())-draw.first;
+                if (draw.count) draws.push_back(std::move(draw));
+            }
+        }
+        if (g_headless && panes) std::cout << "BROKEN_GLASS time=" << time_ << " panes=" << panes << " pieces=" << quads_drawn << "\n";
+    }
+
+    // Glass flecks, as C_TEShatterSurface throws them when a pane's panel shatters: a grid of
+    // small squares over the panel, each pushed by the blow (three in four of them) and at
+    // random, spinning, falling under 500 units of gravity and bouncing off the surfaces
+    // CParticleCollision found ahead of them, for two to five seconds, the last two fading.
+    // Each burst is worked out once, step by step as CSimple3DEmitter moves its particles.
+    struct GlassFleck {
+        int material = 0;  // effects/fleck_glass1 or 2
+        float size = 0.0f, life = 0.0f;
+        std::array<float,3> front{}, back{};
+        std::vector<std::array<float,6>> steps;  // position and angles, FleckStep apart
+    };
+    static constexpr float FleckStep = 1.0f/60.0f;
+
+    std::vector<GlassFleck> simulate_flecks(const gmod::demo::DemoEffect& effect) const {
+        using V = std::array<float,3>;
+        std::vector<GlassFleck> flecks;
+        const float size = effect.scale;
+        if (size <= 0.0f || effect.width <= 0.0f || effect.height <= 0.0f) return flecks;
+        std::uint32_t seed = static_cast<std::uint32_t>(effect.time*1000.0f)*2654435761u
+            ^ static_cast<std::uint32_t>(effect.origin[0]*7.0f+effect.origin[1]*13.0f+effect.origin[2]*17.0f);
+        const auto random = [&](float low, float high) {
+            seed = seed*1664525u+1013904223u;
+            return low+(high-low)*static_cast<float>(seed>>8)/16777216.0f;
+        };
+        // The light where it broke, blended a little toward white "to match the materials".
+        V light{1.0f,1.0f,1.0f};
+        if (gmod::ui::settings().lighting) {
+            const float origin[3]{effect.origin[0],effect.origin[1],effect.origin[2]};
+            const auto cube = ambient_at(origin,0.0f);
+            for (int channel = 0; channel < 3; ++channel) {
+                float sum = 0.0f;
+                for (int face = 0; face < 6; ++face) sum += cube.color[face][channel]/6.0f;
+                light[channel] = std::clamp(sum,0.0f,1.0f)*0.7f+0.3f;
+            }
+        }
+        const int wide = static_cast<int>(effect.width/size), high = static_cast<int>(effect.height/size);
+        if (wide <= 0 || high <= 0 || wide*high > 4096) return flecks;
+        float forward[3], right[3], up[3];
+        source_angle_vectors(effect.normal.data(),forward,right,up);
+        V position{effect.origin[0]+0.5f*size,effect.origin[1],effect.origin[2]+0.5f*size};
+        struct Moving { V at, velocity, angles; float spin; };
+        std::vector<Moving> moving;
+        float slowest = FLT_MAX, fastest = 0.0f;
+        for (int w = 0; w < wide; ++w) {
+            for (int h = 0; h < high; ++h) {
+                const V at{position[0]+right[0]*size*w+up[0]*size*h,position[1]+right[1]*size*w+up[1]*size*h,
+                           position[2]+right[2]*size*w+up[2]*size*h};
+                GlassFleck fleck;
+                fleck.material = random(0.0f,1.0f) < 0.5f ? 0 : 1;
+                V push{0.0f,0.0f,0.0f};
+                if (random(0.0f,4.0f) >= 1.0f) {
+                    push = effect.force;
+                    const float apart = (at[0]-effect.start[0])*(at[0]-effect.start[0])+(at[1]-effect.start[1])*(at[1]-effect.start[1])
+                        +(at[2]-effect.start[2])*(at[2]-effect.start[2]);
+                    if (apart > 0.0f) for (float& value : push) value *= 40.0f/apart;
+                }
+                fleck.life = random(2.0f,5.0f);
+                V velocity{push[0]+random(-25.0f,25.0f),push[1]+random(-25.0f,25.0f),push[2]+random(-25.0f,25.0f)};
+                fleck.size = std::floor(size+random(-0.5f*size,0.5f*size));
+                for (int channel = 0; channel < 3; ++channel) {
+                    fleck.front[channel] = std::floor(effect.color[channel]*light[channel])/255.0f;
+                    fleck.back[channel] = fleck.front[channel];
+                }
+                const float speed = std::sqrt(push[0]*push[0]+push[1]*push[1]+push[2]*push[2]);
+                slowest = std::min(slowest,speed); fastest = std::max(fastest,speed);
+                moving.push_back({at,velocity,effect.normal,random(-400.0f,400.0f)});
+                flecks.push_back(std::move(fleck));
+            }
+        }
+        // CParticleCollision::Setup: the surfaces in the way, looked for ahead of the blow and
+        // to either side of it over two seconds of flight.
+        constexpr float Gravity = 500.0f, Dampen = 0.3f, Epsilon = 0.01f;
+        struct Plane { V normal; float distance; };
+        std::vector<Plane> planes;
+        const auto* trace = audio_assets_ ? &audio_assets_->trace : nullptr;
+        const auto trace_segment = [&](const V& from, const V& to, gmod::source::WorldTrace::Hit& hit, float& fraction) {
+            const float direction[3]{to[0]-from[0],to[1]-from[1],to[2]-from[2]};
+            const float length = std::sqrt(direction[0]*direction[0]+direction[1]*direction[1]+direction[2]*direction[2]);
+            if (!trace || length <= 1e-5f || !trace->trace(from.data(),direction,length,hit)) return false;
+            fraction = hit.distance/length;
+            // The side of the surface the segment comes from.
+            if (hit.normal[0]*direction[0]+hit.normal[1]*direction[1]+hit.normal[2]*direction[2] > 0.0f)
+                for (float& value : hit.normal) value = -value;
+            return true;
+        };
+        {
+            const float length = std::sqrt(effect.force[0]*effect.force[0]+effect.force[1]*effect.force[1]+effect.force[2]*effect.force[2]);
+            const V way = length > 0.0f ? V{effect.force[0]/length,effect.force[1]/length,effect.force[2]/length} : V{0.0f,0.0f,0.0f};
+            float angles[3], ahead[3], side[3], above[3];
+            source_vector_angles(way.data(),angles);
+            source_angle_vectors(angles,ahead,side,above);
+            const float average = (slowest+fastest)*0.5f;
+            for (const V& dir : {way,V{side[0],side[1],side[2]},V{-side[0],-side[1],-side[2]}}) {
+                V from = effect.origin;
+                for (int step = 1; step <= 8; ++step) {
+                    const float time = 0.25f*static_cast<float>(step);
+                    V to{from[0]+dir[0]*average*0.25f,from[1]+dir[1]*average*0.25f,from[2]+dir[2]*average*0.25f};
+                    to[2] -= Gravity*0.25f*(0.5f*time*time);
+                    gmod::source::WorldTrace::Hit hit;
+                    float fraction = 1.0f;
+                    if (trace_segment(from,to,hit,fraction)) {
+                        const V normal{hit.normal[0],hit.normal[1],hit.normal[2]};
+                        const float distance = normal[0]*hit.point[0]+normal[1]*hit.point[1]+normal[2]*hit.point[2];
+                        bool known = false;
+                        for (const auto& plane : planes)
+                            known = known || (plane.normal == normal && plane.distance == distance);
+                        if (!known && planes.size() < 6) planes.push_back({normal,distance});
+                        break;
+                    }
+                    from = to;
+                }
+            }
+        }
+        // CSimple3DEmitter::SimulateParticles, a step at a time.
+        const auto anglemod = [](float a) {
+            return (360.0f/65536.0f)*static_cast<float>(static_cast<int>(a*(65536.0f/360.0f)) & 65535);
+        };
+        for (std::size_t at = 0; at < flecks.size(); ++at) {
+            auto& fleck = flecks[at];
+            auto& m = moving[at];
+            fleck.steps.push_back({m.at[0],m.at[1],m.at[2],m.angles[0],m.angles[1],m.angles[2]});
+            for (float age = FleckStep; age < fleck.life; age += FleckStep) {
+                for (float& angle : m.angles) angle += m.spin*FleckStep;
+                bool touched = false;
+                if (m.velocity != V{0.0f,0.0f,0.0f}) {
+                    m.velocity[2] -= Gravity*FleckStep;
+                    const V next{m.at[0]+m.velocity[0]*FleckStep,m.at[1]+m.velocity[1]*FleckStep,m.at[2]+m.velocity[2]*FleckStep};
+                    bool crossing = false;
+                    for (const auto& plane : planes) {
+                        const float d1 = plane.normal[0]*m.at[0]+plane.normal[1]*m.at[1]+plane.normal[2]*m.at[2]-plane.distance;
+                        const float d2 = plane.normal[0]*next[0]+plane.normal[1]*next[1]+plane.normal[2]*next[2]-plane.distance;
+                        if (d1 < -Epsilon || (d1 > Epsilon) == (d2 > Epsilon)) continue;
+                        crossing = true;
+                        break;
+                    }
+                    gmod::source::WorldTrace::Hit hit;
+                    float fraction = 1.0f;
+                    if (crossing && trace_segment(m.at,next,hit,fraction) && fraction < 1.0f) {
+                        touched = true;
+                        const float moved = (fraction-Epsilon)*FleckStep;
+                        for (int axis = 0; axis < 3; ++axis) m.at[axis] += m.velocity[axis]*moved;
+                        if (hit.normal[2] >= 0.5f && std::fabs(m.velocity[2]) <= 48.0f) {
+                            m.velocity = {0.0f,0.0f,0.0f};
+                            m.spin = 0.0f;
+                        } else {
+                            const float along = m.velocity[0]*hit.normal[0]+m.velocity[1]*hit.normal[1]+m.velocity[2]*hit.normal[2];
+                            const float keep = random(Dampen-0.1f,Dampen+0.1f);
+                            for (int axis = 0; axis < 3; ++axis)
+                                m.velocity[axis] = (m.velocity[axis]-2.0f*along*hit.normal[axis])*keep;
+                            m.spin *= -0.25f;
+                        }
+                    } else {
+                        m.at = next;
+                    }
+                }
+                // Coming to rest, it settles towards lying flat.
+                if (m.spin == 0.0f || touched) {
+                    m.angles[0] = anglemod(m.angles[0]);
+                    if (m.angles[0] < 180.0f) {
+                        if (std::fabs(m.angles[0]-90.0f) > 0.5f) m.angles[0] = 0.5f*m.angles[0]+46.0f;
+                    } else if (std::fabs(m.angles[0]-270.0f) > 0.5f) {
+                        m.angles[0] = 0.5f*m.angles[0]+135.0f;
+                    }
+                    m.angles[1] = anglemod(m.angles[1]);
+                    if (std::fabs(m.angles[1]) > 0.5f) m.angles[1] = 0.5f*m.angles[2];
+                }
+                fleck.steps.push_back({m.at[0],m.at[1],m.at[2],m.angles[0],m.angles[1],m.angles[2]});
+            }
+        }
+        return flecks;
+    }
+
+    void add_glass_flecks(Dx12Foundation& renderer, std::vector<EffectVertex>& vertices,
+                          std::vector<EffectDraw>& draws) {
+        constexpr float Longest = 5.0f;
+        const auto first = std::lower_bound(demo_.effects.begin(),demo_.effects.end(),time_-Longest,
+            [](const auto& effect,float time) { return effect.time < time; });
+        const auto eye = renderer.listener_source();
+        struct Shown { const GlassFleck* fleck; float age; float distance; std::array<float,6> pose; };
+        std::vector<Shown> shown[2];
+        for (auto effect = first; effect != demo_.effects.end() && effect->time <= time_; ++effect) {
+            if (effect->kind != "shatter") continue;
+            const auto key = static_cast<std::size_t>(effect-demo_.effects.begin());
+            auto found = glass_flecks_.find(key);
+            if (found == glass_flecks_.end()) found = glass_flecks_.emplace(key,simulate_flecks(*effect)).first;
+            const float age = time_-effect->time;
+            for (const auto& fleck : found->second) {
+                if (age >= fleck.life || fleck.steps.empty()) continue;
+                const float step = age/FleckStep;
+                const auto low = std::min(static_cast<std::size_t>(step),fleck.steps.size()-1);
+                const auto high = std::min(low+1,fleck.steps.size()-1);
+                const float blend = std::clamp(step-static_cast<float>(low),0.0f,1.0f);
+                std::array<float,6> pose{};
+                for (int i = 0; i < 6; ++i) pose[i] = fleck.steps[low][i]+(fleck.steps[high][i]-fleck.steps[low][i])*(i < 3 ? blend : 0.0f);
+                float distance = 0.0f;
+                for (int axis = 0; axis < 3; ++axis) distance += (pose[axis]-eye[axis])*(pose[axis]-eye[axis]);
+                shown[fleck.material].push_back({&fleck,age,distance,pose});
+            }
+        }
+        int drawn = 0;
+        for (int material = 0; material < 2; ++material) {
+            auto& list = shown[material];
+            if (list.empty()) continue;
+            std::stable_sort(list.begin(),list.end(),[](const Shown& a,const Shown& b) { return a.distance > b.distance; });
+            const char* name = material == 0 ? "effects/fleck_glass1" : "effects/fleck_glass2";
+            const auto* texture = renderer.effect_material(name);
+            if (!texture || texture->vtf.empty()) continue;
+            EffectDraw draw{static_cast<UINT>(vertices.size()),0,name,false,false,true};
+            for (const auto& item : list) {
+                const auto& fleck = *item.fleck;
+                const float remaining = fleck.life-item.age;
+                const float fade = remaining >= 2.0f ? 1.0f : remaining*0.5f;
+                if (fade < 0.001f) continue;
+                float normal[3], width[3], height[3];
+                source_angle_vectors(&item.pose[3],normal,width,height);
+                const float toward = (item.pose[0]-eye[0])*normal[0]+(item.pose[1]-eye[1])*normal[1]+(item.pose[2]-eye[2])*normal[2];
+                const auto& color = toward <= 0.0f ? fleck.front : fleck.back;
+                const float uvs[4][2]{{0.0f,1.0f},{0.0f,0.0f},{1.0f,0.0f},{1.0f,1.0f}};
+                float corners[4][3];
+                for (int axis = 0; axis < 3; ++axis) {
+                    corners[0][axis] = item.pose[axis];
+                    corners[1][axis] = corners[0][axis]+width[axis]*fleck.size;
+                    corners[2][axis] = corners[1][axis]+height[axis]*fleck.size;
+                    corners[3][axis] = corners[2][axis]-width[axis]*fleck.size;
+                }
+                for (const int corner : {0,1,2,0,2,3}) {
+                    const float* p = corners[corner];
+                    vertices.push_back({{-p[0],p[2],-p[1]},{uvs[corner][0],uvs[corner][1]},fade,0.0f,
+                                        {color[0],color[1],color[2]}});
+                }
+                ++drawn;
+            }
+            draw.count = static_cast<UINT>(vertices.size())-draw.first;
+            if (draw.count) draws.push_back(std::move(draw));
+        }
+        if (g_headless && drawn) std::cout << "GLASS_FLECKS time=" << time_ << " drawn=" << drawn << "\n";
     }
 
     // Where a recorded light bar is, in the map's space: its car's place, that car's
@@ -10685,6 +11686,84 @@ private:
             }
         }
 
+        // The recording player's own gun handling: reloads, the dry-fire click, drawing and
+        // holstering are animation events of the view model (CL_EVENT_SOUND naming a
+        // sound.Add script). The owner's game plays them itself, so the server never sends
+        // them to the recorder and the demo holds none; play each one when the networked
+        // sequence reaches it.
+        if (demo_.recorder_player >= 0 && !demo_.view_model.empty() && outfit_
+            && !outfit_->registry.sound_scripts.empty()) {
+            const auto& recorder = demo_.players[static_cast<std::size_t>(demo_.recorder_player)];
+            const auto& keys = demo_.view_model;
+            const auto restarted = [&](std::size_t at) {
+                return at == 0 || gmod::demo::view_model_restarted(keys[at - 1], keys[at]);
+            };
+            // Start from the run of the sequence still playing at `previous`.
+            std::size_t at = static_cast<std::size_t>(std::upper_bound(keys.begin(), keys.end(), previous,
+                [](float value, const gmod::demo::ViewModelKey& key) { return value < key.time; }) - keys.begin());
+            if (at > 0) --at;
+            while (at > 0 && !restarted(at)) --at;
+            for (; at < keys.size() && keys[at].time <= time_; ++at) {
+                if (!restarted(at)) continue;
+                const auto& key = keys[at];
+                if (key.model <= 0 || key.rate <= 0.0f || (key.effects & 32) != 0) continue;
+                const auto path = demo_.model_paths_by_index.find(key.model);
+                if (path == demo_.model_paths_by_index.end()) continue;
+                const auto known = outfit_->view_model_ids.find(normalize_clothing_model_path(path->second));
+                if (known == outfit_->view_model_ids.end()) continue;
+                const auto& animation = *outfit_->view_models[static_cast<std::size_t>(known->second)].animation;
+                if (key.sequence < 0 || key.sequence >= static_cast<int>(animation.sequence_count())
+                    || animation.is_looping(key.sequence)) continue;
+                const auto& events = animation.events(key.sequence);
+                if (events.empty()) continue;
+                // Melee weapons and other items keep their own reconstructed sounds.
+                const auto held = gmod::demo::held_weapon_at(demo_, recorder, key.time);
+                const auto* info = swep_info_for(held.class_name);
+                if (!info || !info->gun) continue;
+                std::size_t next = at + 1;
+                while (next < keys.size() && !restarted(next)) ++next;
+                const float ends = next < keys.size() ? keys[next].time : std::numeric_limits<float>::max();
+                const std::vector<float> parameters(animation.pose_parameter_count(), 0.0f);
+                const float length = std::max(animation.duration(key.sequence, parameters), 0.01f) / key.rate;
+                for (const auto& event : events) {
+                    if (event.event != 5004 && event.name != "AE_CL_PLAYSOUND") continue;
+                    const float when = key.time + std::clamp(event.cycle, 0.0f, 1.0f) * length;
+                    if (when <= previous || when > time_ || when >= ends) continue;
+                    // Handling sounds last a second or two: after a seek only the ones still
+                    // ringing are worth starting part-way through.
+                    if (restoring && time_ - when > 2.0f) continue;
+                    std::string name = event.options;
+                    std::transform(name.begin(), name.end(), name.begin(),
+                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    const gmod::demo::GunSoundEntry* entry = nullptr;
+                    gmod::demo::GunSoundEntry direct;
+                    if (const auto script = outfit_->registry.sound_scripts.find(name);
+                        script != outfit_->registry.sound_scripts.end()) {
+                        entry = &script->second;
+                    } else if (name.find('/') != std::string::npos) {
+                        // Some events name the file itself ("sound/physics/...wav").
+                        if (name.rfind("sound/", 0) == 0) name.erase(0, 6);
+                        direct.files.push_back(name);
+                        direct.level = 75.0f;
+                        entry = &direct;
+                    } else {
+                        continue;
+                    }
+                    gmod::demo::PlayerPose pose;
+                    if (!gmod::demo::sample_player(recorder, when, pose)) continue;
+                    const float position[3]{pose.x, pose.y, pose.z + 56.0f};
+                    if (!within(position[0], position[1], position[2],
+                                sound_radius(static_cast<int>(entry->level), 3000.0f))) continue;
+                    audio.elapsed = restoring ? std::max(0.0f, time_ - when) : 0.0f;
+                    const auto& file = pick(entry->files);
+                    audio.level_sound(file, position, entry->level, entry->volume, jitter());
+                    std::cout << "VIEW_MODEL_SOUND time=" << when << " sequence="
+                        << animation.sequence_name(key.sequence) << " script=" << event.options
+                        << " file=" << file << "\n";
+                }
+            }
+        }
+
         // Footsteps: Source steps every 0.4 s walking and 0.3 s running; the server mutes
         // them while crouching. Skipped at fast playback, where they would only be noise.
         audio.elapsed = 0.0f;
@@ -11232,6 +12311,101 @@ private:
     std::wstring follow_name() const {
         if (follow_ < 0) return {};
         return to_wide(display_name(static_cast<std::size_t>(follow_)));
+    }
+
+    // The dispatcher computer's name for an incident (DispatcherEmergency:GetTypeText).
+    static std::string incident_title(const gmod::demo::DemoData::DispatchIncident& incident) {
+        if (!incident.name.empty()) return incident.name;
+        const std::string caller = incident.caller.empty() ? "Unknown Caller" : incident.caller;
+        const std::string location = incident.location.empty() ? "Unknown" : incident.location;
+        const auto starts = [&](const char* prefix) { return incident.message.rfind(prefix, 0) == 0; };
+        if (starts("[Life Alert]")) return "Life Alert by " + caller;
+        if (starts("[Burglar Alarm]")) return "Burglar Alarm at " + location;
+        if (starts("[Fire Alert]")) return "Fire Alert at " + location;
+        if (starts("[Panic Alarm] A panic button has been pressed")) return "Panic by " + caller;
+        if (starts("[Bank Alarm]")) return "Bank Robbery";
+        if (starts("[Police Alert]")) return "Police Alert";
+        if (starts("11-95 Routine Traffic Stop")) return "Traffic Stop at " + location;
+        if (starts("[911 Call]")) return "911 Call by " + caller;
+        if (starts("[Car Alarm]")) return "Car Alarm at " + location;
+        if (starts("[Eviction]")) return "Eviction at " + location;
+        return "Incident Report by " + caller;
+    }
+
+    // Red for people in danger, amber for alarms, blue for everything else.
+    static COLORREF dispatch_color(const std::string& message) {
+        const auto starts = [&](const char* prefix) { return message.rfind(prefix, 0) == 0; };
+        if (starts("[Panic Alarm]") || starts("[Life Alert]") || starts("[Police Alert]")) return RGB(236, 76, 76);
+        if (starts("[Burglar Alarm]") || starts("[Car Alarm]") || starts("[Bank Alarm]") || starts("[Fire Alert]")) {
+            return RGB(240, 168, 48);
+        }
+        return RGB(84, 152, 240);
+    }
+
+    std::string entity_person(int entity, float time) const {
+        const int player = gmod::demo::player_index_at(demo_, entity, time);
+        if (player < 0) return "#" + std::to_string(entity);
+        return person_name(static_cast<std::size_t>(player), time);
+    }
+
+    // Dispatch lane: the incidents on the dispatcher's list, and the panic buttons and 911
+    // broadcasts that did not open one (when the recording player did not get the list).
+    gmod::ui::TimelineLane dispatch_lane() const {
+        gmod::ui::TimelineLane lane{L"Dispatch", {}};
+        for (const auto& incident : demo_.dispatch_incidents) {
+            std::string label = incident_title(incident);
+            if (!incident.message.empty() && incident.message != label) label += " \xE2\x80\x94 " + incident.message;
+            // Incidents stay open for minutes and overlap: dimmed, so their start ticks read.
+            const float end = incident.end < 0.0f ? demo_.duration : incident.end;
+            lane.marks.push_back({incident.start, end, end, dispatch_color(incident.message), to_wide(label)});
+        }
+        for (const auto& alert : demo_.dispatch_alerts) {
+            const bool listed = std::any_of(demo_.dispatch_incidents.begin(), demo_.dispatch_incidents.end(),
+                [&](const auto& incident) { return std::fabs(incident.start - alert.time) <= 3.0f; });
+            if (listed) continue;
+            const std::string who = alert.entity > 0 ? entity_person(alert.entity, alert.time) : std::string();
+            std::string label;
+            if (alert.panic) {
+                label = "Panic by " + (who.empty() ? std::string("Unknown Caller") : who);
+            } else {
+                gmod::demo::DemoData::DispatchIncident call;
+                call.caller = gmod::demo::player_index_at(demo_, alert.entity, alert.time) >= 0 ? who : std::string();
+                call.message = alert.message;
+                call.location = alert.zone;
+                label = incident_title(call);
+                if (!alert.message.empty()) label += " \xE2\x80\x94 " + alert.message;
+            }
+            lane.marks.push_back({alert.time, alert.time, -1.0f,
+                                  alert.panic ? RGB(236, 76, 76) : dispatch_color(alert.message), to_wide(label)});
+        }
+        return lane;
+    }
+
+    // Phone lane: calls ringing (dim) then talking; only those of `player` when one is given.
+    gmod::ui::TimelineLane phone_lane(int player) const {
+        gmod::ui::TimelineLane lane{L"Phone", {}};
+        for (const auto& call : demo_.phone_calls) {
+            if (player >= 0 && gmod::demo::player_index_at(demo_, call.caller, call.start) != player
+                && gmod::demo::player_index_at(demo_, call.callee, call.start) != player) {
+                continue;
+            }
+            const float end = call.end < 0.0f ? demo_.duration : call.end;
+            std::string label = entity_person(call.caller, call.start) + " \xE2\x86\x92 " + entity_person(call.callee, call.start);
+            if (!call.caller_id.empty()) label += " (caller ID " + call.caller_id + ")";
+            if (call.connected < 0.0f) label += ", not answered";
+            lane.marks.push_back({call.start, std::max(end, call.start + 0.01f),
+                                  call.connected < 0.0f ? end : call.connected, RGB(72, 200, 120), to_wide(label)});
+        }
+        return lane;
+    }
+
+    // Rebuilds the playback bar's lanes when whom the view follows changes.
+    void sync_timeline_lanes() {
+        if (!timeline_) return;
+        const int player = follow_ >= 0 && !free_view_ ? follow_ : -1;
+        if (timeline_lanes_for_ == player) return;
+        timeline_lanes_for_ = player;
+        timeline_->set_lanes({dispatch_lane(), phone_lane(player)});
     }
 
 public:
@@ -12752,8 +13926,15 @@ public:
         const auto& options = gmod::ui::settings();
         state.vehicle_camera = vehicle_camera_.active && !free_view_;
         state.vehicle_free_look = vehicle_camera_.free_look;
+        if (free_view_ && g_free_speed_changed != 0 && GetTickCount() - g_free_speed_changed < 1500)
+            state.toast = L"Free view speed: " + std::to_wstring(options.free_speed) + L"%";
         if (GetTickCount() - started_ticks_ < 15000) {
-            state.hint = L"F1: all controls    Hold P: players    TAB: playback    Tap SHIFT: play/pause    Click: select    Double-click: follow    ESC: options    `: console    F: free view    R: third person";
+            using gmod::ui::KeyAction;
+            const auto key = [&](KeyAction action) { return options.keys_text(action); };
+            state.hint = L"F1: all controls    Hold " + key(KeyAction::PlayerList) + L": players    "
+                + key(KeyAction::Playback) + L": playback    Tap " + key(KeyAction::PlayPause)
+                + L": play/pause    Click: select    Double-click: follow    ESC: options    `: console    "
+                + key(KeyAction::FreeView) + L": free view    " + key(KeyAction::Person) + L": third person";
         }
         if (options.car_speed && follow_ >= 0 && !free_view_) {
             if (const auto speed = vehicle_speed(static_cast<std::size_t>(follow_))) {
@@ -12818,10 +13999,41 @@ private:
 
     // Playback is mouse-only (the timeline bar, toggled with Tab). Keys switch views;
     // Esc opens the options menu.
+    // A press of any key bound to the action (Controls settings page).
+    bool action_edge(gmod::ui::KeyAction action) {
+        const bool down = gmod::ui::settings().key_held(action);
+        bool& was = action_was_down_[static_cast<std::size_t>(action)];
+        const bool pressed = down && !was;
+        was = down;
+        return pressed;
+    }
+
     void handle_keys() {
+        using gmod::ui::KeyAction;
         const bool escape = edge(VK_ESCAPE);
         if (g_text_input) {
             // The console owns the keyboard.
+            return;
+        }
+        // The Controls settings page is waiting for a key to bind: the next key or extra mouse
+        // button pressed is it (Esc cancels). Left / right click stay with the menu, and
+        // F1 and the console key stay fixed.
+        if (esc_open_ && esc_menu_ && esc_menu_->capturing_key()) {
+            if (escape) {
+                esc_menu_->capture_key(VK_ESCAPE);
+                return;
+            }
+            const bool focused = GetForegroundWindow() == window_;
+            for (int key = VK_CANCEL; key <= 0xFE; ++key) {
+                const bool pressed = edge(key) && focused;
+                if (!pressed || key == VK_ESCAPE || key == VK_F1) continue;
+                if (key == VK_LBUTTON || key == VK_RBUTTON) continue;
+                // Left / right Shift, Ctrl and Alt bind as plain Shift, Ctrl and Alt.
+                if (key >= VK_LSHIFT && key <= VK_RMENU) continue;
+                if (MapVirtualKeyW(static_cast<UINT>(key), MAPVK_VK_TO_VSC) == 0x29) continue;  // console key
+                esc_menu_->capture_key(key);
+                break;
+            }
             return;
         }
         if (escape && !g_esc_consumed) {
@@ -12834,37 +14046,45 @@ private:
         }
         if (esc_open_) return;
         if (edge('C') && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && player_card_) player_card_->copy_selection();
-        if (edge('F')) set_free_view(!free_view_);
-        // The server's own keys (its keybindings module): Q shows the inventory, T is the
-        // trunk, H mutes the radio.
-        if (edge('Q')) inventory_open_ = !inventory_open_;
-        if (edge('H')) radio_muted_ = !radio_muted_;
-        if (edge('T')) storage_open_ = !storage_open_;
-        if (edge('R')) {
+        if (action_edge(KeyAction::FreeView)) set_free_view(!free_view_);
+        // Free view speed up / down (+ / -, main row or keypad) step like one notch of the
+        // wheel. Both are read every frame so a press made in another view never fires later.
+        const bool faster = action_edge(KeyAction::SpeedUp);
+        const bool slower = action_edge(KeyAction::SpeedDown);
+        if (free_view_ && faster) g_chase_wheel += WHEEL_DELTA;
+        if (free_view_ && slower) g_chase_wheel -= WHEEL_DELTA;
+        // The server's own keys by default (its keybindings module): Q shows the inventory,
+        // T is the trunk, H mutes the radio.
+        if (action_edge(KeyAction::Inventory)) inventory_open_ = !inventory_open_;
+        if (action_edge(KeyAction::RadioMute)) radio_muted_ = !radio_muted_;
+        if (action_edge(KeyAction::Storage)) storage_open_ = !storage_open_;
+        if (action_edge(KeyAction::Person)) {
             update_vehicle_view();
             vehicle_camera_.toggle(first_person_);
         }
         // Hold P for the player list; Tab shows or hides the playback bar.
-        const bool list_down = (GetAsyncKeyState('P') & 0x8000) != 0 || player_list_pinned_;
+        const bool list_down = gmod::ui::settings().key_held(KeyAction::PlayerList) || player_list_pinned_;
         if (list_down && !player_list_open_) {
             open_player_list();
         } else if (!list_down && player_list_open_) {
             close_player_list(true);
         }
-        if (edge(VK_TAB)) {
+        if (action_edge(KeyAction::Playback)) {
             if (controls_open_) close_controls(true);
             else open_controls();
         }
-        // A quick tap of Shift plays or pauses; holding it (the free-view speed boost) or
-        // using it with another key does not.
-        const bool shift_down = GetForegroundWindow() == window_ && (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        // A quick tap of the play / pause key (Shift) plays or pauses; holding it (Shift is
+        // also the free-view speed boost) or using it with another key does not.
+        const auto play_keys = gmod::ui::settings().keys_for(KeyAction::PlayPause);
+        const bool shift_down = GetForegroundWindow() == window_ && gmod::ui::settings().key_held(KeyAction::PlayPause);
         if (shift_down) {
             if (shift_down_at_ == 0) {
                 shift_down_at_ = GetTickCount();
                 shift_spoiled_ = false;
             }
             for (int key = 0x08; key <= 0xFE && !shift_spoiled_; ++key) {
-                if (key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT) continue;
+                if (key == play_keys[0] || key == play_keys[1]) continue;
+                if (key >= VK_LSHIFT && key <= VK_RMENU) continue;  // left / right copies of Shift, Ctrl, Alt
                 if (key >= VK_LBUTTON && key <= VK_XBUTTON2) continue;
                 if (GetAsyncKeyState(key) & 0x8000) shift_spoiled_ = true;
             }
@@ -13018,6 +14238,8 @@ private:
                     ragdoll_origin_[index] = {origin[0], origin[1], origin[2]};
                     ragdoll_model_[index] = normalize_clothing_model_path(path->second);
                     animation_time_[index] = -1.0f;
+                    face_weights_.clear();
+                    renderer.set_flex_weights(index, face_weights_);
                     continue;
                 }
             }
@@ -13130,7 +14352,131 @@ private:
                 }
             }
             renderer.set_bone_palette(index, palette_scratch_);
+            update_face(renderer, index, player.model >= 0 ? player.model : fallback_model_);
         }
+    }
+
+    // How loud a player's voice is at `time_` (0..1, near GMod's Player:VoiceVolume), from
+    // the level of the recorded clip they are speaking in; 0 when they are silent.
+    float voice_volume(std::size_t player) {
+        const auto first = std::lower_bound(
+            demo_.voice.begin(), demo_.voice.end(), time_ - max_voice_duration_,
+            [](const gmod::demo::DemoVoiceClip& clip, float value) { return clip.time < value; });
+        float loudest = 0.0f;
+        for (auto it = first; it != demo_.voice.end() && it->time <= time_; ++it) {
+            if (it->player != static_cast<int>(player) || time_ >= it->time + it->duration) continue;
+            const auto clip = static_cast<std::size_t>(it - demo_.voice.begin());
+            if (voice_levels_.size() != demo_.voice.size()) {
+                voice_levels_.assign(demo_.voice.size(), {});
+                voice_levels_read_.assign(demo_.voice.size(), 0);
+            }
+            if (!voice_levels_read_[clip]) {
+                voice_levels_read_[clip] = 1;
+                voice_levels_[clip] = voice_levels(it->file);
+            }
+            const auto& levels = voice_levels_[clip];
+            if (levels.empty()) continue;
+            // Between the centres of the windows either side, so the mouth does not step.
+            const float at = std::max((time_ - it->time) / VoiceLevelWindow - 0.5f, 0.0f);
+            const auto low = std::min(static_cast<std::size_t>(at), levels.size() - 1);
+            const auto high = std::min(low + 1, levels.size() - 1);
+            const float share = std::clamp(at - static_cast<float>(low), 0.0f, 1.0f);
+            loudest = std::max(loudest, levels[low] + (levels[high] - levels[low]) * share);
+        }
+        return loudest;
+    }
+
+    static constexpr float VoiceLevelWindow = 0.02f;
+    // A voice clip's loudness per VoiceLevelWindow seconds: six times the window's RMS level,
+    // at most 1 (recorded speech sits between 0.03 and 0.09 RMS, opening the mouth a half to
+    // all the way, as GMod's VoiceVolume does).
+    static std::vector<float> voice_levels(const std::filesystem::path& file) {
+        std::vector<float> levels;
+        std::ifstream in(file, std::ios::binary);
+        std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const auto u32 = [&](std::size_t at) {
+            std::uint32_t value = 0;
+            if (at + 4 <= bytes.size()) std::memcpy(&value, bytes.data() + at, 4);
+            return value;
+        };
+        const auto u16 = [&](std::size_t at) {
+            std::uint16_t value = 0;
+            if (at + 2 <= bytes.size()) std::memcpy(&value, bytes.data() + at, 2);
+            return value;
+        };
+        if (bytes.size() < 12 || std::memcmp(bytes.data(), "RIFF", 4) != 0 || std::memcmp(bytes.data() + 8, "WAVE", 4) != 0)
+            return levels;
+        std::uint16_t format = 0, channels = 0, bits = 0;
+        std::uint32_t rate = 0;
+        std::size_t data = 0, data_size = 0;
+        for (std::size_t at = 12; at + 8 <= bytes.size();) {
+            const auto size = static_cast<std::size_t>(u32(at + 4));
+            if (std::memcmp(bytes.data() + at, "fmt ", 4) == 0) {
+                format = u16(at + 8);
+                channels = u16(at + 10);
+                rate = u32(at + 12);
+                bits = u16(at + 22);
+            } else if (std::memcmp(bytes.data() + at, "data", 4) == 0) {
+                data = at + 8;
+                data_size = std::min(size, bytes.size() - data);
+                break;
+            }
+            at += 8 + size + (size & 1);
+        }
+        if (format != 1 || bits != 16 || channels == 0 || rate == 0 || data == 0) return levels;
+        const std::size_t frame = channels * 2u;
+        const std::size_t frames = data_size / frame;
+        const std::size_t window = std::max<std::size_t>(static_cast<std::size_t>(rate * VoiceLevelWindow), 1);
+        for (std::size_t start = 0; start < frames; start += window) {
+            const auto end = std::min(frames, start + window);
+            double sum = 0.0;
+            for (std::size_t i = start; i < end; ++i) {
+                const float sample = static_cast<std::int16_t>(u16(data + i * frame)) / 32768.0f;
+                sum += sample * sample;
+            }
+            levels.push_back(std::min(1.0f, 6.0f * static_cast<float>(std::sqrt(sum / static_cast<double>(end - start)))));
+        }
+        return levels;
+    }
+
+    // The engine blinks every few seconds (C_BaseFlex): here once in each four-second span,
+    // at a moment fixed by the player and the span so seeking shows the same blinks.
+    static float blink_weight(std::size_t player, float time) {
+        constexpr float Span = 4.0f, Duration = 0.2f;
+        const float span = std::floor(time / Span);
+        std::uint32_t hash = static_cast<std::uint32_t>(player) * 0x9E3779B1u
+            ^ static_cast<std::uint32_t>(static_cast<std::int32_t>(span)) * 0x85EBCA77u;
+        hash ^= hash >> 15;
+        hash *= 0x2C1B3C6Du;
+        hash ^= hash >> 12;
+        const float start = span * Span + 0.5f + 3.0f * static_cast<float>(hash & 0xFFFFu) / 65535.0f;
+        const float into = time - start;
+        return into >= 0.0f && into < Duration ? std::sin(3.14159265f * into / Duration) : 0.0f;
+    }
+
+    // A player's face for this frame: the base gamemode's MouthMoveAnimation (the jaw and lips
+    // open with the voice, weight VoiceVolume * 2) and the engine's blinking, through the
+    // model's flex rules.
+    void update_face(Dx12Foundation& renderer, std::size_t index, int model) {
+        const auto found = outfit_ ? outfit_->faces.find(model) : decltype(outfit_->faces.end()){};
+        if (!outfit_ || found == outfit_->faces.end()) {
+            face_weights_.clear();
+            renderer.set_flex_weights(index, face_weights_);
+            return;
+        }
+        const auto& face = *found->second;
+        face_controllers_.assign(face.controllers().size(), 0.0f);
+        const float mouth = std::clamp(2.0f * voice_volume(index), 0.0f, 2.0f);
+        for (const char* name : {"jaw_drop", "left_part", "right_part", "left_mouth_drop", "right_mouth_drop"})
+            if (const int controller = face.controller(name); controller >= 0)
+                face_controllers_[static_cast<std::size_t>(controller)] = mouth;
+        if (const int controller = face.controller("blink"); controller >= 0)
+            face_controllers_[static_cast<std::size_t>(controller)] = blink_weight(index, time_);
+        face.weights(face_controllers_, face_weights_);
+        if (g_face_camera && static_cast<int>(index) == follow_)
+            std::cout << "FACE player=" << index << " time=" << time_ << " mouth=" << mouth << " moving="
+                      << std::count_if(face_weights_.begin(), face_weights_.end(), [](float w) { return w != 0.0f; }) << "\n";
+        renderer.set_flex_weights(index, face_weights_);
     }
 
     // Players entering view network their weapon and gesture states as they appear, which
@@ -14023,6 +15369,8 @@ private:
                     cached = PlacedAmbient{matrix,ambient_around(matrix,actor.light_center,actor.light_extent)};
                 }
                 pose.ambient = cached->ambient;
+                if (!actor.crack_material.empty() && gmod::demo::glass_at(prop,time_))
+                    pose.lamps.indicators[3] = GlassLampState;
                 if(actor.palette>=0 && !prop.animations.empty()) update_bank_shutter_palette(renderer,actor,prop);
             } else if (actor.kind == 5 || actor.kind == 10) {
                 gmod::demo::PlayerPose player;
@@ -14223,6 +15571,13 @@ private:
             if (gmod::demo::sample_player_look(demo_,follow_,time_,pitch,yaw))
                 vehicle_look=std::array<float,2>{pitch,yaw};
         }
+        if (g_face_camera && follow_ >= 0 && !free_view_) {
+            gmod::demo::PlayerPose pose;
+            if (gmod::demo::sample_player(demo_.players[static_cast<std::size_t>(follow_)],time_,pose)) {
+                vehicle_look = std::array<float,2>{3.0f, pose.yaw + 180.0f};
+                follow_height = (pose.flags & 2) != 0 ? 46.0f : 64.0f;
+            }
+        }
         renderer.set_follow(follow_ >= 0 && !free_view_ ? last_follow_ : std::nullopt,follow_height,vehicle_look);
         renderer.set_first_person(view);
         renderer.set_flash_opacity(gmod::ui::settings().flashbang_screen && view && follow_ >= 0
@@ -14285,8 +15640,11 @@ private:
             if (vehicle_camera_.active) text += vehicle_camera_.free_look ? L" | FreeLook: ON" : L" | FreeLook: OFF";
         }
         if (!use_doors_) text += L" | doors closed";
-        text += vehicle_camera_.active ? L" | F free view, R FreeLook, hold P players"
-                                       : L" | F free view, R 1st/3rd person, hold P players";
+        using gmod::ui::KeyAction;
+        const auto& options = gmod::ui::settings();
+        text += L" | " + options.keys_text(KeyAction::FreeView) + L" free view, " + options.keys_text(KeyAction::Person)
+            + (vehicle_camera_.active ? L" FreeLook, hold " : L" 1st/3rd person, hold ")
+            + options.keys_text(KeyAction::PlayerList) + L" players";
         return text;
     }
 
@@ -14334,6 +15692,10 @@ private:
     std::vector<gmod::source::model::PlayerAnimator::State> animation_states_;
     std::vector<float> animation_time_;  // demo time of each player's last update, -1 = idle
     std::vector<gmod::source::model::Matrix3x4> palette_scratch_;
+    std::vector<float> face_controllers_, face_weights_;
+    // Loudness of each voice clip (see voice_levels), read the first time it is spoken.
+    std::vector<std::vector<float>> voice_levels_;
+    std::vector<char> voice_levels_read_;
     // First-person view model this frame (vm_id_ < 0 when none is shown).
     int vm_id_ = -1;
     int vm_player_ = -1;
@@ -14366,6 +15728,7 @@ private:
     bool reverse_ = false;
     bool resume_after_scrub_ = false;
     std::unique_ptr<gmod::ui::TimelineBar> timeline_;
+    int timeline_lanes_for_ = -2;  // the player the phone lane was built for; -1 everyone, -2 not built
     bool use_doors_ = true;
     struct ActiveMuzzle { int player; std::array<float,3> point; };
     struct RecordedDecal {
@@ -14378,11 +15741,22 @@ private:
     bool smoke_built_ = false;
     std::vector<float> view_shots_, recorder_shots_;
     bool view_shots_built_ = false, recorder_shots_built_ = false;
+    float recorder_tracer_speed_ = 0.0f;
     std::vector<gmod::demo::DemoEffect> muzzle_smoke_;
     std::vector<RecordedDecal> decals_;
+    // Each shattered panel's flecks, by its place in the demo's effects (see simulate_flecks).
+    std::unordered_map<std::size_t,std::vector<GlassFleck>> glass_flecks_;
     std::set<std::pair<std::size_t,int>> missing_ragdolls_logged_;
     std::set<std::size_t> missing_brush_poses_logged_;
     bool decals_built_ = false;
+    // Ropes and physgun beams: the entities their ends hang from, by entity index.
+    bool entity_lookup_built_ = false;
+    std::unordered_map<int, std::vector<std::size_t>> props_by_entity_, players_by_entity_, ragdolls_by_entity_;
+    std::unordered_map<int, std::size_t> ropes_by_entity_;
+    struct RopeLight { bool valid = false; bool lighting = true; std::array<float,3> at{}; float color[3]{1,1,1}; };
+    std::vector<RopeLight> rope_light_;
+    std::map<std::string, std::vector<EffectVertex>> rope_batches_;
+    int last_ropes_logged_ = -1, last_beams_logged_ = -1;
     std::unordered_map<int,float> last_flash_log_;
     int speed_index_ = 2;
     int follow_ = -1;
@@ -14470,6 +15844,7 @@ private:
     float last_voice_time_ = 0.0f;
     float max_voice_duration_ = 0.0f;
     std::array<bool, 256> key_was_down_{};
+    std::array<bool, gmod::ui::KeyActionCount> action_was_down_{};
 };
 
 // GMod's own SWEPs name themselves with a "#token" (SWEP.PrintName = "#weapon_fists"); the game
@@ -14622,23 +15997,45 @@ LoadedScene load_scene(
             reads.push_back(std::async(std::launch::async, [&seat] {
                 const auto bones = gmod::source::model::read_bones(seat.status.mdl);
                 const auto entries = gmod::source::model::read_attachments(seat.status.mdl);
+                // The car is drawn in its idle pose, not its reference pose, and on some models
+                // (the fire truck) the idle turns the root bone a quarter turn. Attachments
+                // follow the pose the car is drawn in, or the seat lands beside the car.
+                std::vector<gmod::source::model::Matrix3x4> idle;
+                try {
+                    auto ani = seat.status.mdl;
+                    ani.replace_extension(".ani");
+                    const gmod::source::model::AnimationModel animation(seat.status.mdl, ani);
+                    if (animation.sequence_count() > 0 && animation.bones().size() == bones.size()) {
+                        // As update_vehicle_palette draws a car the server sent no pose for.
+                        std::vector<float> parameters(animation.pose_parameter_count(), 0.0f);
+                        for (std::size_t index = 0; index < parameters.size(); ++index)
+                            parameters[index] = animation.pose_parameter_raw(index, 0.5f);
+                        std::vector<gmod::source::model::BonePose> pose;
+                        animation.sample_with_layers(0, parameters, 0.0f, pose);
+                        gmod::source::model::SkeletonPoser(animation.bones(), animation).palette(pose, idle);
+                    }
+                } catch (const std::exception&) {
+                    idle.clear();
+                }
+                const auto at_attachment = [&](const gmod::source::model::Attachment& value) {
+                    const auto bone = static_cast<std::size_t>(value.bone);
+                    auto placed = rigid_compose(rigid_inverse(bones[bone].pose_to_bone), value.local);
+                    if (bone < idle.size()) placed = rigid_compose(idle[bone], placed);
+                    return placed;
+                };
                 const auto entry = std::find_if(entries.begin(),entries.end(),[](const auto& value) {
                     return value.name == "vehicle_feet_passenger0";
                 });
                 if (entry != entries.end() && entry->bone >= 0
                     && static_cast<std::size_t>(entry->bone) < bones.size()) {
-                    seat.attachment = rigid_compose(
-                        rigid_inverse(bones[static_cast<std::size_t>(entry->bone)].pose_to_bone),
-                        entry->local);
+                    seat.attachment = at_attachment(*entry);
                 }
                 const auto engine = std::find_if(entries.begin(),entries.end(),[](const auto& value) {
                     return value.name == "vehicle_engine";
                 });
                 if (engine != entries.end() && engine->bone >= 0
                     && static_cast<std::size_t>(engine->bone) < bones.size()) {
-                    seat.engine = rigid_compose(
-                        rigid_inverse(bones[static_cast<std::size_t>(engine->bone)].pose_to_bone),
-                        engine->local);
+                    seat.engine = at_attachment(*engine);
                 }
             }));
         }
@@ -14982,6 +16379,7 @@ LoadedScene load_scene(
             }
             if (parsed.envmap_mask.empty()) parsed.envmap_mask = parent.envmap_mask;
             if (parsed.bump_map.empty()) parsed.bump_map = parent.bump_map;
+            if (parsed.crack_material.empty()) parsed.crack_material = parent.crack_material;
             {
                 const unsigned inherited = parent.states_envmap & ~parsed.states_envmap;
                 if (inherited & 1u) std::copy(std::begin(parent.envmap_tint), std::end(parent.envmap_tint), std::begin(parsed.envmap_tint));
@@ -15030,7 +16428,8 @@ LoadedScene load_scene(
         // file extension; the engine accepts all of them.
         for (std::string* texture : {&parsed.base_texture, &parsed.base_texture2, &parsed.iris,
                                      &parsed.blend_modulate_texture, &parsed.normal_map, &parsed.dudv_map,
-                                     &parsed.envmap, &parsed.envmap_mask, &parsed.bump_map, &parsed.detail}) {
+                                     &parsed.envmap, &parsed.envmap_mask, &parsed.bump_map, &parsed.detail,
+                                     &parsed.crack_material}) {
             std::replace(texture->begin(), texture->end(), '\\', '/');
             while (texture->find("//") != std::string::npos) texture->erase(texture->find("//"), 1);
             if (texture->rfind("materials/", 0) == 0) texture->erase(0, 10);
@@ -15348,6 +16747,13 @@ LoadedScene load_scene(
             for(int model:models) {
                 const auto status=assets.resolve_model(demo->models.at(model));
                 if(!status.has_mdl) continue;
+                try {
+                    auto face = std::make_shared<gmod::source::model::ModelFlexes>(
+                        gmod::source::model::ModelFlexes::read(gmod::source::vfs::read(status.mdl)));
+                    if (!face->empty()) outfit->faces.emplace(model, std::move(face));
+                } catch (const std::exception& error) {
+                    std::cout << "FACE_FLEXES_UNREADABLE model=" << demo->models.at(model) << " " << error.what() << "\n";
+                }
                 const auto bones=gmod::source::model::read_bones(status.mdl);
                 const auto attachments=gmod::source::model::read_attachments(status.mdl);
                 const auto chest=std::find_if(attachments.begin(),attachments.end(),[](const auto& a){return a.name=="chest";});
@@ -15999,6 +17405,10 @@ LoadedScene load_scene(
                         std::transform(name.begin(), name.end(), name.begin(),
                             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                         names_log += " " + std::to_string(sequence) + "=" + name;
+                        for (const auto& event : asset.animation->events(sequence)) {
+                            names_log += "[" + std::to_string(event.cycle).substr(0, 4) + ":"
+                                + (event.name.empty() ? std::to_string(event.event) : event.name) + ":" + event.options + "]";
+                        }
                         const auto has = [&](const char* word) { return name.find(word) != std::string::npos; };
                         if (asset.idle < 0 && has("idle")) asset.idle = sequence;
                         const bool aimed = has("iron") || has("sight") || has("ads");
@@ -17245,6 +18655,45 @@ LoadedScene load_scene(
         }
         for (auto& worker : pool) worker.join();
     }
+    if (animator) {
+        // Facial flexes: one record per flexed vertex, shared by every placement of a mesh.
+        ProfileScope section("prop:flex_records");
+        std::vector<std::pair<std::size_t, std::size_t>> flexed;  // vertex, record offset
+        std::unordered_map<const gmod::source::model::StaticPropMeshResult*, std::vector<std::size_t>> records;
+        for (const auto& append : pending_appends) {
+            const auto& mesh = *append.mesh;
+            if (mesh.flex_deltas.empty() || mesh.flex_first.size() != mesh.vertices.size() + 1) continue;
+            auto [found, fresh] = records.try_emplace(append.mesh);
+            if (fresh) {
+                found->second.assign(mesh.vertices.size(), SIZE_MAX);
+                for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+                    const auto first = mesh.flex_first[i], last = mesh.flex_first[i + 1];
+                    if (last <= first || last > mesh.flex_deltas.size()) continue;
+                    found->second[i] = prop_data.flex.size();
+                    prop_data.flex.push_back({last - first, 0u});
+                    for (auto at = first; at < last; ++at) {
+                        const auto& delta = mesh.flex_deltas[at];
+                        const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+                        prop_data.flex.push_back({bits(delta.position[0]), bits(delta.position[1])});
+                        prop_data.flex.push_back({bits(delta.position[2]),
+                            static_cast<std::uint32_t>(delta.slot) | (static_cast<std::uint32_t>(delta.side) << 16)});
+                        prop_data.flex.push_back({bits(delta.normal[0]), bits(delta.normal[1])});
+                        prop_data.flex.push_back({bits(delta.normal[2]), 0u});
+                    }
+                }
+            }
+            for (std::size_t i = 0; i < found->second.size(); ++i)
+                if (found->second[i] != SIZE_MAX) flexed.emplace_back(append.base_vertex + i, found->second[i]);
+        }
+        // A float holds whole numbers exactly up to 2^24.
+        if (prop_data.flex.size() < (1u << 24)) {
+            for (const auto& [vertex, offset] : flexed)
+                prop_data.vertices[vertex].blend = -static_cast<float>(prop_data.flex.size() - offset);
+        } else {
+            prop_data.flex.clear();
+        }
+        prop_log << "FLEX_RECORDS vertices=" << flexed.size() << " entries=" << prop_data.flex.size() << "\n";
+    }
     // baked_props points into the jobs' imported meshes: map loads release them after the
     // baked vertex light below has read them.
     if (map_scene) {
@@ -17458,6 +18907,31 @@ LoadedScene load_scene(
         for (const auto& effect : demo->effects) {
             if (effect.kind == "decal") world_materials.insert(effect.name);
         }
+        // Panes that break: their $crackmaterial over each piece C_BreakableSurface draws them
+        // with, and the flecks C_TEShatterSurface throws.
+        for (const auto& [brush,index] : moving_brushes) {
+            if (index >= demo->props.size() || demo->props[index].glass.empty()) continue;
+            for (const auto& triangle : brush->triangles) {
+                const auto crack = load_vmt("materials/" + triangle.material + ".vmt", 0, false).crack_material;
+                if (crack.empty()) continue;
+                for (int piece = 0; piece < BrokenGlassPieces; ++piece)
+                    world_materials.insert(broken_glass_material(crack, piece));
+                break;
+            }
+        }
+        // Ropes in their own materials (cable/cable2 when one is missing), and the physgun's
+        // beam and glows.
+        if (!demo->ropes.empty()) world_materials.insert("cable/cable2");
+        for (const auto& rope : demo->ropes)
+            for (const auto& key : rope.keys)
+                if (!key.material.empty()) world_materials.insert(key.material);
+        if (!demo->beams.empty())
+            for (const char* sprite : {"sprites/physbeama", "sprites/physg_glow1", "sprites/physg_glow2"})
+                world_materials.insert(sprite);
+        if (std::any_of(demo->effects.begin(),demo->effects.end(),[](const auto& effect) { return effect.kind == "shatter"; })) {
+            world_materials.insert("effects/fleck_glass1");
+            world_materials.insert("effects/fleck_glass2");
+        }
     }
     stage_tail.stop();
     loading.begin_stage(4, L"Resolving materials (VMT/VTF)", world_materials.size());
@@ -17495,6 +18969,14 @@ LoadedScene load_scene(
         const bool custom = gmod::source::CustomWeaponMaterials::is_custom(material);
         std::string vmt_name = gmod::source::CustomWeaponMaterials::original_name(material);
         if (custom) log << "RECORDER_WEAPON_OVERRIDE " << vmt_name << "\n";
+        // A broken pane's piece (see broken_glass_material): its crack material, with the piece
+        // as the base texture, as C_BreakableSurface's proxy swaps it in.
+        std::string glass_piece;
+        if (material.starts_with(BrokenGlassPrefix)) {
+            const auto bar = material.find('|', std::strlen(BrokenGlassPrefix));
+            vmt_name = material.substr(std::strlen(BrokenGlassPrefix), bar - std::strlen(BrokenGlassPrefix));
+            glass_piece = material.substr(bar + 1);
+        }
         const auto find_file = [&](const std::string& relative) {
             return find_material_file(relative, custom);
         };
@@ -17518,6 +19000,7 @@ LoadedScene load_scene(
             log << "PARSE_ERROR " << material << ": " << error.what() << "\n";
         }
         if (!face_material.empty()) parsed.base_texture = material;
+        if (!glass_piece.empty() && !parsed.base_texture.empty()) parsed.base_texture = glass_piece;
         if (is_cloud_material(material)) {
             parsed.shader = "unlitgeneric";
             parsed.base_texture = material;
@@ -18016,6 +19499,15 @@ LoadedScene load_scene(
             prop_data.actors.back().light_center[axis] = (low[axis]+high[axis])*0.5f;
             prop_data.actors.back().light_extent[axis] = std::max(high[axis]-low[axis],0.0f)*0.5f;
         }
+        std::size_t most_triangles = 0;
+        for (const auto& [material,triangles] : materials)
+            if (triangles.size() > most_triangles) {
+                most_triangles = triangles.size();
+                prop_data.actors.back().brush_material = material;
+            }
+        if (!prop_data.actors.back().brush_material.empty())
+            prop_data.actors.back().crack_material =
+                load_vmt("materials/" + prop_data.actors.back().brush_material + ".vmt", 0, false).crack_material;
         prop_data.instances.push_back(instance);
         model_traces[brush->model] = brush_traces[slot];
         prop_data.variants[variant].camera_trace = model_traces[brush->model];
@@ -18045,9 +19537,24 @@ LoadedScene load_scene(
                             uv_scale[axis] = triangle->texdata_size[axis] / texture->mapping_size[axis];
                 }
                 const gmod::source::bsp::Vec3 points[]{triangle->a,triangle->b,triangle->c};
+                auto& binding = prop_data.actors.back();
+                const bool glass_face = !binding.crack_material.empty() && material == binding.brush_material;
+                if (glass_face) binding.glass_faces.emplace_back();
                 for (int corner = 0; corner < 3; ++corner) {
                     const auto& point = points[corner];
                     float u = triangle->uv[corner][0]*uv_scale[0], v = triangle->uv[corner][1]*uv_scale[1];
+                    if (glass_face) {
+                        // The surface's own coordinates: the crack material lays its detail
+                        // texture by them, unmoved by the material's base texture transform.
+                        auto& face = binding.glass_faces.back();
+                        face.corners[corner][0] = point.x; face.corners[corner][1] = point.y; face.corners[corner][2] = point.z;
+                        face.uv[corner][0] = u; face.uv[corner][1] = v;
+                        const bool baked = triangle->lightmap_uv[0][0] >= 0.0f && triangle->lightmap_uv[1][0] >= 0.0f
+                            && triangle->lightmap_uv[2][0] >= 0.0f;
+                        face.lightmap[corner][0] = baked ? triangle->lightmap_uv[corner][0] : -1.0f;
+                        face.lightmap[corner][1] = baked ? triangle->lightmap_uv[corner][1] : -1.0f;
+                        std::copy(std::begin(normal), std::end(normal), std::begin(face.normal));
+                    }
                     if (texture) texture->place(u, v);
                     prop_data.vertices.push_back({{point.x,point.y,point.z},
                         {u,v},
@@ -18653,6 +20160,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                 if (index + 1 < argument_count && arguments[index + 1][0] != L'-') preview_console = arguments[++index];
             } else if (argument == L"--pov") {
                 recorder_pov = true;
+            } else if (argument == L"--face-camera") {
+                g_face_camera = true;
             } else if (argument == L"--menu-screenshot" && index + 1 < argument_count) {
                 menu_screenshot = arguments[++index];
             } else if (argument == L"--menu-keys" && index + 1 < argument_count) {
@@ -19460,8 +20969,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             last_frame = now;
             const bool focused = GetForegroundWindow() == window;
             if (!hidden_window) {
-                // F11 flips windowed borderless; the Graphics settings page sets it too.
-                const bool f11_down = focused && (GetAsyncKeyState(VK_F11) & 0x8000);
+                // F11 (or its rebound key) flips windowed borderless; the Graphics settings
+                // page sets it too.
+                const bool f11_down = focused && !gmod::ui::settings().capturing_key
+                    && gmod::ui::settings().key_held(gmod::ui::KeyAction::Borderless);
                 if (f11_down && !borderless_key_down) {
                     auto& options = gmod::ui::settings();
                     options.borderless = !options.borderless;

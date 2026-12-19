@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -199,6 +200,26 @@ struct OwnerKey {
 
 // A player-placed physics prop, a scripted prop (furniture, items, lamps...), a vehicle, or an
 // invisible vehicle seat.
+// A func_breakable_surf's panel grid, as the server sets it when the glass first breaks: `wide`
+// panels of `panel_width` across and `high` of `panel_height` up from `corner`, facing `normal`
+// (map coordinates).
+struct GlassGrid {
+    int wide = 0;
+    int high = 0;
+    float panel_width = 0.0f;
+    float panel_height = 0.0f;
+    float corner[3]{};
+    float normal[3]{};
+};
+
+// Whether the glass has broken, and from then which panels still stand: bit w + h * wide of
+// `standing` (m_RawPanelBitVec).
+struct GlassKey {
+    float time = 0.0f;
+    bool broken = false;
+    std::uint64_t standing[4]{};
+};
+
 struct DemoProp {
     struct Animation { float time=0; int sequence=0; float cycle=0; float rate=1; };
     std::vector<Animation> animations; // recorded bank shutter sequences only
@@ -245,6 +266,9 @@ struct DemoProp {
     std::vector<TimedText> registration;
     std::vector<TimedText> plate_skin;
     std::vector<TimedInt> owner; // owner NWVar: owning player's entity index, -1 when unknown
+    // Brushes of func_breakable_surf: its grid (wide 0 until it first breaks) and its state.
+    GlassGrid glass_grid;
+    std::vector<GlassKey> glass;
 };
 
 struct DoorKey {
@@ -276,6 +300,52 @@ struct DemoDoor {
     std::vector<DoorHiddenKey> hidden;
 };
 
+// A rope (keyframe_rope, move_rope, or one a tool or script made) from one moment on: it hangs
+// from its start point to its end point. Each end is an entity (0 the world, -1 none) and an
+// offset in that entity's own space (for the world, the point itself); `*_pos` is where that end
+// was in the world when the exporter knew it.
+struct RopeKey {
+    float time = 0.0f;
+    bool gone = false;  // removed: nothing is drawn from here until the next key
+    int start = -1, end = -1;
+    float start_offset[3]{}, end_offset[3]{};
+    bool has_start_pos = false, has_end_pos = false;
+    float start_pos[3]{}, end_pos[3]{};
+    bool has_origin = false;
+    float origin[3]{};  // the rope entity itself, in the world (when its parents were known)
+    float slack = 0.0f, length = 0.0f, width = 2.0f, texture_scale = 1.0f;
+    int segments = 0, subdiv = 0, flags = 0;
+    int color = -1;  // m_clrRender (r | g << 8 | b << 16 | a << 24), -1 when white
+    std::string material;  // e.g. "cable/cable2" (no extension)
+};
+
+struct DemoRope {
+    int entity = -1;
+    std::vector<RopeKey> keys;
+};
+
+// A physgun beam (physgun_beam, one per player carrying a physgun): who holds it, whether it is
+// firing, and the point it holds: `hold` in the target's own space (for the world, the point
+// itself). `pos` is where that point was when the exporter knew it.
+struct BeamKey {
+    float time = 0.0f;
+    bool gone = false;
+    bool on = false;
+    int owner = -1;   // player entity
+    int target = -1;  // held entity, 0 the world, -1 nothing
+    int bone = 0;     // physics object of a ragdoll held
+    float hold[3]{};
+    bool has_pos = false;
+    float pos[3]{};
+    bool has_color = false;
+    float color[3]{};  // the owner's weapon colour (0..1 and above)
+};
+
+struct DemoBeam {
+    int entity = -1;
+    std::vector<BeamKey> keys;
+};
+
 struct DemoEffect {
     float time = 0.0f;
     std::string kind;
@@ -286,6 +356,11 @@ struct DemoEffect {
     int entity = 0;
     float scale = 0.0f;
     float material = 0.0f;
+    // A shattered pane ("shatter", CTEShatterSurface): `normal` holds its angles, `start` where
+    // the force was applied, `scale` the shard size, `material` the surface type.
+    std::array<float, 3> force{};
+    float width = 0.0f, height = 0.0f;
+    std::array<float, 3> color{255.0f, 255.0f, 255.0f};
 };
 
 constexpr float DecalLifetime = 60.0f;
@@ -526,6 +601,8 @@ struct DemoData {
     // Presence confirms startup scene membership; leaving PVS does not disable a scene.
     std::vector<int> recorded_map_entities;
     std::vector<DemoDoor> doors;
+    std::vector<DemoRope> ropes;
+    std::vector<DemoBeam> beams;
     std::vector<DemoEffect> effects;
     std::vector<DemoClothingEvent> clothing;
     // Weapon class name -> first-person model path seen on its entity.
@@ -594,6 +671,36 @@ struct DemoData {
     };
     std::vector<InventoryHolder> inventory_holders;
     std::unordered_map<int, std::string> radio_channel_names;  // channels the demo created
+    // An incident on the dispatcher's emergency list (perpheads_emergency_*), sent to the
+    // dispatcher and emergency services; the latest caller, message, location and name.
+    struct DispatchIncident {
+        int id = 0;
+        float start = 0.0f;
+        float end = -1.0f;  // closed; -1 while it was still open when the recording ended
+        std::string caller, message, location, name;
+    };
+    std::vector<DispatchIncident> dispatch_incidents;  // by start
+    // A panic button (perpheads_dispatcher_panic) or a 911 call or alarm broadcast to emergency
+    // services (phone_emergency_broadcast). Most also open an incident, when the recording
+    // player gets the dispatcher's list.
+    struct DispatchAlert {
+        float time = 0.0f;
+        int entity = 0;  // who pressed the button or called; the alarm's entity
+        bool panic = false;
+        std::string message, zone;
+    };
+    std::vector<DispatchAlert> dispatch_alerts;  // by time
+    // A phone call the recording player's client heard about (perpheads_phonesystem_*): their
+    // own and those of players near them.
+    struct PhoneCall {
+        float start = 0.0f;       // started ringing
+        float connected = -1.0f;  // picked up; -1 never
+        float end = -1.0f;        // hung up; -1 still going when the recording ended
+        int caller = 0;           // entities
+        int callee = 0;
+        std::string caller_id;    // a faked caller ID, as 911 calls show
+    };
+    std::vector<PhoneCall> phone_calls;  // by start
     std::vector<NpcUse> npc_uses;
     std::vector<NpcNotice> npc_notices;
     std::vector<NpcGuiPage> npc_gui; // complete page snapshots, including explicit closes
@@ -645,6 +752,8 @@ const ViewModelKey* view_model_at(const DemoData& demo, float time);
 HeldWeapon held_weapon_at(const DemoData& demo, const DemoPlayer& player, float time);
 // Latest value at or before `time`; `fallback` when the timeline has not started.
 int timed_int_at(const std::vector<TimedInt>& keys, float time, int fallback);
+// The glass state at `time`: null while it stands whole.
+const GlassKey* glass_at(const DemoProp& prop, float time);
 int prop_owner_at(const DemoProp& prop, float time);
 // The act the server last started on the player and not yet stopped; null when none.
 const EmoteKey* emote_at(const DemoPlayer& player, float time);

@@ -66,6 +66,8 @@ struct Material {
     // by $detailblendfactor the way $detailblendmode says (0 doubled multiply, 1 added,
     // 2 over by its alpha, 3 faded to, 4 under by the base alpha, 8 multiplied).
     std::string detail;
+    // $crackmaterial: what a func_breakable_surf pane is drawn with once it breaks.
+    std::string crack_material;
     int detail_blend_mode = 0;
     float detail_blend_factor = 1.0f;
     float detail_scale = 4.0f;

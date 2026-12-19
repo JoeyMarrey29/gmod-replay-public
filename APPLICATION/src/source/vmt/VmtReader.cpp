@@ -317,6 +317,7 @@ Material VmtReader::read() const {
         material.phong_exponent_texture = value_of(body, "$phongexponenttexture");
     }
     material.detail = value_of(body, "$detail");
+    material.crack_material = value_of(body, "$crackmaterial");
     {
         const auto count = [&](const char* key, float& into) {
             std::string text = value_of(body, key);

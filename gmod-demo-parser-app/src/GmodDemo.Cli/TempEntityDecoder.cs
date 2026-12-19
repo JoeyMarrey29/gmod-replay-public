@@ -79,6 +79,39 @@ public sealed class TempEntityDecoder
         _rows.AddRange(pending);
     }
 
+    private static void WriteShatter(Utf8JsonWriter writer, TempEntityRow row, double tickRate)
+    {
+        var p = row.Properties;
+        int Int(string key) => p.GetValueOrDefault(key) is PropValue.Int v ? (int)v.Value : 0;
+        float Float(string key) => p.GetValueOrDefault(key) is PropValue.Float v ? v.Value : 0;
+        Vec3 Vector(string key) => p.GetValueOrDefault(key) is PropValue.Vector v
+            ? v.Value : new(Float(key + "[0]"), Float(key + "[1]"), Float(key + "[2]"));
+        void WriteVector(string key, Vec3 value)
+        {
+            writer.WriteStartArray(key);
+            writer.WriteNumberValue(value.X);
+            writer.WriteNumberValue(value.Y);
+            writer.WriteNumberValue(value.Z);
+            writer.WriteEndArray();
+        }
+        writer.WriteStartObject();
+        writer.WriteNumber("time", row.Tick / tickRate + row.Delay);
+        writer.WriteString("kind", "shatter");
+        writer.WriteString("name", "shatter");
+        WriteVector("origin", Vector("m_vecOrigin"));
+        WriteVector("start", Vector("m_vecForcePos"));
+        WriteVector("normal", Vector("m_vecAngles"));
+        WriteVector("force", Vector("m_vecForce"));
+        writer.WriteNumber("width", Float("m_flWidth"));
+        writer.WriteNumber("height", Float("m_flHeight"));
+        writer.WriteNumber("scale", Float("m_flShardSize"));
+        writer.WriteNumber("material", Int("m_nSurfaceType"));
+        writer.WriteStartArray("color");
+        for (var i = 0; i < 3; i++) writer.WriteNumberValue(Int($"m_uchFrontColor[{i}]"));
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+    }
+
     public void Write(Utf8JsonWriter writer, PrecacheTables precache, double tickRate,
         IReadOnlyList<PerpheadsMessageDecoder.BloodImpact>? bloodImpacts = null,
         IReadOnlyList<PerpheadsMessageDecoder.SurfaceImpact>? surfaceImpacts = null)
@@ -94,6 +127,12 @@ public sealed class TempEntityDecoder
             var decal = row.ClassName is "CTEDecal" or "CTEWorldDecal" or "CTEProjectedDecal";
             var dispatch = row.ClassName == "CTEEffectDispatch";
             var blood = row.ClassName is "CTEBloodSprite" or "CTEBloodStream";
+            if (row.ClassName == "CTEShatterSurface")
+            {
+                // A breakable pane's panel shattering: the client throws a grid of glass flecks.
+                WriteShatter(writer, row, tickRate);
+                continue;
+            }
             if (!decal && !dispatch && !blood) continue;
             var name = decal ? precache.Decals.GetValueOrDefault(Int("m_nIndex"))
                 : dispatch ? precache.Effects.GetValueOrDefault(Int("m_iEffectName")) : "bloodimpact";

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -99,6 +100,7 @@ private:
     bool update_log_key(WPARAM key);
     void draw_updates(HDC dc, int width, int height);
     void update_action(const std::string& action);
+    void finish_after_update_check(MenuResult result);
     void draw_cache(HDC dc, int width, int height);
     void cache_action(int item);
     bool save_cache_limit(bool confirmed = false);
@@ -153,6 +155,16 @@ private:
     Updates& updates_;
     bool updates_open_ = false;
     bool close_when_install_ready_ = false;
+    // Set by "Update now" while the installer is still downloading; installs once it is verified.
+    bool install_when_ready_ = false;
+    // The status that last opened the prompt; download progress rewrites the status file
+    // several times a second and must not reopen a panel the user closed.
+    std::string prompted_status_;
+    // A demo or free roam chosen before the launch check answered. It opens once the check
+    // finds no update, the user dismisses the update prompt, or the deadline passes.
+    std::optional<MenuResult> held_result_;
+    ULONGLONG held_deadline_ = 0;
+    bool hold_panel_ = false;
     bool update_prompt_dismissed_ = false;
     bool update_prompt_deferred_ = false;
     std::vector<std::pair<RECT, std::string>> update_buttons_;

@@ -27,49 +27,71 @@ HFONT make_font(int height, int weight) {
 
 } // namespace
 
-enum class ItemKind { Heading, Note, Control, Page, Back, Esp, Toggle, Antialiasing, Reflections, LightRange, ViewMode, VolumeDown, VolumeUp, VolumeTrack, Resume, MainMenu, ConfirmUnload, CancelUnload, Quit };
+enum class ItemKind { Heading, Note, Control, Page, Back, Esp, Toggle, Antialiasing, Reflections, LightRange, ViewMode, VolumeDown, VolumeUp, VolumeTrack, Binding, ResetKeys, Resume, MainMenu, ConfirmUnload, CancelUnload, Quit };
 
 constexpr int HelpPage = 7;
+constexpr int ControlsPage = 8;
 
-static int menu_width(int page) { return page == HelpPage ? HelpWidth : MenuWidth; }
+static int menu_width(int page) { return page == HelpPage || page == ControlsPage ? HelpWidth : MenuWidth; }
 
 // Every control of the replay, shown on the Help page: {heading or key, what it does}.
-// An empty description starts a new heading.
+// An empty description starts a new heading. Rows for rebindable keys name `count`
+// consecutive KeyActions from `first`, and show whatever keys are bound now.
 struct ControlLine {
     const wchar_t* key;
     const wchar_t* action;
+    int first = -1;
+    int count = 0;
 };
+constexpr int bound(KeyAction action) { return static_cast<int>(action); }
 constexpr ControlLine Controls[]{
     {L"Camera", nullptr},
-    {L"F", L"Switch between following a player and free view"},
-    {L"R", L"Switch first / third person (free look in vehicles)"},
-    {L"Q", L"Show what the recording player carries (their inventory)"},
-    {L"T", L"Show the trunk, chest or storage the recording player last used"},
-    {L"H", L"Mute or unmute the government radio"},
-    {L"Mouse wheel", L"Third person: camera closer / further"},
-    {L"W A S D", L"Move the free view camera (W / S fly where you look)"},
-    {L"Space / Ctrl", L"Move the free view camera up / down (C also lowers)"},
-    {L"Hold Shift", L"Fly faster in free view"},
+    {L"", L"Switch between following a player and free view", bound(KeyAction::FreeView), 1},
+    {L"", L"Switch first / third person (free look in vehicles)", bound(KeyAction::Person), 1},
+    {L"", L"Show what the recording player carries (their inventory)", bound(KeyAction::Inventory), 1},
+    {L"", L"Show the trunk, chest or storage the recording player last used", bound(KeyAction::Storage), 1},
+    {L"", L"Mute or unmute the government radio", bound(KeyAction::RadioMute), 1},
+    {L"Mouse wheel", L"Third person: camera closer / further\nFree view: fly faster / slower (kept between runs)"},
+    {L"", L"Move the free view camera (forward / back fly where you look)", bound(KeyAction::Forward), 4},
+    {L"", L"Move the free view camera up / down", bound(KeyAction::Up), 2},
+    {L"", L"Free view: fly faster / slower (kept between runs)", bound(KeyAction::SpeedUp), 2},
+    {L"", L"Hold to fly faster in free view", bound(KeyAction::FlyFaster), 1},
     {L"Mouse", L"In free view, click once to capture the mouse and look around"},
     {L"Click + drag", L"Turn the camera in third person, or in free view while\nthe Tab bar is open (the cursor is free there)"},
     {L"Playback", nullptr},
-    {L"Tap Shift", L"Play / pause"},
-    {L"Tab", L"Show / hide the playback bar: seek, skip, speed, ESP"},
+    {L"", L"Tap to play / pause", bound(KeyAction::PlayPause), 1},
+    {L"", L"Show / hide the playback bar: seek, skip, speed, ESP", bound(KeyAction::Playback), 1},
     {L"Players and cars", nullptr},
     {L"Left click", L"Select the player or car under the cursor (the\ncrosshair while the mouse is captured)"},
     {L"Double click", L"Follow the player"},
     {L"Right click", L"Clear the selection"},
     {L"Drag on card", L"Highlight details in the info card; they are copied\nautomatically (double-click copies one value)"},
     {L"Ctrl + C", L"Copy the highlighted card text again"},
-    {L"Hold P", L"Player list (it can be pinned open)"},
+    {L"", L"Hold for the player list (it can be pinned open)", bound(KeyAction::PlayerList), 1},
     {L"Other", nullptr},
-    {L"M", L"Mute / unmute all sound"},
-    {L"O", L"Copy the camera position"},
+    {L"", L"Mute / unmute all sound", bound(KeyAction::Mute), 1},
+    {L"", L"Copy the camera position", bound(KeyAction::CopyPosition), 1},
     {L"Key left of 1", L"Open / close the console"},
     {L"F1", L"This help"},
-    {L"F11", L"Windowed borderless on / off"},
+    {L"", L"Windowed borderless on / off", bound(KeyAction::Borderless), 1},
     {L"Esc", L"Options menu (also closes the console)"},
 };
+
+// The key column of a Help row: fixed text, or the keys bound to its actions now.
+static std::wstring control_keys(const ControlLine& line) {
+    if (line.first < 0) return line.key;
+    const auto& options = settings();
+    if (line.count == 1) return options.keys_text(static_cast<KeyAction>(line.first));
+    std::wstring text;
+    // Four movement keys read in the familiar order: forward, left, back, right (W A S D).
+    constexpr int Order4[]{0, 2, 1, 3};
+    for (int index = 0; index < line.count; ++index) {
+        if (index) text += line.count > 2 ? L" " : L" / ";
+        const int offset = line.count == 4 ? Order4[index] : index;
+        text += key_name(options.keys_for(static_cast<KeyAction>(line.first + offset))[0]);
+    }
+    return text;
+}
 
 struct EscMenu::Item {
     ItemKind kind = ItemKind::Heading;
@@ -77,9 +99,12 @@ struct EscMenu::Item {
     bool* flag = nullptr;
     RECT rect{};
     int* level = nullptr;
+    int level_min = 0, level_max = 100;  // slider range
     int page = 0;
     int esp_mode = 0;
     std::wstring key;  // Control rows: the key or mouse action
+    int action = -1;   // Binding boxes: the KeyAction and which of its two keys
+    int slot = 0;
 };
 
 EscMenu::EscMenu(HWND owner, EscMenuActions actions) : owner_(owner), actions_(std::move(actions)) {
@@ -123,11 +148,13 @@ std::vector<EscMenu::Item> EscMenu::layout(int width, int& height) const {
     const auto note = [&](const wchar_t* text) {
         add(ItemKind::Note, text, nullptr, 36);
     };
-    const auto volume = [&](const wchar_t* label, int& value) {
+    const auto volume = [&](const wchar_t* label, int& value, int low = 0, int high = 100) {
         add(ItemKind::Note, std::wstring(label) + L"  " + std::to_wstring(value) + L"%", nullptr, 20);
         Item down;
         down.kind = ItemKind::VolumeDown;
         down.level = &value;
+        down.level_min = low;
+        down.level_max = high;
         down.rect = {Pad, y, Pad + 42, y + 26};
         items.push_back(down);
         Item up = down;
@@ -149,6 +176,9 @@ std::vector<EscMenu::Item> EscMenu::layout(int width, int& height) const {
             items.back().page = page;
             y += 6;
         }
+        add(ItemKind::Page, L"Controls", nullptr, ButtonHeight);
+        items.back().page = ControlsPage;
+        y += 6;
         add(ItemKind::ViewMode, L"View mode", nullptr, RowHeight);
         add(ItemKind::Heading, L"Help", nullptr, HeadingHeight);
         add(ItemKind::Page, L"Controls  (F1)", nullptr, ButtonHeight);
@@ -162,10 +192,46 @@ std::vector<EscMenu::Item> EscMenu::layout(int width, int& height) const {
             }
             const bool two_lines = std::wcschr(line.action, L'\n') != nullptr;
             add(ItemKind::Control, line.action, nullptr, two_lines ? 32 : 18);
-            items.back().key = line.key;
+            items.back().key = control_keys(line);
         }
         y += 8;
         add(ItemKind::Back, L"Back to options", nullptr, ButtonHeight);
+        y += 6;
+    } else if (page_ == ControlsPage) {
+        add(ItemKind::Heading, L"Controls", nullptr, HeadingHeight);
+        volume(L"Mouse sensitivity", options.mouse_sensitivity,
+               ViewerSettings::min_mouse_sensitivity, ViewerSettings::max_mouse_sensitivity);
+        volume(L"Free view speed", options.free_speed,
+               ViewerSettings::min_free_speed, ViewerSettings::max_free_speed);
+        add(ItemKind::Heading, L"Keys", nullptr, HeadingHeight);
+        add(ItemKind::Note, L"Click a box, then press a key or mouse button 3-5. Esc cancels, Delete clears.",
+            nullptr, 22);
+        // Two columns of actions, each with its two key boxes.
+        constexpr int BindRow = 24, Gap = 20, Box = 70;
+        const int column = (width - 2 * Pad - Gap) / 2;
+        const int rows = (KeyActionCount + 1) / 2;
+        for (int action = 0; action < KeyActionCount; ++action) {
+            const int left = Pad + (action / rows) * (column + Gap);
+            const int top = y + (action % rows) * BindRow;
+            Item label;
+            label.kind = ItemKind::Note;
+            label.label = key_action_info(static_cast<KeyAction>(action)).label;
+            label.rect = {left, top + 3, left + column - 2 * Box - 8, top + BindRow};
+            items.push_back(label);
+            for (int slot = 0; slot < 2; ++slot) {
+                Item box;
+                box.kind = ItemKind::Binding;
+                box.action = action;
+                box.slot = slot;
+                const int right = left + column - (1 - slot) * (Box + 4);
+                box.rect = {right - Box, top + 1, right, top + BindRow - 2};
+                items.push_back(box);
+            }
+        }
+        y += rows * BindRow + 6;
+        add(ItemKind::ResetKeys, L"Reset keys to defaults", nullptr, ButtonHeight);
+        y += 6;
+        add(ItemKind::Back, L"Back to settings", nullptr, ButtonHeight);
         y += 6;
     } else {
         const wchar_t* headings[]{L"", L"Display", L"HUD", L"Effects", L"Audio", L"Graphics", L"Player information"};
@@ -259,6 +325,7 @@ void EscMenu::set_visible(bool visible) {
     if (!window_ || visible == visible_) return;
     visible_ = visible;
     if (!visible) {
+        stop_capture();
         confirm_unload_ = false;
         page_ = 0;
         if (drag_level_) {
@@ -276,6 +343,7 @@ void EscMenu::set_visible(bool visible) {
 
 void EscMenu::show_help() {
     if (!window_) return;
+    stop_capture();
     confirm_unload_ = false;
     page_ = HelpPage;
     hover_ = -1;
@@ -324,8 +392,27 @@ void EscMenu::preview_help() {
     page_ = HelpPage;
 }
 
+void EscMenu::stop_capture() {
+    capture_action_ = -1;
+    settings().capturing_key = false;
+}
+
+void EscMenu::capture_key(int virtual_key) {
+    if (capture_action_ < 0) return;
+    auto& options = settings();
+    if (virtual_key != VK_ESCAPE) {
+        const bool clear = virtual_key == VK_BACK || virtual_key == VK_DELETE;
+        options.keys[capture_action_][capture_slot_] = clear ? 0 : virtual_key;
+        options.save();
+        if (actions_.changed) actions_.changed();
+    }
+    stop_capture();
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
+}
+
 void EscMenu::activate(const Item& item) {
     auto& options = settings();
+    if (item.kind != ItemKind::Binding) stop_capture();
     switch (item.kind) {
     case ItemKind::Page:
         page_ = item.page;
@@ -336,6 +423,21 @@ void EscMenu::activate(const Item& item) {
         page_ = 0;
         hover_ = -1;
         update();
+        break;
+    case ItemKind::Binding:
+        // A second click on the waiting box cancels.
+        if (capture_action_ == item.action && capture_slot_ == item.slot) {
+            stop_capture();
+        } else {
+            capture_action_ = item.action;
+            capture_slot_ = item.slot;
+            options.capturing_key = true;
+        }
+        break;
+    case ItemKind::ResetKeys:
+        options.keys = default_key_bindings();
+        options.save();
+        if (actions_.changed) actions_.changed();
         break;
     case ItemKind::Esp:
         options.outline_all_players = item.esp_mode != 0;
@@ -369,12 +471,12 @@ void EscMenu::activate(const Item& item) {
         if (actions_.changed) actions_.changed();
         break;
     case ItemKind::VolumeDown:
-        if (item.level) *item.level = std::max(0, *item.level - 10);
+        if (item.level) *item.level = std::max(item.level_min, *item.level - 10);
         options.save();
         if (actions_.changed) actions_.changed();
         break;
     case ItemKind::VolumeUp:
-        if (item.level) *item.level = std::min(100, *item.level + 10);
+        if (item.level) *item.level = std::min(item.level_max, *item.level + 10);
         options.save();
         if (actions_.changed) actions_.changed();
         break;
@@ -438,7 +540,8 @@ void EscMenu::paint(HDC dc, int width, int height) {
                 HBRUSH empty = CreateSolidBrush(RGB(50, 60, 74));
                 FillRect(dc, &track, empty);
                 DeleteObject(empty);
-                track.right = track.left + (track.right - track.left) * *item.level / 100;
+                track.right = track.left + (track.right - track.left) * (*item.level - item.level_min)
+                    / std::max(1, item.level_max - item.level_min);
                 HBRUSH full = CreateSolidBrush(Border);
                 FillRect(dc, &track, full);
                 DeleteObject(full);
@@ -525,6 +628,40 @@ void EscMenu::paint(HDC dc, int width, int height) {
             DrawTextW(dc, item.label.c_str(), -1, &text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             break;
         }
+        case ItemKind::Binding: {
+            // A key box: its key, "press a key" while waiting, amber when another action
+            // shares the key (Shift being both fly faster and play / pause is meant).
+            const auto& options = settings();
+            const int key = options.keys[item.action][item.slot];
+            const bool waiting = capture_action_ == item.action && capture_slot_ == item.slot;
+            bool shared = false;
+            const auto action = static_cast<KeyAction>(item.action);
+            const bool shift_pair = action == KeyAction::FlyFaster || action == KeyAction::PlayPause;
+            for (int other = 0; other < KeyActionCount && key != 0 && !shared; ++other) {
+                const auto other_action = static_cast<KeyAction>(other);
+                if (other == item.action
+                    || (shift_pair && (other_action == KeyAction::FlyFaster || other_action == KeyAction::PlayPause)))
+                    continue;
+                shared = options.keys[other][0] == key || options.keys[other][1] == key;
+            }
+            COLORREF fill = waiting ? Border : hot ? RGB(70, 80, 98) : RGB(44, 50, 62);
+            HBRUSH brush = CreateSolidBrush(fill);
+            HPEN pen = CreatePen(PS_SOLID, 1, waiting ? RGB(140, 190, 240) : RGB(80, 90, 108));
+            HGDIOBJ old_brush = SelectObject(dc, brush);
+            HGDIOBJ old_pen = SelectObject(dc, pen);
+            RoundRect(dc, item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, 6, 6);
+            SelectObject(dc, old_brush);
+            SelectObject(dc, old_pen);
+            DeleteObject(brush);
+            DeleteObject(pen);
+            SelectObject(dc, body_font);
+            SetTextColor(dc, waiting ? RGB(255, 255, 255) : key == 0 ? RGB(110, 120, 135)
+                : shared ? RGB(240, 180, 60) : RGB(235, 235, 235));
+            const std::wstring text = waiting ? L"Press a key" : key_name(key);
+            RECT box = item.rect;
+            DrawTextW(dc, text.c_str(), -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            break;
+        }
         case ItemKind::Antialiasing:
         case ItemKind::ViewMode:
         case ItemKind::LightRange:
@@ -557,6 +694,7 @@ void EscMenu::paint(HDC dc, int width, int height) {
         }
         case ItemKind::Page:
         case ItemKind::Back:
+        case ItemKind::ResetKeys:
         case ItemKind::VolumeDown:
         case ItemKind::VolumeUp:
         case ItemKind::Resume:
@@ -591,7 +729,9 @@ void EscMenu::paint(HDC dc, int width, int height) {
 
 void EscMenu::set_drag_level(int x) {
     if (!drag_level_) return;
-    const int value = std::clamp<int>((x - drag_rect_.left) * 100 / (drag_rect_.right - drag_rect_.left), 0, 100);
+    // Snapped to steps of 10, like the - / + buttons.
+    const int raw = drag_min_ + (x - drag_rect_.left) * (drag_max_ - drag_min_) / std::max<int>(1, drag_rect_.right - drag_rect_.left);
+    const int value = std::clamp<int>(drag_max_ - drag_min_ > 100 ? (raw + 5) / 10 * 10 : raw, drag_min_, drag_max_);
     if (*drag_level_ == value) return;
     *drag_level_ = value;
     if (actions_.changed) actions_.changed();
@@ -677,6 +817,8 @@ LRESULT EscMenu::handle(UINT message, WPARAM wparam, LPARAM lparam) {
                 if (item.kind == ItemKind::VolumeTrack) {
                     drag_level_ = item.level;
                     drag_rect_ = item.rect;
+                    drag_min_ = item.level_min;
+                    drag_max_ = item.level_max;
                     SetCapture(window_);
                     set_drag_level(at.x);
                 } else {

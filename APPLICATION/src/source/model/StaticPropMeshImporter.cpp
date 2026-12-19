@@ -404,6 +404,16 @@ StaticPropMeshResult StaticPropMeshImporter::read(
         0, value<std::int32_t>(vtx, 32), vtx.size());
 
     StaticPropMeshResult result{};
+    // A skinned model's facial flexes: each vertex carries its share of them, for the
+    // renderer to add before skinning.
+    ModelFlexes flexes;
+    if (selection.skeleton) {
+        try {
+            flexes = ModelFlexes::read(mdl);
+        } catch (const std::exception&) {
+            flexes = {};
+        }
+    }
     std::vector<Matrix3x4> idle_matrices;
     const auto* bone_matrices = selection.bone_matrices;
     if (selection.apply_idle_pose && !selection.skeleton && !bone_matrices) {
@@ -530,6 +540,14 @@ StaticPropMeshResult StaticPropMeshImporter::read(
                 static_cast<std::size_t>(std::max<std::int32_t>(source.vertex_count, 0)), UINT32_MAX);
             std::unordered_map<std::size_t, std::uint32_t> vertex_remap;
             grow(result.vertices, mesh_remap.size());
+            std::vector<std::vector<FlexVertexDelta>> mesh_flex;
+            if (!flexes.empty()) {
+                try {
+                    mesh_flex = flexes.mesh_deltas(mdl, md, mesh_remap.size());
+                } catch (const std::exception&) {
+                    mesh_flex.clear();
+                }
+            }
             // An eyeball's mesh (material type 1) wears its iris by projection from the
             // eyeball's centre, not by the mesh's own coordinates (studiorender's
             // R_StudioEyeballPosition). That projection is baked into the coordinates here,
@@ -731,6 +749,48 @@ StaticPropMeshResult StaticPropMeshImporter::read(
                                 std::copy(moved, moved + 3, vertex.position);
                                 std::copy(turned, turned + 3, vertex.normal);
                             }
+                            if (!flexes.empty()) {
+                                result.flex_first.push_back(static_cast<std::uint32_t>(result.flex_deltas.size()));
+                                if (tabled && id < mesh_flex.size()) {
+                                    // A delta is a direction: it turns with the vertex's baked
+                                    // pose but does not move with it.
+                                    const auto turn = [&](float value[3]) {
+                                        if (bone_matrices) {
+                                            const auto& matrices = *bone_matrices;
+                                            const int count = std::max<int>(input.bone_count, 1);
+                                            float weights[3]{1.0f, 0.0f, 0.0f};
+                                            float total = 0.0f;
+                                            for (int i = 0; i < std::min(count, 3); ++i) {
+                                                weights[i] = input.bone_count > 0 ? input.bone_weight[i] : 1.0f;
+                                                total += weights[i];
+                                            }
+                                            if (total <= 1e-6f) weights[0] = total = 1.0f;
+                                            float turned[3]{};
+                                            for (int i = 0; i < std::min(count, 3); ++i) {
+                                                const auto bone = static_cast<std::size_t>(input.bone_id[i]);
+                                                if (bone >= matrices.size() || weights[i] <= 0.0f) continue;
+                                                const auto& m = matrices[bone];
+                                                for (int row = 0; row < 3; ++row)
+                                                    turned[row] += weights[i] / total * (m[row * 4] * value[0]
+                                                        + m[row * 4 + 1] * value[1] + m[row * 4 + 2] * value[2]);
+                                            }
+                                            std::copy(turned, turned + 3, value);
+                                        }
+                                        if (use_pose) {
+                                            float turned[3];
+                                            for (int row = 0; row < 3; ++row)
+                                                turned[row] = pose[row * 4] * value[0] + pose[row * 4 + 1] * value[1]
+                                                    + pose[row * 4 + 2] * value[2];
+                                            std::copy(turned, turned + 3, value);
+                                        }
+                                    };
+                                    for (auto delta : mesh_flex[id]) {
+                                        turn(delta.position);
+                                        turn(delta.normal);
+                                        result.flex_deltas.push_back(delta);
+                                    }
+                                }
+                            }
                             result.vertices.push_back(vertex);
                             result.baked_index.push_back(static_cast<std::uint32_t>(group_baked + index));
                             const auto output =
@@ -768,6 +828,8 @@ StaticPropMeshResult StaticPropMeshImporter::read(
             }
         }
     }
+    if (result.flex_deltas.empty()) result.flex_first.clear();
+    else result.flex_first.push_back(static_cast<std::uint32_t>(result.flex_deltas.size()));
     return result;
 }
 std::array<float, 12> plain_prop_pose(const std::filesystem::path& path) {

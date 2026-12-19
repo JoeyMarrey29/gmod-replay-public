@@ -102,6 +102,7 @@ add_executable(gmod-replay-application WIN32
     src/source/model/Animation.cpp
     src/source/model/PlayerAnimator.cpp
     src/source/model/StaticPropMeshImporter.cpp
+    src/source/model/Flex.cpp
     src/source/vmt/VmtReader.cpp
     src/source/vtf/VtfReader.cpp
     src/source/png/PngReader.cpp
@@ -247,6 +248,7 @@ add_executable(gmod-replay-animation-tests EXCLUDE_FROM_ALL
 add_executable(gmod-replay-model-pose-tests EXCLUDE_FROM_ALL
     tests/ModelPoseTests.cpp
     src/source/model/StaticPropMeshImporter.cpp
+    src/source/model/Flex.cpp
     src/source/model/VvdReader.cpp
     src/source/model/Animation.cpp
     src/source/Vfs.cpp

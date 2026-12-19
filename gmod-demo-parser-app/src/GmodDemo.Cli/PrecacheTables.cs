@@ -12,6 +12,9 @@ public sealed class PrecacheTables
     public List<LightStyle> LightStyles { get; } = [];
     private readonly Dictionary<int, string> _lightStyles = [];
     private readonly Dictionary<int, string> _models = [];
+    // Materials in the model precache (a rope's material, a sprite's): kept apart so that
+    // nothing reading Models takes them for models.
+    private readonly Dictionary<int, string> _modelMaterials = [];
     // Replaced rather than changed in place, as are the instance baselines: entity packets
     // decoded on another thread read the tables as they were when each packet was queued.
     private Dictionary<int, string> _network = [];
@@ -47,6 +50,7 @@ public sealed class PrecacheTables
             if (dump.TryGetValue("instancebaseline", out var baselines))
                 AddInstanceBaselines(baselines);
             LoadList(dump, "modelprecache", _models, IsModelPath, preserveExisting: true);
+            LoadList(dump, "modelprecache", _modelMaterials, IsMaterialPath, preserveExisting: true);
             if (dump.ContainsKey("networkstring"))
             {
                 var network = new Dictionary<int, string>(_network);
@@ -69,6 +73,7 @@ public sealed class PrecacheTables
         if (_models.Count < 8)
         {
             TryLoadCreate(payload, "modelprecache", _models, IsModelPath);
+            TryLoadCreate(payload, "modelprecache", _modelMaterials, IsMaterialPath);
         }
 
         if (_network.Count < 8)
@@ -139,6 +144,10 @@ public sealed class PrecacheTables
     public string? ModelPath(int? index) =>
         index is { } i && i > 0 && _models.TryGetValue(i, out var path) ? path : null;
 
+    /// <summary>The material at a model precache index (a rope's m_iRopeMaterialModelIndex).</summary>
+    public string? MaterialPath(int? index) =>
+        index is { } i && i > 0 && _modelMaterials.TryGetValue(i, out var path) ? path : null;
+
     public string? NetworkName(int? index) =>
         index is { } i && i > 0 && _network.TryGetValue(i, out var name) ? name : null;
 
@@ -146,6 +155,9 @@ public sealed class PrecacheTables
         text.Contains(".mdl", StringComparison.OrdinalIgnoreCase)
         || text.StartsWith("models/", StringComparison.OrdinalIgnoreCase)
         || text.StartsWith("*", StringComparison.Ordinal);
+
+    private static bool IsMaterialPath(string text) =>
+        text.EndsWith(".vmt", StringComparison.OrdinalIgnoreCase);
 
     private void AddEntries(StringTable table, IEnumerable<StringTableEntry> entries, int tick)
     {
@@ -172,6 +184,11 @@ public sealed class PrecacheTables
                 && (table.Name != "modelprecache" || IsModelPath(text)))
             {
                 target[entry.Index] = text;
+            }
+            else if (table.Name == "modelprecache" && entry.Text is { Length: > 0 } material
+                && IsMaterialPath(material))
+            {
+                _modelMaterials[entry.Index] = material;
             }
         }
     }

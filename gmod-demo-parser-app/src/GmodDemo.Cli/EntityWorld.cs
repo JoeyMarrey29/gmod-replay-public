@@ -29,6 +29,12 @@ internal static class KindMask
     public static readonly ulong Weapon = Bit(PropKind.ActiveWeapon);
 
     public static readonly ulong Door = Bit(PropKind.DoorState) | Bit(PropKind.Effects);
+
+    public static readonly ulong Glass = Bit(PropKind.GlassBroken) | Bit(PropKind.GlassPanel)
+        | Bit(PropKind.GlassWide) | Bit(PropKind.GlassHigh) | Bit(PropKind.GlassPanelWidth)
+        | Bit(PropKind.GlassPanelHeight) | Bit(PropKind.GlassNormal) | Bit(PropKind.GlassCorner);
+
+    public static readonly ulong RopeBeam = Bit(PropKind.Rope) | Bit(PropKind.Beam) | Bit(PropKind.WeaponColor);
 }
 
 /// <summary>A map from entity index to a value, held in an array (indices are small).</summary>
@@ -162,6 +168,69 @@ public sealed record EntityRemoveChange(int Tick, int Entity, bool Deleted)
     : EntityChange(Tick, Entity);
 
 public sealed record EntityVisibilityChange(int Tick, int Entity, bool Hidden)
+    : EntityChange(Tick, Entity);
+
+/// <summary>
+/// A func_breakable_surf's state: whether it has broken, and which of its panels (bit
+/// w + h * Wide of Panels) still stand. The grid starts at Corner, Wide panels of PanelWidth
+/// across and High of PanelHeight up.
+/// </summary>
+public sealed record EntityGlassChange(
+    int Tick, int Entity, bool Broken, ulong[] Panels, int Wide, int High,
+    float PanelWidth, float PanelHeight, Vec3? Normal, Vec3? Corner)
+    : EntityChange(Tick, Entity);
+
+/// <summary>
+/// The networked state of a rope (keyframe_rope / move_rope, or one a tool made): it hangs from
+/// its start point to its end point, each an entity (handle) with an offset, attachment or
+/// bone on it. Handles are raw (index and serial); the world is entity 0.
+/// </summary>
+public sealed record RopeState
+{
+    public long StartHandle { get; set; } = EntityIdentity.InvalidHandle;
+    public long EndHandle { get; set; } = EntityIdentity.InvalidHandle;
+    public int StartAttachment { get; set; }
+    public int EndAttachment { get; set; }
+    public int StartBone { get; set; }
+    public int EndBone { get; set; }
+    public Vec3 StartOffset { get; set; }
+    public Vec3 EndOffset { get; set; }
+    public int Color { get; set; } = -1;
+    public int Slack { get; set; }
+    public int Length { get; set; }
+    public int LockedPoints { get; set; }
+    public int Flags { get; set; }
+    public int Segments { get; set; }
+    public bool Constrain { get; set; }
+    public int MaterialIndex { get; set; }
+    public int Subdiv { get; set; }
+    public float TextureScale { get; set; } = 1f;
+    public float Width { get; set; } = 2f;
+    public float ScrollSpeed { get; set; }
+}
+
+/// <summary>A physgun beam (physgun_beam): who holds it, what it holds and where.</summary>
+public sealed record BeamState
+{
+    public long TargetHandle { get; set; } = EntityIdentity.InvalidHandle;
+    public Vec3 HoldPos { get; set; }
+    public bool On { get; set; }
+    public int PhysBone { get; set; }
+}
+
+/// <summary>
+/// A rope's state changed (or it entered). Origin is where the rope entity is in the world;
+/// StartPos and EndPos are its ends as far as the entities they hang from were known then.
+/// </summary>
+public sealed record EntityRopeChange(int Tick, int Entity, RopeState Rope, Vec3? Origin, Vec3? StartPos, Vec3? EndPos)
+    : EntityChange(Tick, Entity);
+
+/// <summary>
+/// A physgun beam's state changed. Owner is the player holding the physgun; TargetPos where the
+/// held point (HoldPos on the target) was then, when the target was known; Color the owner's
+/// weapon colour.
+/// </summary>
+public sealed record EntityBeamChange(int Tick, int Entity, int Owner, BeamState Beam, Vec3? TargetPos, Vec3? Color)
     : EntityChange(Tick, Entity);
 
 public sealed record TeamEntry(int Tick, int Entity, int Team);
@@ -2119,6 +2188,54 @@ public sealed class EntityWorld
             changes.Add(new EntityOwnerChange(tick, entity.Index, entity.EffectiveOwner, entity.DisplayName));
         }
 
+        if ((kinds & KindMask.Glass) != 0 && entity.GlassWide is > 0 && entity.GlassHigh is > 0)
+        {
+            var broken = entity.GlassBroken ?? false;
+            var panels = new[] { entity.GlassPanels0, entity.GlassPanels1, entity.GlassPanels2, entity.GlassPanels3 };
+            if (spawned || entity.LastEmittedGlassBroken != broken || entity.LastEmittedGlassPanels is not { } last
+                || !last.AsSpan().SequenceEqual(panels))
+            {
+                entity.LastEmittedGlassBroken = broken;
+                entity.LastEmittedGlassPanels = panels;
+                changes.Add(new EntityGlassChange(tick, entity.Index, broken, panels,
+                    entity.GlassWide.Value, entity.GlassHigh.Value, entity.GlassPanelWidth ?? 0f,
+                    entity.GlassPanelHeight ?? 0f, entity.GlassNormal, entity.GlassCorner));
+            }
+        }
+
+        if (entity.Rope is { } rope
+            && (spawned || (kinds & (KindMask.RopeBeam | KindMask.Origin | KindMask.Bit(PropKind.MoveParent))) != 0))
+        {
+            var ropeOrigin = WorldPoint(entity, new Vec3(0, 0, 0));
+            if (spawned || entity.LastEmittedRope != rope || entity.LastEmittedRopeOrigin != ropeOrigin)
+            {
+                entity.LastEmittedRope = rope with { };
+                entity.LastEmittedRopeOrigin = ropeOrigin;
+                changes.Add(new EntityRopeChange(tick, entity.Index, rope with { }, ropeOrigin,
+                    RopePoint(entity, rope.StartHandle, rope.StartOffset),
+                    RopePoint(entity, rope.EndHandle, rope.EndOffset)));
+            }
+        }
+
+        if (entity.Beam is { } beam && (spawned || (kinds & (KindMask.RopeBeam | KindMask.Owner)) != 0))
+        {
+            var owner = entity.OwnerEntity ?? entity.Parent ?? -1;
+            if (spawned || entity.LastEmittedBeam != beam || entity.LastEmittedBeamOwner != owner)
+            {
+                entity.LastEmittedBeam = beam with { };
+                entity.LastEmittedBeamOwner = owner;
+                Vec3? targetPos = null;
+                if (EntityIdentity.DecodeHandle(beam.TargetHandle) is { } target)
+                {
+                    targetPos = target == 0 ? beam.HoldPos
+                        : _entities.TryGetValue(target, out var held) ? WorldPoint(held, beam.HoldPos) : null;
+                }
+
+                Vec3? color = owner >= 0 && _entities.TryGetValue(owner, out var holder) ? holder.WeaponColor : null;
+                changes.Add(new EntityBeamChange(tick, entity.Index, owner, beam with { }, targetPos, color));
+            }
+        }
+
         if (entity.Class.IsDynamicProp && (spawned || doorChanged))
         {
             var hidden = ((entity.Effects ?? 0) & 32) != 0;
@@ -2166,6 +2283,79 @@ public sealed class EntityWorld
             Stats.OriginsTrusted = true;
             RecorderEntity = entity.Index;
         }
+    }
+
+    /// <summary>
+    /// Where a point given in an entity's own space is in the world, following its parents;
+    /// null when the entity or a parent has no known origin.
+    /// </summary>
+    private Vec3? WorldPoint(LiveEntity entity, Vec3 local)
+    {
+        var point = local;
+        var current = entity;
+        for (var depth = 0; depth < 8; depth++)
+        {
+            if (current.Origin is not { } origin)
+            {
+                return null;
+            }
+
+            point = Rotate(current.Angles ?? default, point);
+            point = new Vec3(point.X + origin.X, point.Y + origin.Y, point.Z + origin.Z);
+            var parent = current.Parent ?? 0;
+            if (parent <= 0)
+            {
+                return point;
+            }
+
+            if (!_entities.TryGetValue(parent, out var next))
+            {
+                return null;
+            }
+
+            current = next;
+        }
+
+        return null;
+    }
+
+    /// <summary>A rope's end: the world for entity 0 (the offset is then a world point), else the entity's point.</summary>
+    private Vec3? RopePoint(LiveEntity rope, long handle, Vec3 offset)
+    {
+        if (EntityIdentity.DecodeHandle(handle) is not { } index)
+        {
+            return null;
+        }
+
+        if (index == 0)
+        {
+            return offset;
+        }
+
+        return index == rope.Index ? WorldPoint(rope, offset)
+            : _entities.TryGetValue(index, out var end) ? WorldPoint(end, offset) : null;
+    }
+
+    /// <summary>Turns a vector by Source angles (pitch, yaw, roll in degrees), as AngleMatrix does.</summary>
+    internal static Vec3 Rotate(Vec3 angles, Vec3 v)
+    {
+        if (angles.X == 0 && angles.Y == 0 && angles.Z == 0)
+        {
+            return v;
+        }
+
+        const double ToRadians = Math.PI / 180.0;
+        double sp = Math.Sin(angles.X * ToRadians), cp = Math.Cos(angles.X * ToRadians);
+        double sy = Math.Sin(angles.Y * ToRadians), cy = Math.Cos(angles.Y * ToRadians);
+        double sr = Math.Sin(angles.Z * ToRadians), cr = Math.Cos(angles.Z * ToRadians);
+        // Columns: forward, left, up.
+        double fx = cp * cy, fy = cp * sy, fz = -sp;
+        double lx = sr * sp * cy - cr * sy, ly = sr * sp * sy + cr * cy, lz = sr * cp;
+        double ux = cr * sp * cy + sr * sy, uy = cr * sp * sy - sr * cy, uz = cr * cp;
+        return new Vec3(
+            (float)(fx * v.X + lx * v.Y + ux * v.Z),
+            (float)(fy * v.X + ly * v.Y + uy * v.Z),
+            (float)(fz * v.X + lz * v.Y + uz * v.Z));
     }
 
     private static bool NearlyEqual(Vec3 a, Vec3 b) =>
@@ -2285,6 +2475,103 @@ public sealed class EntityWorld
         public int? LastEmittedDoorState { get; set; }
         public bool LastEmittedDoorHidden { get; set; }
         public bool? LastEmittedVisibility { get; set; }
+        public bool? LastEmittedGlassBroken { get; set; }
+        public ulong[]? LastEmittedGlassPanels { get; set; }
+        public bool? GlassBroken { get; private set; }
+        public int? GlassWide { get; private set; }
+        public int? GlassHigh { get; private set; }
+        public float? GlassPanelWidth { get; private set; }
+        public float? GlassPanelHeight { get; private set; }
+        public Vec3? GlassNormal { get; private set; }
+        public Vec3? GlassCorner { get; private set; }
+        // m_RawPanelBitVec: bit i of these four is whether panel i still stands.
+        public ulong GlassPanels0 { get; private set; }
+        public ulong GlassPanels1 { get; private set; }
+        public ulong GlassPanels2 { get; private set; }
+        public ulong GlassPanels3 { get; private set; }
+
+        private void SetGlassPanel(int panel, bool standing)
+        {
+            if (panel is < 0 or >= 256) return;
+            var bit = 1UL << (panel & 63);
+            switch (panel >> 6)
+            {
+                case 0: GlassPanels0 = standing ? GlassPanels0 | bit : GlassPanels0 & ~bit; break;
+                case 1: GlassPanels1 = standing ? GlassPanels1 | bit : GlassPanels1 & ~bit; break;
+                case 2: GlassPanels2 = standing ? GlassPanels2 | bit : GlassPanels2 & ~bit; break;
+                default: GlassPanels3 = standing ? GlassPanels3 | bit : GlassPanels3 & ~bit; break;
+            }
+        }
+
+        public RopeState? Rope { get; private set; }
+        public BeamState? Beam { get; private set; }
+        public Vec3? WeaponColor { get; private set; }
+        public RopeState? LastEmittedRope { get; set; }
+        public Vec3? LastEmittedRopeOrigin { get; set; }
+        public BeamState? LastEmittedBeam { get; set; }
+        public int LastEmittedBeamOwner { get; set; } = -2;
+
+        private void ApplyRope(FlattenedProp prop, PropValue value)
+        {
+            var rope = Rope ??= new RopeState();
+            switch (prop.Name)
+            {
+                case "m_hStartPoint": rope.StartHandle = AsLong(value); break;
+                case "m_hEndPoint": rope.EndHandle = AsLong(value); break;
+                case "m_iStartAttachment": rope.StartAttachment = AsInt(value) ?? 0; break;
+                case "m_iEndAttachment": rope.EndAttachment = AsInt(value) ?? 0; break;
+                case "m_iStartBone": rope.StartBone = AsInt(value) ?? 0; break;
+                case "m_iEndBone": rope.EndBone = AsInt(value) ?? 0; break;
+                case "m_vecStartOffset": rope.StartOffset = AsVec3(value) ?? rope.StartOffset; break;
+                case "m_vecEndOffset": rope.EndOffset = AsVec3(value) ?? rope.EndOffset; break;
+                case "m_clrRender": rope.Color = AsInt(value) ?? -1; break;
+                case "m_Slack": rope.Slack = AsInt(value) ?? 0; break;
+                case "m_RopeLength": rope.Length = AsInt(value) ?? 0; break;
+                case "m_fLockedPoints": rope.LockedPoints = AsInt(value) ?? 0; break;
+                case "m_RopeFlags": rope.Flags = AsInt(value) ?? 0; break;
+                case "m_nSegments": rope.Segments = AsInt(value) ?? 0; break;
+                case "m_bConstrainBetweenEndpoints": rope.Constrain = AsInt(value) is { } on && on != 0; break;
+                case "m_iRopeMaterialModelIndex": rope.MaterialIndex = AsInt(value) ?? 0; break;
+                case "m_Subdiv": rope.Subdiv = AsInt(value) ?? 0; break;
+                case "m_TextureScale": rope.TextureScale = AsFloat(value) ?? rope.TextureScale; break;
+                case "m_Width": rope.Width = AsFloat(value) ?? rope.Width; break;
+                case "m_flScrollSpeed": rope.ScrollSpeed = AsFloat(value) ?? 0f; break;
+            }
+        }
+
+        private void ApplyBeam(FlattenedProp prop, PropValue value)
+        {
+            var beam = Beam ??= new BeamState();
+            switch (prop.Name)
+            {
+                case "m_hTargetEnt": beam.TargetHandle = AsLong(value); break;
+                case "m_HoldPos": beam.HoldPos = AsVec3(value) ?? beam.HoldPos; break;
+                case "m_bIsOn": beam.On = AsInt(value) is { } on && on != 0; break;
+                case "m_iPhysBone": beam.PhysBone = AsInt(value) ?? 0; break;
+            }
+        }
+
+        private void CopyRopeBeamFrom(LiveEntity other)
+        {
+            Rope = other.Rope is null ? null : other.Rope with { };
+            Beam = other.Beam is null ? null : other.Beam with { };
+            WeaponColor = other.WeaponColor;
+        }
+
+        private void CopyGlassFrom(LiveEntity other)
+        {
+            GlassBroken = other.GlassBroken;
+            GlassWide = other.GlassWide;
+            GlassHigh = other.GlassHigh;
+            GlassPanelWidth = other.GlassPanelWidth;
+            GlassPanelHeight = other.GlassPanelHeight;
+            GlassNormal = other.GlassNormal;
+            GlassCorner = other.GlassCorner;
+            GlassPanels0 = other.GlassPanels0;
+            GlassPanels1 = other.GlassPanels1;
+            GlassPanels2 = other.GlassPanels2;
+            GlassPanels3 = other.GlassPanels3;
+        }
         public int? Effects { get; private set; }
 
         public Vec3? LastEmittedDoorOrigin { get; set; }
@@ -2366,6 +2653,8 @@ public sealed class EntityWorld
             if (Any(kinds, PropKind.GmodString1)) GmodString1 = other.GmodString1;
             if (Any(kinds, PropKind.GmodString2)) GmodString2 = other.GmodString2;
             if (Any(kinds, PropKind.GmodString3)) GmodString3 = other.GmodString3;
+            if ((kinds & KindMask.Glass) != 0) CopyGlassFrom(other);
+            if ((kinds & KindMask.RopeBeam) != 0) CopyRopeBeamFrom(other);
         }
 
         public ulong Apply(List<(FlattenedProp Prop, PropValue Value)> updates) => Apply(new PropUpdates(null, updates));
@@ -2516,6 +2805,39 @@ public sealed class EntityWorld
                     case PropKind.GmodString3:
                         GmodString3 = AsString(value);
                         break;
+                    case PropKind.GlassBroken:
+                        GlassBroken = AsInt(value) is { } broken ? broken != 0 : GlassBroken;
+                        break;
+                    case PropKind.GlassPanel:
+                        if (AsInt(value) is { } standing) SetGlassPanel(prop.GlassPanel, standing != 0);
+                        break;
+                    case PropKind.GlassWide:
+                        GlassWide = AsInt(value);
+                        break;
+                    case PropKind.GlassHigh:
+                        GlassHigh = AsInt(value);
+                        break;
+                    case PropKind.GlassPanelWidth:
+                        GlassPanelWidth = AsFloat(value);
+                        break;
+                    case PropKind.GlassPanelHeight:
+                        GlassPanelHeight = AsFloat(value);
+                        break;
+                    case PropKind.GlassNormal:
+                        GlassNormal = AsVec3(value) ?? GlassNormal;
+                        break;
+                    case PropKind.GlassCorner:
+                        GlassCorner = AsVec3(value) ?? GlassCorner;
+                        break;
+                    case PropKind.Rope:
+                        ApplyRope(prop, value);
+                        break;
+                    case PropKind.Beam:
+                        ApplyBeam(prop, value);
+                        break;
+                    case PropKind.WeaponColor:
+                        WeaponColor = AsVec3(value) ?? WeaponColor;
+                        break;
                 }
             }
 
@@ -2560,6 +2882,8 @@ public sealed class EntityWorld
             GmodString1 = other.GmodString1;
             GmodString2 = other.GmodString2;
             GmodString3 = other.GmodString3;
+            CopyGlassFrom(other);
+            CopyRopeBeamFrom(other);
         }
 
         public EntitySnapshot ToSnapshot() => new(

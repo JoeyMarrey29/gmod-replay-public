@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,7 +20,94 @@ std::filesystem::path settings_path() {
     return std::filesystem::path(buffer) / L"GModReplay" / L"settings.ini";
 }
 
+const KeyActionInfo KeyActions[KeyActionCount]{
+    {"forward", L"Move forward", {'W', 0}},
+    {"back", L"Move back", {'S', 0}},
+    {"left", L"Move left", {'A', 0}},
+    {"right", L"Move right", {'D', 0}},
+    {"up", L"Move up", {VK_SPACE, 0}},
+    {"down", L"Move down", {VK_CONTROL, 'C'}},
+    {"fly_faster", L"Fly faster (hold)", {VK_SHIFT, 0}},
+    {"speed_up", L"Free view speed up", {VK_OEM_PLUS, VK_ADD}},
+    {"speed_down", L"Free view speed down", {VK_OEM_MINUS, VK_SUBTRACT}},
+    {"free_view", L"Free view / follow", {'F', 0}},
+    {"person", L"1st / 3rd person", {'R', 0}},
+    {"play_pause", L"Play / pause (tap)", {VK_SHIFT, 0}},
+    {"playback", L"Playback bar", {VK_TAB, 0}},
+    {"player_list", L"Player list (hold)", {'P', 0}},
+    {"inventory", L"Inventory", {'Q', 0}},
+    {"storage", L"Trunk / storage", {'T', 0}},
+    {"radio_mute", L"Mute radio", {'H', 0}},
+    {"mute", L"Mute all sound", {'M', 0}},
+    {"copy_position", L"Copy camera position", {'O', 0}},
+    {"borderless", L"Windowed borderless", {VK_F11, 0}},
+};
+
 } // namespace
+
+const KeyActionInfo& key_action_info(KeyAction action) {
+    return KeyActions[std::clamp(static_cast<int>(action), 0, KeyActionCount - 1)];
+}
+
+KeyBindings default_key_bindings() {
+    KeyBindings keys{};
+    for (int action = 0; action < KeyActionCount; ++action) keys[action] = KeyActions[action].keys;
+    return keys;
+}
+
+std::wstring key_name(int key) {
+    switch (key) {
+    case 0: return L"-";
+    case VK_LBUTTON: return L"Mouse 1";
+    case VK_RBUTTON: return L"Mouse 2";
+    case VK_MBUTTON: return L"Mouse 3";
+    case VK_XBUTTON1: return L"Mouse 4";
+    case VK_XBUTTON2: return L"Mouse 5";
+    case VK_SHIFT: return L"Shift";
+    case VK_CONTROL: return L"Ctrl";
+    case VK_MENU: return L"Alt";
+    case VK_SPACE: return L"Space";
+    case VK_TAB: return L"Tab";
+    case VK_OEM_PLUS: return L"+";
+    case VK_OEM_MINUS: return L"-";
+    case VK_ADD: return L"Num +";
+    case VK_SUBTRACT: return L"Num -";
+    case VK_MULTIPLY: return L"Num *";
+    case VK_DIVIDE: return L"Num /";
+    case VK_DECIMAL: return L"Num .";
+    default: break;
+    }
+    if (key >= VK_F1 && key <= VK_F24) return L"F" + std::to_wstring(key - VK_F1 + 1);
+    if (key >= VK_NUMPAD0 && key <= VK_NUMPAD9) return L"Num " + std::to_wstring(key - VK_NUMPAD0);
+    // Everything else as the keyboard layout names it. These keys share scan codes with the
+    // keypad and need the extended bit to get their own names.
+    const bool extended = key == VK_INSERT || key == VK_DELETE || key == VK_HOME || key == VK_END
+        || key == VK_PRIOR || key == VK_NEXT || key == VK_LEFT || key == VK_RIGHT || key == VK_UP
+        || key == VK_DOWN || key == VK_NUMLOCK || key == VK_RCONTROL || key == VK_RMENU;
+    const UINT scan = MapVirtualKeyW(static_cast<UINT>(key), MAPVK_VK_TO_VSC);
+    wchar_t name[64]{};
+    if (scan != 0 && GetKeyNameTextW(static_cast<LONG>((scan << 16) | (extended ? 1u << 24 : 0u)), name, 64) > 0)
+        return name;
+    wchar_t code[16]{};
+    swprintf_s(code, L"Key %02X", key);
+    return code;
+}
+
+bool ViewerSettings::key_held(KeyAction action) const {
+    for (const int key : keys_for(action))
+        if (key != 0 && (GetAsyncKeyState(key) & 0x8000) != 0) return true;
+    return false;
+}
+
+std::wstring ViewerSettings::keys_text(KeyAction action) const {
+    std::wstring text;
+    for (const int key : keys_for(action)) {
+        if (key == 0) continue;
+        if (!text.empty()) text += L" / ";
+        text += key_name(key);
+    }
+    return text.empty() ? L"Unbound" : text;
+}
 
 namespace {
 
@@ -144,6 +232,21 @@ void ViewerSettings::load() {
         else if (key == "car_light_range") car_light_range = std::clamp(value, 1000, 3000);
         else if (key == "borderless") borderless = flag;
         else if (key == "chase_distance") chase_distance = std::clamp(value, min_chase_distance, max_chase_distance);
+        else if (key == "free_speed") free_speed = std::clamp(value, min_free_speed, max_free_speed);
+        else if (key.rfind("key_", 0) == 0) {
+            // key_<action>=<first>,<second>: virtual-key codes, 0 for none.
+            for (int action = 0; action < KeyActionCount; ++action) {
+                if (key.compare(4, std::string::npos, KeyActions[action].id) != 0) continue;
+                const char* text = line.c_str() + equals + 1;
+                char* rest = nullptr;
+                const long first = std::strtol(text, &rest, 10);
+                const long second = rest && *rest == ',' ? std::strtol(rest + 1, nullptr, 10) : 0;
+                keys[action] = {static_cast<int>(std::clamp(first, 0L, 0xFEL)),
+                                static_cast<int>(std::clamp(second, 0L, 0xFEL))};
+            }
+        }
+        else if (key == "mouse_sensitivity")
+            mouse_sensitivity = std::clamp(value, min_mouse_sensitivity, max_mouse_sensitivity);
         else if (key == "volume") volume = std::clamp(value, 0, 100);
         else if (key == "cars_volume") cars_volume = std::clamp(value, 0, 100);
         else if (key == "voices_volume") voices_volume = std::clamp(value, 0, 100);
@@ -214,6 +317,7 @@ bool ViewerSettings::save() const {
            << "\ngame_draw_distance=" << game_draw_distance
            << "\ncar_light_range=" << car_light_range
            << "\nborderless=" << borderless << "\nchase_distance=" << chase_distance
+           << "\nfree_speed=" << free_speed << "\nmouse_sensitivity=" << mouse_sensitivity
            << "\nvolume=" << volume
            << "\ncars_volume=" << cars_volume
            << "\nvoices_volume=" << voices_volume
@@ -225,6 +329,8 @@ bool ViewerSettings::save() const {
            << "\ncache_gpu_assets=" << cache_gpu_assets
            << "\ncache_demos_on_disk=" << cache_demos_on_disk
            << "\ndemo_cache_gb=" << demo_cache_gb << "\n";
+    for (int action = 0; action < KeyActionCount; ++action)
+        output << "key_" << KeyActions[action].id << '=' << keys[action][0] << ',' << keys[action][1] << "\n";
     if (!demo_folder.empty()) {
         const int size = WideCharToMultiByte(CP_UTF8, 0, demo_folder.data(), static_cast<int>(demo_folder.size()),
                                              nullptr, 0, nullptr, nullptr);

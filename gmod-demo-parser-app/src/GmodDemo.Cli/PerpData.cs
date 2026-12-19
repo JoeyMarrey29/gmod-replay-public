@@ -596,6 +596,84 @@ internal static partial class PerpData
     }
 
     /// <summary>
+    /// Sound scripts the server's Lua registers with sound.Add, by lower-case name: the files
+    /// (one is picked at random), level and volume. View model animation events name these
+    /// ("ak47_MagOut", "Dry_Rifle"); the owner's game plays them locally, so a demo never
+    /// records the recording player's own reload and dry-fire sounds.
+    /// </summary>
+    public static JsonObject SoundScripts(IReadOnlyList<(string Path, string Text)> files)
+    {
+        var scripts = new JsonObject();
+        foreach (var file in files)
+        {
+            if (!file.Text.Contains("sound.Add", StringComparison.Ordinal) || Gluapack.IsStub(file.Text)) continue;
+            var script = new Script(CoreModules.Preset_Complete);
+            script.Globals["CLIENT"] = true;
+            script.Globals["SERVER"] = false;
+            script.DoString("""
+                __sound_scripts = {}
+                sound = { Add = function(t) if type(t) == "table" and t.name then
+                    local copy = {} for k, v in pairs(t) do copy[k] = v end
+                    __sound_scripts[#__sound_scripts + 1] = copy end end }
+                util = { PrecacheSound = function() end }
+                function AddCSLuaFile() end
+                CHAN_AUTO, CHAN_WEAPON, CHAN_VOICE, CHAN_ITEM, CHAN_BODY, CHAN_STATIC = 0, 1, 2, 3, 4, 6
+                SNDLVL_NONE, SNDLVL_NORM, SNDLVL_TALKING, SNDLVL_GUNFIRE = 0, 75, 60, 140
+                for level = 20, 180, 5 do _G["SNDLVL_" .. level .. "dB"] = level end
+                """, codeFriendlyName: "sound.Add stubs");
+            try
+            {
+                script.DoString(Glua(file.Text), codeFriendlyName: file.Path);
+            }
+            catch (InterpreterException)
+            {
+                // A file that also needs the rest of the gamemode: keep what it added before failing.
+            }
+            var export = script.DoString("""
+                local function number(v, fallback)
+                    if type(v) == "number" then return v end
+                    if type(v) == "table" and type(v[1]) == "number" then return (v[1] + (v[2] or v[1])) / 2 end
+                    return fallback
+                end
+                local out = {}
+                for _, t in ipairs(__sound_scripts) do
+                    local files = {}
+                    if type(t.sound) == "string" then files[1] = t.sound
+                    elseif type(t.sound) == "table" then
+                        for _, f in ipairs(t.sound) do if type(f) == "string" then files[#files + 1] = f end end
+                    end
+                    if #files > 0 and type(t.name) == "string" then
+                        out[#out + 1] = { name = t.name, files = files,
+                                          level = number(t.level, 75), volume = number(t.volume, 1) }
+                    end
+                end
+                return out
+                """, codeFriendlyName: "sound.Add export");
+            if (Convert(export) is not JsonArray added) continue;
+            foreach (var node in added)
+            {
+                if (node is not JsonObject entry || entry["name"]?.GetValue<string>() is not { } name) continue;
+                var cleaned = new JsonArray();
+                foreach (var item in entry["files"] as JsonArray ?? [])
+                {
+                    // Leading sound characters (")weapons/...", "^...") only steer the mixer.
+                    var path = item?.GetValue<string>().TrimStart('*', '#', '@', '>', '<', '^', ')', '}', '$', '!', '?', '&', '~', '`', '+', '%')
+                        .Replace('\\', '/').ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(path)) cleaned.Add(path);
+                }
+                if (cleaned.Count == 0) continue;
+                scripts[name.ToLowerInvariant()] = new JsonObject
+                {
+                    ["files"] = cleaned,
+                    ["level"] = entry["level"]?.DeepClone(),
+                    ["volume"] = entry["volume"]?.DeepClone(),
+                };
+            }
+        }
+        return new JsonObject { ["scripts"] = scripts };
+    }
+
+    /// <summary>
     /// Every item the server registers (GM:RegisterItem): its id, English name and world model,
     /// one item per line, tab separated. Items whose name is worked out in code are left out.
     /// After those come what the inventory draws the item with: the inventory model when it is
@@ -886,11 +964,11 @@ internal static partial class Program
 internal static partial class PerpData
 {
     // Bumped whenever the exported data changes shape, so cached packs are rebuilt.
-    public const int FormatVersion = 19;
+    public const int FormatVersion = 20;
 
     private static readonly string[] DataFiles =
         ["perpheads_jobs.json", "swep_models.json", "swep_sounds.json", "swep_info.json", "clothing_types.json",
-         "gun_sounds.json", "weapon_attachments.json", "vehicle_plates.json", "items.tsv"];
+         "gun_sounds.json", "sound_scripts.json", "weapon_attachments.json", "vehicle_plates.json", "items.tsv"];
 
     /// <summary>Builds every data file in memory; null when the Lua did not give complete data.</summary>
     public static (string Name, string Text)[]? Build(LuaTree tree, string demo, out string counts)
@@ -899,11 +977,13 @@ internal static partial class PerpData
         var weapons = Sweps(tree.Files);
         var clothing = Clothing(tree.Files, out var typeCount);
         var gunSounds = GunSounds(tree.Files);
+        var soundScripts = SoundScripts(tree.Files);
         var attachments = Attachments(tree.Files);
         var plates = VehiclePlates(tree.Files);
         var items = Items(tree.Files);
         counts = $"teams {teamCount}, weapons {weapons.Info.Count}, clothing types {typeCount}, "
             + $"gun sounds {(gunSounds["sounds"] as JsonArray)?.Count ?? 0}, "
+            + $"sound scripts {(soundScripts["scripts"] as JsonObject)?.Count ?? 0}, "
             + $"attachments {(attachments["attachments"] as JsonArray)?.Count ?? 0}, "
             + $"vehicle plate layouts {(plates["vehicles"] as JsonArray)?.Count ?? 0}";
         if (teamCount == 0 || typeCount == 0 || weapons.Info.Count == 0)
@@ -919,6 +999,7 @@ internal static partial class PerpData
             ("swep_info.json", ToJson(weapons.Info)),
             ("clothing_types.json", ToJson(clothing)),
             ("gun_sounds.json", ToJson(gunSounds)),
+            ("sound_scripts.json", ToJson(soundScripts)),
             ("weapon_attachments.json", ToJson(attachments)),
             ("vehicle_plates.json", ToJson(plates)),
             ("items.tsv", items),

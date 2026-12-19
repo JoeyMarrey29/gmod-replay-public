@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace gmod::demo {
 namespace {
@@ -418,7 +419,65 @@ private:
         int owner = -1;
         int parent = -1;
         long long creation = 0;
+        // "glass": a func_breakable_surf's state and grid.
+        bool broken = false;
+        bool has_panels = false;
+        std::uint64_t standing[4]{};
+        GlassGrid grid;
+        // "rope" and "beam" rows (the `x y z` above is the rope entity's origin, or where the
+        // beam's held point was).
+        RopeKey rope;
+        BeamKey beam;
     };
+
+    // A field of a "rope" or "beam" row; false when `key` is none of them.
+    static bool rope_beam_field(Json& json, std::string_view key, Object& object, std::string& scratch) {
+        auto& rope = object.rope;
+        auto& beam = object.beam;
+        const auto number = [&] { return static_cast<float>(json.number()); };
+        const auto axis = [](std::string_view name, std::string_view prefix) {
+            return name.size() == prefix.size() + 1 && name.substr(0, prefix.size()) == prefix
+                && name.back() >= 'X' && name.back() <= 'Z' ? name.back() - 'X' : -1;
+        };
+        if (object.type == 10) {
+            int at = -1;
+            if (key == "start") rope.start = static_cast<int>(json.number());
+            else if (key == "end") rope.end = static_cast<int>(json.number());
+            else if ((at = axis(key, "startOffset")) >= 0) rope.start_offset[at] = number();
+            else if ((at = axis(key, "endOffset")) >= 0) rope.end_offset[at] = number();
+            else if ((at = axis(key, "start")) >= 0) { rope.start_pos[at] = number(); rope.has_start_pos = true; }
+            else if ((at = axis(key, "end")) >= 0) { rope.end_pos[at] = number(); rope.has_end_pos = true; }
+            else if (key == "slack") rope.slack = number();
+            else if (key == "length") rope.length = number();
+            else if (key == "width") rope.width = number();
+            else if (key == "segments") rope.segments = static_cast<int>(json.number());
+            else if (key == "subdiv") rope.subdiv = static_cast<int>(json.number());
+            else if (key == "textureScale") rope.texture_scale = number();
+            else if (key == "ropeFlags") rope.flags = static_cast<int>(json.number());
+            else if (key == "color") rope.color = static_cast<int>(static_cast<long long>(json.number()));
+            else if (key == "material") {
+                std::string material(json.string_view_value(scratch));
+                if (material.size() > 4 && material.compare(material.size() - 4, 4, ".vmt") == 0)
+                    material.resize(material.size() - 4);
+                if (material.compare(0, 10, "materials/") == 0) material.erase(0, 10);
+                rope.material = std::move(material);
+            } else return false;
+            return true;
+        }
+        if (object.type == 11) {
+            int at = -1;
+            if (key == "target") beam.target = static_cast<int>(json.number());
+            else if (key == "on") beam.on = json.boolean();
+            else if (key == "bone") beam.bone = static_cast<int>(json.number());
+            else if ((at = axis(key, "hold")) >= 0) beam.hold[at] = number();
+            else if (key == "colorR") { beam.color[0] = number(); beam.has_color = true; }
+            else if (key == "colorG") beam.color[1] = number();
+            else if (key == "colorB") beam.color[2] = number();
+            else return false;
+            return true;
+        }
+        return false;
+    }
 
     void check(const Json& json, const ProgressFn& progress, const std::atomic<bool>& cancel) {
         if ((++counter_ & 0x3FF) != 0) return;
@@ -926,7 +985,7 @@ private:
     }
 
     void parse_ui_event(Json& json) {
-        std::string kind, text, text2;
+        std::string kind, text, text2, text3;
         int id = 0, entity = 0;
         float time = 0.0f;
         std::vector<int> channels, muted;
@@ -937,6 +996,7 @@ private:
             else if (key == "e") entity = static_cast<int>(json.number());
             else if (key == "text") text = json.string_value();
             else if (key == "text2") text2 = json.string_value();
+            else if (key == "text3") text3 = json.string_value();
             else if (key == "channels") json.array([&] { channels.push_back(static_cast<int>(json.number())); });
             else if (key == "muted") json.array([&] { muted.push_back(static_cast<int>(json.number())); });
             else json.skip();
@@ -975,6 +1035,12 @@ private:
                 bars.back().duration = std::max(time - bars.back().time, 0.0f);
         }
         else if (kind == "npcUsed") data_.npc_uses.push_back({time, id, entity});
+        else if (kind.rfind("emergency", 0) == 0 || kind == "dispatchPanic") {
+            parse_dispatch_event(kind, time, id, entity, std::move(text), std::move(text2), std::move(text3));
+        }
+        else if (kind == "phoneCall" || kind == "phoneConnect" || kind == "phoneDrop") {
+            parse_phone_event(kind, time, entity, id, std::move(text));
+        }
         else if (kind == "npcNotify") data_.npc_notices.push_back({time, text, text2});
         else if (kind == "bulletSound" || kind == "impactSound") {
             DemoData::GunSound sound;
@@ -1021,6 +1087,73 @@ private:
         }
     }
 
+    // The dispatcher's incident list: a set-data (or sync) opens an incident or updates the open
+    // one with that id; closing, deleting or clearing ends it.
+    void parse_dispatch_event(const std::string& kind, float time, int id, int entity,
+                              std::string text, std::string text2, std::string text3) {
+        auto& incidents = data_.dispatch_incidents;
+        const auto open = open_incidents_.find(id);
+        DemoData::DispatchIncident* incident = open == open_incidents_.end() ? nullptr : &incidents[open->second];
+        if (kind == "emergency") {
+            if (!incident) {
+                open_incidents_[id] = incidents.size();
+                incident = &incidents.emplace_back();
+                incident->id = id;
+                incident->start = time;
+            }
+            incident->caller = std::move(text);
+            incident->message = std::move(text2);
+            incident->location = std::move(text3);
+        } else if (kind == "emergencyName") {
+            if (incident) incident->name = std::move(text);
+        } else if (kind == "emergencyMessage") {
+            if (incident) incident->message = std::move(text);
+        } else if (kind == "emergencyClose") {
+            if (incident) {
+                incident->end = time;
+                open_incidents_.erase(open);
+            }
+        } else if (kind == "emergencyClear") {
+            for (const auto& [_, index] : open_incidents_) incidents[index].end = time;
+            open_incidents_.clear();
+        } else if (kind == "dispatchPanic") {
+            data_.dispatch_alerts.push_back({time, entity, true, {}, {}});
+        } else if (kind == "emergencyBroadcast") {
+            data_.dispatch_alerts.push_back({time, entity, false, std::move(text), std::move(text2)});
+        }
+    }
+
+    // Phone calls by their two entities: ringing, then connected, then dropped. A connect or
+    // drop with no ring before it is a call already going when the recording began.
+    void parse_phone_event(const std::string& kind, float time, int caller, int callee, std::string caller_id) {
+        auto& calls = data_.phone_calls;
+        auto open = std::find_if(open_calls_.begin(), open_calls_.end(), [&](std::size_t index) {
+            const auto& call = calls[index];
+            return (call.caller == caller && call.callee == callee) || (call.caller == callee && call.callee == caller);
+        });
+        if (kind == "phoneCall") {
+            if (open != open_calls_.end()) {  // a new ring replaces a call that never hung up
+                calls[*open].end = time;
+                open_calls_.erase(open);
+            }
+            open_calls_.push_back(calls.size());
+            calls.push_back({time, -1.0f, -1.0f, caller, callee, std::move(caller_id)});
+            return;
+        }
+        if (open == open_calls_.end()) {
+            open_calls_.push_back(calls.size());
+            calls.push_back({time, time, -1.0f, caller, callee, {}});
+            open = open_calls_.end() - 1;
+        }
+        auto& call = calls[*open];
+        if (kind == "phoneConnect") {
+            if (call.connected < 0.0f) call.connected = time;
+        } else {
+            call.end = time;
+            open_calls_.erase(open);
+        }
+    }
+
     // svc_Sounds entries: footsteps are synthesised from movement, so the server's own are
     // left out, as are the engine's silent placeholder sounds.
     void parse_fire(Json& json) {
@@ -1049,8 +1182,11 @@ private:
             else if (key == "entity") effect.entity = static_cast<int>(json.number());
             else if (key == "scale") effect.scale = static_cast<float>(json.number());
             else if (key == "material") effect.material = static_cast<float>(json.number());
-            else if (key == "origin" || key == "start" || key == "normal") {
-                auto& target = key == "origin" ? effect.origin : key == "start" ? effect.start : effect.normal;
+            else if (key == "width") effect.width = static_cast<float>(json.number());
+            else if (key == "height") effect.height = static_cast<float>(json.number());
+            else if (key == "origin" || key == "start" || key == "normal" || key == "force" || key == "color") {
+                auto& target = key == "origin" ? effect.origin : key == "start" ? effect.start
+                    : key == "force" ? effect.force : key == "color" ? effect.color : effect.normal;
                 std::size_t axis = 0;
                 json.array([&] {
                     const float value = static_cast<float>(json.number());
@@ -1297,7 +1433,7 @@ private:
     void parse_object(Json& json) {
         Object object;
         std::string scratch_class, scratch_model, scratch_state, scratch_type, scratch_kind;
-        std::string scratch_name, scratch_lua;
+        std::string scratch_name, scratch_lua, scratch_panels, scratch_rope;
         std::string game_event, game_name, game_steam, game_reason;
         json.object([&](std::string_view key) {
             if (key == "event") {
@@ -1326,11 +1462,14 @@ private:
                 break;
             case 4:
                 if (key == "time") { object.time = static_cast<float>(json.number()); object.has_time = true; return; }
+                if (key == "wide") { object.grid.wide = static_cast<int>(json.number()); return; }
+                if (key == "high") { object.grid.high = static_cast<int>(json.number()); return; }
                 if (key == "type") {
                     const auto type = json.string_view_value(scratch_type);
                     object.type = type == "spawn" ? 1 : type == "move" ? 2
                         : type == "remove" ? 3 : type == "door" ? 4
-                        : type == "owner" ? 5 : type == "turn" ? 6 : type == "visibility" ? 7 : type == "animation" ? 8 : 0;
+                        : type == "owner" ? 5 : type == "turn" ? 6 : type == "visibility" ? 7 : type == "animation" ? 8
+                        : type == "glass" ? 9 : type == "rope" ? 10 : type == "beam" ? 11 : 0;
                     return;
                 }
                 if (key == "roll") { object.roll = static_cast<float>(json.number()); return; }
@@ -1355,9 +1494,28 @@ private:
             case 6:
                 if (key == "parent") { object.parent = static_cast<int>(json.number()); return; }
                 if (key == "hidden") { object.hidden = json.boolean(); return; }
+                if (key == "broken") { object.broken = json.boolean(); return; }
+                if (key == "panels") {
+                    // 64 hex digits, panel 0 the lowest bit of the first pair.
+                    const auto hex = json.string_view_value(scratch_panels);
+                    auto digit = [](char c) -> std::uint64_t {
+                        return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 0;
+                    };
+                    for (std::size_t byte = 0; byte < 32 && byte * 2 + 1 < hex.size(); ++byte)
+                        object.standing[byte / 8] |= (digit(hex[byte * 2]) << 4 | digit(hex[byte * 2 + 1]))
+                            << (byte % 8 * 8);
+                    object.has_panels = true;
+                    return;
+                }
                 break;
             case 7:
                 if (key == "deleted") { object.deleted = json.boolean(); return; }
+                if (key == "cornerX") { object.grid.corner[0] = static_cast<float>(json.number()); return; }
+                if (key == "cornerY") { object.grid.corner[1] = static_cast<float>(json.number()); return; }
+                if (key == "cornerZ") { object.grid.corner[2] = static_cast<float>(json.number()); return; }
+                if (key == "normalX") { object.grid.normal[0] = static_cast<float>(json.number()); return; }
+                if (key == "normalY") { object.grid.normal[1] = static_cast<float>(json.number()); return; }
+                if (key == "normalZ") { object.grid.normal[2] = static_cast<float>(json.number()); return; }
                 break;
             case 8:
                 if (key == "sequence") { object.sequence=static_cast<int>(json.number());return; }
@@ -1368,6 +1526,10 @@ private:
                 break;
             case 10:
                 if (key == "creationId") { object.creation = static_cast<long long>(json.number()); return; }
+                if (key == "panelWidth") { object.grid.panel_width = static_cast<float>(json.number()); return; }
+                break;
+            case 11:
+                if (key == "panelHeight") { object.grid.panel_height = static_cast<float>(json.number()); return; }
                 break;
             case 12:
                 if (key == "playbackRate") { object.rate=static_cast<float>(json.number());return; }
@@ -1375,6 +1537,7 @@ private:
                 break;
             default: break;
             }
+            if ((object.type == 10 || object.type == 11) && rope_beam_field(json, key, object, scratch_rope)) return;
             json.skip();
         });
         if (!game_event.empty() && object.has_time) {
@@ -1409,19 +1572,33 @@ private:
     };
 
     void bind_entity_track(int entity, float time, std::size_t track) {
+        track_deleted_.erase(track);
         auto& list = entity_tracks_[entity];
         if (list.empty() || list.back().track != track) list.push_back({time, track});
     }
 
+    // The server deleted the entity of `track` (not merely out of view): its entity number is
+    // free for the next entity.
+    void mark_track_deleted(std::size_t track, float time) {
+        if (!data_.props[track].brush) track_deleted_.emplace(track, time);
+    }
+
     // The prop track for `entity` at `time`; before its first spawn the first track applies.
+    // A value sent after the track's entity was deleted is for the next entity of that number:
+    // the server sends a new car's networked values (its colour) before it comes into view.
     DemoProp* track_at(int entity, float time) {
         const auto found = entity_tracks_.find(entity);
         if (found == entity_tracks_.end() || found->second.empty()) return nullptr;
-        const EntityTrack* chosen = &found->second.front();
-        for (const auto& candidate : found->second) {
-            if (candidate.time <= time) chosen = &candidate;
+        const auto& list = found->second;
+        std::size_t chosen = 0;
+        for (std::size_t index = 0; index < list.size(); ++index) {
+            if (list[index].time <= time) chosen = index;
         }
-        return &data_.props[chosen->track];
+        if (list[chosen].time <= time && chosen + 1 < list.size()) {
+            const auto deleted = track_deleted_.find(list[chosen].track);
+            if (deleted != track_deleted_.end() && deleted->second <= time) ++chosen;
+        }
+        return &data_.props[list[chosen].track];
     }
 
     // Player-placed models and map mover hierarchies; player attachments are separate.
@@ -1435,6 +1612,29 @@ private:
         if (object.cls != "CPhysicsProp" && object.cls != "CSENT_anim") return false;
         if (object.model.front() == '*' || object.model.ends_with("error.mdl")) return false;
         return object.lua_class != "ent_billboard_proxy";
+    }
+
+    // A rope or beam at `entity` ends when the entity leaves or the index is taken by another
+    // entity. One that enters again sends its full state at the same moment, which replaces this.
+    void end_rope_beam(int entity, float time, std::string_view) {
+        if (const auto rope = rope_track_.find(entity); rope != rope_track_.end()) {
+            auto& keys = data_.ropes[rope->second].keys;
+            if (!keys.empty() && !keys.back().gone) {
+                RopeKey gone;
+                gone.time = time;
+                gone.gone = true;
+                keys.push_back(std::move(gone));
+            }
+        }
+        if (const auto beam = beam_track_.find(entity); beam != beam_track_.end()) {
+            auto& keys = data_.beams[beam->second].keys;
+            if (!keys.empty() && !keys.back().gone) {
+                BeamKey gone;
+                gone.time = time;
+                gone.gone = true;
+                keys.push_back(gone);
+            }
+        }
     }
 
     void close_track(std::size_t index, float time) {
@@ -1544,7 +1744,55 @@ private:
         const float time = object.has_time ? object.time
             : object.tick >= 0 ? static_cast<float>(object.tick) / data_.tick_rate : 0.0f;
         const auto prop_it = prop_track_.find(object.entity);
+        if (object.type == 3 || object.type == 1) end_rope_beam(object.entity, time, object.type == 1 ? object.cls : "");
         switch (object.type) {
+        case 10: {  // rope
+            auto key = object.rope;
+            key.time = time;
+            if (object.has_position) {
+                key.has_origin = true;
+                key.origin[0] = object.x; key.origin[1] = object.y; key.origin[2] = object.z;
+            }
+            auto found = rope_track_.find(object.entity);
+            if (found == rope_track_.end()) {
+                found = rope_track_.emplace(object.entity, data_.ropes.size()).first;
+                data_.ropes.push_back({object.entity, {}});
+            }
+            auto& keys = data_.ropes[found->second].keys;
+            if (!keys.empty() && keys.back().time == time) keys.back() = std::move(key);
+            else keys.push_back(std::move(key));
+            break;
+        }
+        case 11: {  // physgun beam
+            auto key = object.beam;
+            key.time = time;
+            key.owner = object.owner;
+            if (object.has_position) {
+                key.has_pos = true;
+                key.pos[0] = object.x; key.pos[1] = object.y; key.pos[2] = object.z;
+            }
+            auto found = beam_track_.find(object.entity);
+            if (found == beam_track_.end()) {
+                found = beam_track_.emplace(object.entity, data_.beams.size()).first;
+                data_.beams.push_back({object.entity, {}});
+            }
+            auto& keys = data_.beams[found->second].keys;
+            if (!keys.empty() && keys.back().time == time) keys.back() = key;
+            else keys.push_back(key);
+            break;
+        }
+        case 9:  // glass
+            if (prop_it != prop_track_.end() && data_.props[prop_it->second].brush && object.has_panels) {
+                auto& prop = data_.props[prop_it->second];
+                if (object.grid.wide > 0 && object.grid.high > 0) prop.glass_grid = object.grid;
+                GlassKey key;
+                key.time = time;
+                key.broken = object.broken;
+                std::copy(std::begin(object.standing), std::end(object.standing), std::begin(key.standing));
+                if (!prop.glass.empty() && prop.glass.back().time == time) prop.glass.back() = key;
+                else prop.glass.push_back(key);
+            }
+            break;
         case 8:
             if(prop_it!=prop_track_.end()) {
                 auto& prop=data_.props[prop_it->second];
@@ -1563,6 +1811,19 @@ private:
                 prop_track_.erase(prop_it);
             } else if (const auto dead = dead_tracks_.find(object.entity); dead != dead_tracks_.end()) {
                 parked = dead->second;
+            }
+            // A map brush the server deleted (broken glass) and made again under another entity
+            // is the same brush: it continues the track its model already has.
+            bool remade_brush = false;
+            if (!object.model.empty() && object.model.front() == '*') {
+                const auto same_model = brush_tracks_.find(std::string(object.model));
+                if (same_model != brush_tracks_.end() && deleted_brushes_.erase(same_model->second)) {
+                    parked = same_model->second;
+                    remade_brush = true;
+                    auto& remade = data_.props[parked];
+                    remade.hidden.push_back({time, 0});
+                    if (!remade.glass.empty() && remade.glass.back().broken) remade.glass.push_back({time, false, {}});
+                }
             }
             door_track_.erase(object.entity);
 
@@ -1588,7 +1849,7 @@ private:
             if (kind != 0) {
                 const bool revive = parked != static_cast<std::size_t>(-1)
                     && track_meta_[parked].kind == kind
-                    && (object.creation == 0 || track_meta_[parked].creation == 0
+                    && (remade_brush || object.creation == 0 || track_meta_[parked].creation == 0
                         || object.creation == track_meta_[parked].creation);
                 PropKey key;
                 key.time = time;
@@ -1648,6 +1909,7 @@ private:
                     prop.seat = kind == 3;
                     prop.keys.push_back(key);
                     if (object.owner >= 0) prop.owners.push_back({time, object.owner});
+                    if (prop.brush) brush_tracks_.emplace(std::string(object.model), data_.props.size());
                     data_.props.push_back(std::move(prop));
                     track_meta_.push_back({object.creation, kind, std::string(object.cls)});
                     prop_track_[object.entity] = data_.props.size() - 1;
@@ -1773,9 +2035,26 @@ private:
                         data_.effects.push_back(std::move(effect));
                     }
                 }
+                if (prop.brush && object.deleted && deleted_brushes_.insert(prop_it->second).second) {
+                    // A map brush outlives leaving view, but not being deleted (glass that broke).
+                    data_.props[prop_it->second].hidden.push_back({time, 1});
+                }
                 close_track(prop_it->second, time);
-                dead_tracks_[object.entity] = prop_it->second;
+                if (object.deleted) mark_track_deleted(prop_it->second, time);
+                // A deleted brush comes back only as a new entity of its model (see spawn).
+                if (prop.brush && object.deleted) dead_tracks_.erase(object.entity);
+                else dead_tracks_[object.entity] = prop_it->second;
                 prop_track_.erase(prop_it);
+            } else if (const auto dead = dead_tracks_.find(object.entity);
+                       object.deleted && dead != dead_tracks_.end() && !data_.props[dead->second].brush) {
+                // Deleted after it left view.
+                mark_track_deleted(dead->second, time);
+            } else if (const auto dead = dead_tracks_.find(object.entity);
+                       object.deleted && dead != dead_tracks_.end() && data_.props[dead->second].brush) {
+                // Deleted after it left view: the server still tells the client.
+                if (deleted_brushes_.insert(dead->second).second)
+                    data_.props[dead->second].hidden.push_back({time, 1});
+                dead_tracks_.erase(dead);
             }
             door_track_.erase(object.entity);
             break;
@@ -1940,6 +2219,8 @@ private:
                 [](const ColorKey& a, const ColorKey& b) { return a.time < b.time; });
             std::stable_sort(prop.hidden.begin(), prop.hidden.end(),
                 [](const TimedInt& a, const TimedInt& b) { return a.time < b.time; });
+            std::stable_sort(prop.glass.begin(), prop.glass.end(),
+                [](const GlassKey& a, const GlassKey& b) { return a.time < b.time; });
             // Vehicles that never networked their rotation fall back to the direction of travel.
             if (prop.vehicle && std::none_of(prop.keys.begin(), prop.keys.end(),
                                              [](const PropKey& key) { return key.has_yaw; })) {
@@ -2078,8 +2359,15 @@ private:
     std::unordered_map<std::string, int> model_ids_;
     std::unordered_map<int, NpcRef> npc_by_entity_;
     std::unordered_map<int, std::size_t> prop_track_;
+    std::unordered_map<int, std::size_t> rope_track_, beam_track_;  // entity -> data_.ropes / data_.beams
     std::unordered_map<int, std::size_t> dead_tracks_;
+    std::unordered_map<int, std::size_t> open_incidents_;  // incident id -> dispatch_incidents
+    std::vector<std::size_t> open_calls_;                   // indices into phone_calls
+    // Map brush tracks by model ("*N"), and those whose entity the server deleted.
+    std::unordered_map<std::string, std::size_t> brush_tracks_;
+    std::unordered_set<std::size_t> deleted_brushes_;
     std::unordered_map<int, std::vector<EntityTrack>> entity_tracks_;
+    std::unordered_map<std::size_t, float> track_deleted_;  // when a track's entity was deleted
     struct PendingSwitch {
         float time = 0.0f;
         int entity = 0;
@@ -2312,6 +2600,16 @@ void rescale_times(DemoData& data, float scale) {
     for (auto& bar : data.progress_bars) { bar.time *= scale; bar.duration *= scale; }
     for (auto& use : data.npc_uses) use.time *= scale;
     for (auto& notice : data.npc_notices) notice.time *= scale;
+    for (auto& incident : data.dispatch_incidents) {
+        incident.start *= scale;
+        if (incident.end >= 0.0f) incident.end *= scale;
+    }
+    for (auto& alert : data.dispatch_alerts) alert.time *= scale;
+    for (auto& call : data.phone_calls) {
+        call.start *= scale;
+        if (call.connected >= 0.0f) call.connected *= scale;
+        if (call.end >= 0.0f) call.end *= scale;
+    }
     for (auto& page : data.npc_gui) page.time *= scale;
     for (auto& line : data.log) line.time *= scale;
     for (auto& sound : data.sounds) sound.time *= scale;
@@ -2857,6 +3155,12 @@ const EmoteKey* emote_at(const DemoPlayer& player, float time) {
 int timed_int_at(const std::vector<TimedInt>& keys, float time, int fallback) {
     const auto* key = key_at(keys, time);
     return key ? key->value : fallback;
+}
+
+const GlassKey* glass_at(const DemoProp& prop, float time) {
+    if (prop.glass_grid.wide <= 0 || prop.glass_grid.high <= 0) return nullptr;
+    const auto* key = key_at(prop.glass, time);
+    return key && key->broken ? key : nullptr;
 }
 
 int prop_owner_at(const DemoProp& prop, float time) {
@@ -3407,6 +3711,26 @@ PerpheadsRegistry load_perpheads_registry(const std::filesystem::path& directory
                 }
             });
         }
+    }
+    const auto script_path = directory / L"sound_scripts.json";
+    if (std::filesystem::exists(script_path)) {
+        const auto text = read_text_file(script_path);
+        Json json(text.data(), text.data() + text.size());
+        json.object([&](std::string_view section) {
+            if (section != "scripts") { json.skip(); return; }
+            json.object([&](std::string_view name) {
+                GunSoundEntry entry;
+                entry.name = std::string(name);
+                entry.level = 75.0f;
+                json.object([&](std::string_view key) {
+                    if (key == "files") json.array([&] { entry.files.push_back(lower_text(json.string_value())); });
+                    else if (key == "level") entry.level = static_cast<float>(json.number());
+                    else if (key == "volume") entry.volume = static_cast<float>(json.number());
+                    else json.skip();
+                });
+                if (!entry.files.empty()) registry.sound_scripts[entry.name] = std::move(entry);
+            });
+        });
     }
     const auto attachment_path = directory / L"weapon_attachments.json";
     if (std::filesystem::exists(attachment_path)) {
