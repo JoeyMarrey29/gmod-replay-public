@@ -8972,19 +8972,23 @@ public:
                         {GetRValue(line.color), GetGValue(line.color), GetBValue(line.color), 255}});
                 channels.push_back(std::move(shown));
             }
-            // TeamSpeak sits in the first column the radio left free.
-            if (auto teamspeak = build_teamspeak_channel(); !teamspeak.talking.empty()) {
+            // TeamSpeak and the phone each sit in the first column left free.
+            const auto place = [&](gmod::ui::perp::RadioChannel extra) {
+                if (extra.talking.empty()) return;
                 for (const float column : {0.4f, 0.6f, 0.8f, 0.2f}) {
                     const bool taken = std::any_of(channels.begin(), channels.end(), [&](const auto& channel) {
-                        return std::fabs((channel.primary ? 0.4f : 0.6f) - column) < 0.01f;
+                        const float at = channel.across >= 0.0f ? channel.across : channel.primary ? 0.4f : 0.6f;
+                        return std::fabs(at - column) < 0.01f;
                     });
                     if (taken) continue;
-                    teamspeak.across = column;
+                    extra.across = column;
                     break;
                 }
-                if (teamspeak.across < 0.0f) teamspeak.across = 0.8f;
-                channels.push_back(std::move(teamspeak));
-            }
+                if (extra.across < 0.0f) extra.across = 0.8f;
+                channels.push_back(std::move(extra));
+            };
+            place(build_teamspeak_channel());
+            place(build_phone_channel());
             if (!channels.empty()) {
                 gmod::ui::perp::Canvas canvas(dc, width, height);
                 gmod::ui::perp::paint_radio(canvas, channels);
@@ -9144,6 +9148,22 @@ private:
         return on(recorder) && on(player);
     }
 
+    // True while the player and the recording player are in a picked-up phone call, so the
+    // recorder hears the player wherever they are.
+    bool on_phone_with_recorder(int player, float time) const {
+        const int recorder = demo_.recorder_player;
+        if (recorder < 0 || player == recorder || player < 0) return false;
+        for (const auto& call : demo_.phone_calls) {
+            if (call.start > time) break;
+            if (call.connected < 0.0f || time < call.connected) continue;
+            if (call.end >= 0.0f && time >= call.end) continue;
+            const int a = gmod::demo::player_index_at(demo_, call.caller, time);
+            const int b = gmod::demo::player_index_at(demo_, call.callee, time);
+            if ((a == recorder && b == player) || (a == player && b == recorder)) return true;
+        }
+        return false;
+    }
+
     // "SGT | Zovetta Aren" in the player's job colour, as the radio overlay lists talkers.
     gmod::ui::RadioHudLine talker_line(std::size_t index) const {
         const auto& player = demo_.players[index];
@@ -9187,6 +9207,30 @@ private:
             std::string who = gmod::demo::character_name_at(player, time_);
             if (who.empty()) who = display_name(static_cast<std::size_t>(index));
             channel.talking.push_back({to_wide(who), {17, 174, 127, 255}});
+        }
+        return channel;
+    }
+
+    // Who the recording player hears on the phone right now: the other end of a picked-up
+    // call, while they are speaking, listed like a radio channel.
+    gmod::ui::perp::RadioChannel build_phone_channel() const {
+        gmod::ui::perp::RadioChannel channel{L"Phone", false, false, {}};
+        if (demo_.recorder_player < 0 || demo_.phone_calls.empty()) return channel;
+        std::vector<int> speaking;
+        const auto first = std::lower_bound(
+            demo_.voice.begin(), demo_.voice.end(), time_ - max_voice_duration_,
+            [](const gmod::demo::DemoVoiceClip& clip, float value) { return clip.time < value; });
+        for (auto it = first; it != demo_.voice.end() && it->time <= time_; ++it) {
+            if (time_ >= it->time + it->duration) continue;
+            if (!on_phone_with_recorder(it->player, time_)) continue;
+            if (std::find(speaking.begin(), speaking.end(), it->player) == speaking.end())
+                speaking.push_back(it->player);
+        }
+        for (const int index : speaking) {
+            const auto& player = demo_.players[static_cast<std::size_t>(index)];
+            std::string who = gmod::demo::character_name_at(player, time_);
+            if (who.empty()) who = display_name(static_cast<std::size_t>(index));
+            channel.talking.push_back({to_wide(who), {72, 200, 120, 255}});
         }
         return channel;
     }
@@ -9335,7 +9379,9 @@ private:
             // someone on TeamSpeak with the recorder. An isolated voice is played flat too,
             // so distance never hides it.
             const bool teamspeak = !it->proximity && on_teamspeak_with_recorder(it->player, it->time + 0.2f);
-            const bool flat = only >= 0 || radio || teamspeak;
+            // So is the other end of a phone call the recorder is on.
+            const bool phone = on_phone_with_recorder(it->player, it->time + 0.2f);
+            const bool flat = only >= 0 || radio || teamspeak || phone;
             if (voice_active_.insert(id).second) {
                 audio->voice_start(id, it->file, time_ - it->time, rate, position, flat);
             } else {
