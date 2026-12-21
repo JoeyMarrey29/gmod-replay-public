@@ -20,6 +20,8 @@ internal static partial class PerpData
     private const string TeamsPath = ModulesFolder + "core/sh_teams.lua";
     private const string JobsPath = ModulesFolder + "jobs/sh_jobs.lua";
     public const string ClothingFolder = "gamemodes/darkrp/gamemode/modules/clothing/";
+    // What Clothing() reads; resolved from the pack because the demo's file list can stop short of them.
+    internal static readonly string[] ClothingFiles = ["sh_clothing.lua", "sh_bodyparts.lua", "sh_clothingtypes.lua"];
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -114,6 +116,19 @@ internal static partial class PerpData
             foreach (var path in new[] { TeamsPath, JobsPath })
             {
                 if (pack.FileForPath(path) is { } text) Add(path, text);
+            }
+            // The clothing files and whatever they include() from the same folder.
+            var clothing = new Queue<string>(ClothingFiles);
+            var queued = new HashSet<string>(ClothingFiles, StringComparer.OrdinalIgnoreCase);
+            while (clothing.TryDequeue(out var name))
+            {
+                var path = ClothingFolder + name;
+                if (pack.FileForPath(path) is not { } text) continue;
+                Add(path, text);
+                foreach (Match include in Regex.Matches(text, """\binclude\s*\(\s*"([^"/\\]+\.lua)"\s*\)"""))
+                {
+                    if (queued.Add(include.Groups[1].Value)) clothing.Enqueue(include.Groups[1].Value);
+                }
             }
 
             foreach (var (hash, text) in pack.UnmappedFiles())

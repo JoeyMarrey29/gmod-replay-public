@@ -14543,13 +14543,14 @@ private:
 
     // The act the server last started on the player (an emote), as a sequence of the
     // animation model and the seconds it has been running; false when none is playing.
-    // The server's sequence numbers count the player model's own sequence ("idle") first.
+    // The server's sequence numbers are the animation model's own (Vanilla_Anims): 322 is
+    // PH_Pickup, 326 PH_Drop, 342 PH_Magfill. One lower is each act's hidden *_base_layer
+    // reference pose, which shifts the whole body when played as the act.
     bool current_act(const gmod::demo::DemoPlayer& player, int& sequence, float& elapsed,
                      bool& loop) const {
-        constexpr int PlayerModelSequences = 1;
         const auto* emote = gmod::demo::emote_at(player, time_);
         if (!emote || !animator_) return false;
-        sequence = emote->sequence - PlayerModelSequences;
+        sequence = emote->sequence;
         if (sequence < 0 || static_cast<std::size_t>(sequence) >= animator_->sequence_count()) return false;
         elapsed = time_ - emote->time;
         loop = !emote->once;
@@ -16677,10 +16678,24 @@ LoadedScene load_scene(
         try {
             // The data matching the server Lua the demo was recorded with; the shared folder
             // (last refreshed from the newest demo) when that could not be built.
-            const auto shared = application_root / L"assets\\data\\perpheads";
+            auto shared = application_root / L"assets\\data\\perpheads";
+            // Never refreshed (or emptied): the newest server version already read into packs\.
+            if (!std::filesystem::exists(shared / L"clothing_types.json")) {
+                std::error_code ignored;
+                std::filesystem::file_time_type newest{};
+                for (const auto& pack : std::filesystem::directory_iterator(shared / L"packs", ignored)) {
+                    const auto types = pack.path() / L"clothing_types.json";
+                    if (!std::filesystem::exists(types, ignored)) continue;
+                    const auto written = std::filesystem::last_write_time(types, ignored);
+                    if (!ignored && written > newest) {
+                        newest = written;
+                        shared = pack.path();
+                    }
+                }
+            }
             std::ofstream(application_root / L"build\\outfit.log", std::ios::app)
                 << "PERP_DATA " << (demo->perp_data.empty() ? "shared" : "demo") << " ("
-                << demo->perp_data_note << ")\n";
+                << demo->perp_data_note << ") shared=" << shared.filename().string() << "\n";
             try {
                 outfit->registry = gmod::demo::load_perpheads_registry(
                     demo->perp_data.empty() ? shared : demo->perp_data);
