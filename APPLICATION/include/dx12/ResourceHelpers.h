@@ -3,6 +3,7 @@
 #include <d3d12.h>
 #include <wrl.h>
 
+#include <format>
 #include <stdexcept>
 #include <string>
 
@@ -42,9 +43,7 @@ inline ComPtr<ID3D12Resource> create_buffer(
             nullptr, IID_PPV_ARGS(&resource));
     }
     if (FAILED(result)) {
-        throw std::runtime_error(
-            "ID3D12Device::CreateCommittedResource failed: 0x"
-            + std::to_string(static_cast<unsigned long>(result)));
+        throw std::runtime_error(std::format("ID3D12Device::CreateCommittedResource failed: 0x{:08X}", static_cast<unsigned long>(result)));
     }
     return resource;
 }

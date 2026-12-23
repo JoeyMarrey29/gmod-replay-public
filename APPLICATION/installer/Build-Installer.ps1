@@ -90,5 +90,8 @@ Compress-Archive -Path "$source\*" -DestinationPath "$payload\source\gmoddem-sou
 if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed.' }
 $prefix = if ($public) { 'GModReplay-Public-Setup' } else { 'GModReplay-Setup' }
 $installer = Join-Path $output "$prefix-$Version-win-x64.exe"
+# Kept with the installer, not shipped: turns the call stack of an error report into function names.
+$map = [IO.Path]::ChangeExtension($viewer, '.map')
+if (Test-Path -LiteralPath $map) { Copy-Item -LiteralPath $map -Destination ([IO.Path]::ChangeExtension($installer, '.map')) -Force }
 Get-Item -LiteralPath $installer
 Get-FileHash -LiteralPath $installer -Algorithm SHA256

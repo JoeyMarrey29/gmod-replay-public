@@ -68,6 +68,8 @@ add_executable(gmod-replay-application WIN32
     "${CMAKE_CURRENT_BINARY_DIR}/generated/GModReplay.rc"
     src/app/main.cpp
     src/app/ViewingPolicy.cpp
+    src/app/ErrorReport.cpp
+    src/app/ErrorExplanation.cpp
     src/audio/AudioSystem.cpp
     src/audio/SoundCatalog.cpp
     src/dx12/FrameTextOverlay.cpp
@@ -111,6 +113,9 @@ add_executable(gmod-replay-application WIN32
 if (MSVC)
     # main.cpp holds more templates and lambdas than the default object format can index.
     set_source_files_properties(src/app/main.cpp PROPERTIES COMPILE_OPTIONS "/bigobj")
+    # The .map file turns the call stack of an error report back into function names.
+    target_link_options(gmod-replay-application PRIVATE
+        "/MAP:$<TARGET_FILE_DIR:gmod-replay-application>/gmod-replay-application.map")
 endif()
 
 add_custom_target(gmod-replay-menu-assets
@@ -269,6 +274,14 @@ target_compile_features(gmod-replay-viewing-policy-tests PRIVATE cxx_std_20)
 target_compile_definitions(gmod-replay-viewing-policy-tests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(gmod-replay-viewing-policy-tests PRIVATE include)
 target_link_libraries(gmod-replay-viewing-policy-tests PRIVATE crypt32 winhttp shell32 ole32)
+
+add_executable(gmod-replay-error-explanation-tests EXCLUDE_FROM_ALL
+    tests/ErrorExplanationTests.cpp
+    src/app/ErrorExplanation.cpp
+)
+target_compile_features(gmod-replay-error-explanation-tests PRIVATE cxx_std_20)
+target_compile_definitions(gmod-replay-error-explanation-tests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(gmod-replay-error-explanation-tests PRIVATE include)
 
 add_executable(gmod-replay-source-demo-tests EXCLUDE_FROM_ALL
     tests/SourceDemoReaderTests.cpp

@@ -3,6 +3,7 @@
 #include <d3d12.h>
 #include <wrl.h>
 
+#include <format>
 #include <stdexcept>
 #include <string>
 
@@ -24,9 +25,7 @@ public:
         const HRESULT result = device->CreateDescriptorHeap(
             &description, IID_PPV_ARGS(&heap_));
         if (FAILED(result)) {
-            throw std::runtime_error(
-                "ID3D12Device::CreateDescriptorHeap failed: 0x"
-                + std::to_string(static_cast<unsigned long>(result)));
+            throw std::runtime_error(std::format("ID3D12Device::CreateDescriptorHeap failed: 0x{:08X}", static_cast<unsigned long>(result)));
         }
         increment_ = device->GetDescriptorHandleIncrementSize(type);
         count_ = count;

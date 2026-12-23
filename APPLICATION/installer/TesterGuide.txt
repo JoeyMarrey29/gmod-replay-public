@@ -131,6 +131,9 @@ All bundled release notes are available offline, without GitHub sign-in.
 Existing installation path, settings and caches are preserved by upgrades.
 Update errors appear in the app. Diagnostic and installer logs are under
 %LOCALAPPDATA%\GModReplay\updates (separate from the release-history panel).
+If the viewer hits an error, a "Send this to Joey" popup says where the log file was
+saved: %LOCALAPPDATA%\GModReplay\errors. The log can include file paths and names
+from the demo.
 These installers are not yet publisher-signed; SmartScreen may warn.
 
 Combat visuals

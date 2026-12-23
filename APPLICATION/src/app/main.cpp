@@ -14,6 +14,7 @@
 #include "app/ParsedDemoCache.h"
 #include "app/VehicleCamera.h"
 #include "app/Edition.h"
+#include "app/ErrorReport.h"
 #include "app/ViewingPolicy.h"
 #include "demo/DemoCache.h"
 #include "audio/AudioSystem.h"
@@ -79,6 +80,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <filesystem>
 #include <iostream>
@@ -206,8 +208,15 @@ std::vector<std::wstring> log_lines(std::size_t from, std::size_t to) {
             g_log_lines.begin() + static_cast<std::ptrdiff_t>(to)};
 }
 
+// The end of the log, for an error report.
+std::vector<std::wstring> recent_log_lines() {
+    constexpr std::size_t Shown = 300;
+    const std::size_t count = log_line_count();
+    return log_lines(count > Shown ? count - Shown : 0, count);
+}
+
 template <typename Char>
-class LogBuffer : public std::basic_streambuf<Char> {
+class LogBuffer: public std::basic_streambuf<Char> {
     using Traits = std::char_traits<Char>;
     using IntType = typename Traits::int_type;
 
@@ -1840,8 +1849,7 @@ Matrix4 camera_view(float x, float y, float z, float yaw, float pitch) {
 void check_hresult(HRESULT result, const char* operation) {
     if (FAILED(result)) {
         throw std::runtime_error(
-            std::string(operation) + " failed: 0x" +
-            std::to_string(static_cast<unsigned long>(result)));
+            std::format("{} failed: 0x{:08X}", operation, static_cast<unsigned long>(result)));
     }
 }
 
@@ -2148,6 +2156,28 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     return DefWindowProcW(window, message, wparam, lparam);
 }
 
+// An error must not leave a window procedure: Windows is between it and the code that could
+// handle it. It is kept here and raised again by the message loop.
+std::exception_ptr g_window_error;
+constexpr UINT WindowErrorTest = WM_APP + 113;
+bool g_window_error_test = false;
+
+LRESULT CALLBACK guarded_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    try {
+        if (message == WindowErrorTest && g_window_error_test)
+            throw std::runtime_error("Error test: window message");
+        return window_proc(window, message, wparam, lparam);
+    } catch (...) {
+        if (!g_window_error) g_window_error = std::current_exception();
+        PostMessageW(window, WM_NULL, 0, 0);
+        return DefWindowProcW(window, message, wparam, lparam);
+    }
+}
+
+void raise_window_error() {
+    if (g_window_error) std::rethrow_exception(std::exchange(g_window_error, nullptr));
+}
+
 // The local time of day (seconds) a demo began. Perpheads names recordings after their
 // start ("..._2026-10-17 22-02-06.dem"); other files fall back to their creation time.
 int demo_start_time_of_day(const std::filesystem::path& path) {
@@ -2366,14 +2396,27 @@ public:
     ~Dx12Foundation() {
         stop_texture_decoders();
         stop_upload_releaser();
+        // Waiting fails when the GPU device was lost; there is nothing left to wait for then,
+        // and an error leaving a destructor would end the program.
         if (fence_event_) {
-            wait_for_gpu();
+            try { wait_for_gpu(); } catch (const std::exception& error) {
+                std::cerr << "GPU teardown: " << error.what() << "\n";
+            }
             CloseHandle(fence_event_);
         }
         if (copy_fence_event_) {
-            wait_for_copies();
+            try { wait_for_copies(); } catch (const std::exception& error) {
+                std::cerr << "GPU teardown: " << error.what() << "\n";
+            }
             CloseHandle(copy_fence_event_);
         }
+    }
+
+    // Test only: loses the GPU device, as a driver reset would.
+    void test_lose_device() {
+        ComPtr<ID3D12Device5> device;
+        check_hresult(device_.As(&device), "Query ID3D12Device5");
+        device->RemoveDevice();
     }
 
     void suspend_demo() {
@@ -2867,9 +2910,9 @@ public:
         const HRESULT present = swap_chain_->Present(vsync_ ? 1 : 0, 0);
         if (present == DXGI_ERROR_DEVICE_REMOVED || present == DXGI_ERROR_DEVICE_RESET) {
             const HRESULT reason = device_->GetDeviceRemovedReason();
-            throw std::runtime_error(
-                "The GPU device was lost (driver reset or out of video memory). Reason: 0x"
-                + std::to_string(static_cast<unsigned long>(reason)));
+            throw std::runtime_error(std::format(
+                "The GPU device was lost (driver reset or out of video memory). Reason: 0x{:08X}",
+                static_cast<unsigned long>(reason)));
         }
         check_hresult(present, "Present");
         ++fence_value_;
@@ -7931,6 +7974,8 @@ public:
         g_dragging = false;
     }
 
+    float time() const { return time_; }
+
     void seek(float time) {
         time_ = std::clamp(time, 0.0f, std::min(demo_.duration, viewable_));
         world_sound_seek_ = true;
@@ -8636,7 +8681,8 @@ public:
             std::stable_sort(messages.begin(), messages.end(),
                              [](const auto& a, const auto& b) { return a.age > b.age; });
         }
-        if (!gmod::ui::settings().notifications) notices.clear();
+        // Like the inventory, they were shown to the recording player alone.
+        if (!gmod::ui::settings().notifications || !viewing_recorder()) notices.clear();
         if (messages.empty() && notices.empty()) return;
         if (g_headless)
             std::cout << "FRAME_CHAT lines=" << messages.size() << " notices=" << notices.size() << '\n';
@@ -8937,6 +8983,11 @@ public:
         gmod::ui::perp::paint_inventory(canvas, view);
     }
 
+    // Whether the view is on the recording player, not in free view or on someone else.
+    bool viewing_recorder() const {
+        return !free_view_ && follow_ >= 0 && follow_ == demo_.recorder_player;
+    }
+
     bool paint_frame_overlays(HDC dc,int width,int height,const Dx12Foundation& renderer) {
         camera_position_=renderer.listener_source();
         if (gmod::ui::settings().aim_lines) {
@@ -8957,9 +9008,8 @@ public:
         gmod::ui::Hud::paint(dc, width, height, build_hud_state());
         paint_chat_box(dc, width, height);
         // The inventory, storage windows and action bars are the recording player's own:
-        // spectating anyone else must never show them.
-        const bool viewing_recorder = !(follow_ >= 0 && !free_view_ && follow_ != demo_.recorder_player);
-        if (viewing_recorder) {
+        // free view and spectating anyone else must never show them.
+        if (viewing_recorder()) {
             if (!paint_storage(dc, width, height)) paint_inventory(dc, width, height);
             paint_progress(dc, width, height);
         }
@@ -14100,10 +14150,11 @@ private:
         if (free_view_ && faster) g_chase_wheel += WHEEL_DELTA;
         if (free_view_ && slower) g_chase_wheel -= WHEEL_DELTA;
         // The server's own keys by default (its keybindings module): Q shows the inventory,
-        // T is the trunk, H mutes the radio.
-        if (action_edge(KeyAction::Inventory)) inventory_open_ = !inventory_open_;
+        // T is the trunk, H mutes the radio. The two windows only show while watching the
+        // recording player, so their keys do nothing in any other view.
+        if (action_edge(KeyAction::Inventory) && viewing_recorder()) inventory_open_ = !inventory_open_;
         if (action_edge(KeyAction::RadioMute)) radio_muted_ = !radio_muted_;
-        if (action_edge(KeyAction::Storage)) storage_open_ = !storage_open_;
+        if (action_edge(KeyAction::Storage) && viewing_recorder()) storage_open_ = !storage_open_;
         if (action_edge(KeyAction::Person)) {
             update_vehicle_view();
             vehicle_camera_.toggle(first_person_);
@@ -20022,6 +20073,14 @@ void overlay_on_bmp(const std::filesystem::path& path,
     output.write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
 }
 
+// Test only (--error-test stack).
+#pragma warning(suppress : 4717)
+__declspec(noinline) int test_stack_overflow(int depth) {
+    volatile char space[4096];
+    space[depth % 4096] = static_cast<char>(depth);
+    return test_stack_overflow(depth + 1) + space[depth % 4096];
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     g_headless = wcsstr(GetCommandLineW(), L"--screenshot") != nullptr
@@ -20037,7 +20096,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         wchar_t module_path[MAX_PATH]{};
         const auto length = GetModuleFileNameW(nullptr, module_path, static_cast<DWORD>(std::size(module_path)));
         if (length > 0 && length < std::size(module_path)) {
-            capture_program_output(std::filesystem::path(module_path).parent_path() / L"build\\console.log");
+            const auto build_folder = std::filesystem::path(module_path).parent_path() / L"build";
+            capture_program_output(build_folder / L"console.log");
+            // Automated checks keep their reports next to their other logs.
+            wchar_t local[MAX_PATH]{};
+            const auto local_length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, static_cast<DWORD>(std::size(local)));
+            const bool has_local = local_length > 0 && local_length < std::size(local);
+            gmod::app::install_crash_handlers(
+                g_headless || !has_local ? build_folder / L"errors"
+                    : std::filesystem::path(local) / gmod::edition::state_folder / L"errors",
+                g_headless, recent_log_lines);
         }
     }
     const wchar_t class_name[] = L"GmodReplayApplication";
@@ -20053,7 +20121,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
     WNDCLASSW window_class{};
     window_class.hInstance = instance;
     window_class.hIcon = app_icon;
-    window_class.lpfnWndProc = window_proc;
+    window_class.lpfnWndProc = guarded_window_proc;
     window_class.lpszClassName = class_name;
     window_class.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -20117,6 +20185,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         // seconds, then log that the menu came up and quit.
         float menu_return_after = 0.0f;
         float close_after = 0.0f;
+        // Test: fail in this way (load, render, gpu, window, thread, crash or stack). After an
+        // error the viewer recovers from, the same scene is loaded again.
+        std::wstring error_test;
         std::optional<std::array<float, 5>> camera_override;
         std::optional<std::filesystem::path> demo_path;
         float start_time = 0.0f;
@@ -20287,6 +20358,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             } else if (argument == L"--close-test" && index + 1 < argument_count) {
                 // Test only: plays muted, then closes the window like the X button.
                 close_after = std::stof(arguments[++index]);
+            } else if (argument == L"--error-test" && index + 1 < argument_count) {
+                error_test = arguments[++index];
+                g_window_error_test = error_test == L"window";
             } else if (argument == L"--camera" && index + 5 < argument_count) {
                 std::array<float, 5> values{};
                 for (auto& value : values) {
@@ -20355,7 +20429,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             gpu_asset_cache.clear();
             cpu_asset_cache.clear();
         };
+        const auto reset_input = [] {
+            release_mouse();
+            g_menu_requested = false;
+            g_mouse_locked_out = false;
+            g_drag_look = false;
+            g_dragging = false;
+            g_click_pending = false;
+            g_follow_click_pending = false;
+            g_press_double_click = false;
+            g_deselect_pending = false;
+            g_hover_player = false;
+            g_esc_consumed = false;
+            g_console_key_pending = false;
+            g_text_input = false;
+            g_resize_pending = false;
+        };
         for (;;) {
+        // An error while loading or playing is reported, and the viewer goes back to the menu.
+        std::exception_ptr session_error;
+        try {
         if (!gmod::ui::settings().cache_gpu_assets && gpu_asset_cache.size() != 0) clear_gpu_cache();
         const bool skip_menu = (first_session || keep_options) && (!screenshot_path.empty() || demo_path || free_roam
             || camera_override);
@@ -20375,6 +20468,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         keep_options = false;
         if (!skip_menu || !menu_screenshot.empty()) {
             static bool updates_started = false;
+            gmod::app::set_activity(L"In the main menu");
             gmod::ui::MainMenu menu(application_root, clear_gpu_cache);
             g_menu = &menu;
             if (load_cancel_test_completed) {
@@ -20437,6 +20531,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             while (!menu.finished() && GetMessageW(&pending, nullptr, 0, 0) > 0) {
                 TranslateMessage(&pending);
                 DispatchMessageW(&pending);
+                raise_window_error();
             }
             KillTimer(window, 74);
             g_menu = nullptr;
@@ -20450,6 +20545,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             }
         }
 
+        const std::wstring session_name = demo_path ? demo_path->wstring() : std::wstring(L"free roam");
+        gmod::app::set_activity(L"Loading " + session_name);
         // Viewing policy (ViewingPolicy.h): the private edition needs a verified collaborator,
         // the public edition keeps recordings locked for their first 15 minutes.
         {
@@ -20595,6 +20692,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                     std::cout << "RETAINED_STATE_TEST: reordered props and doors before fresh binding\n";
                 }
                 loading.check_cancel();
+                if (error_test == L"load") throw std::runtime_error("Error test: load");
                 if (gmod::ui::settings().cache_gpu_assets) {
                     const auto map_name = demo_data ? demo_data->map_name : std::string("rp_paralake_city_v6");
                     if (active_map_name != map_name) {
@@ -20665,6 +20763,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             g_loading = nullptr;
             return 0;
         }
+        raise_window_error();
         if (cancelled || loading.cancel) {
             g_loading = nullptr;
             if (!load_cancel_test.empty()) {
@@ -21016,6 +21115,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         if ((menu_return_after > 0.0f || close_after > 0.0f) && renderer.audio()) renderer.audio()->toggle_mute();
         bool back_to_menu = false;
         bool borderless_key_down = false;
+        int error_test_frames = 0;
+        gmod::app::set_activity(L"Playing " + session_name);
         while (message.message != WM_QUIT) {
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&message);
@@ -21023,6 +21124,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             }
             if (message.message == WM_QUIT) {
                 break;
+            }
+            raise_window_error();
+            if (replay) gmod::app::set_demo_time(replay->time());
+            if (!error_test.empty() && ++error_test_frames == 30) {
+                if (error_test == L"render") throw std::runtime_error("Error test: render");
+                if (error_test == L"gpu") renderer.test_lose_device();
+                if (error_test == L"window") SendMessageW(window, WindowErrorTest, 0, 0);
+                if (error_test == L"thread") std::thread([] { throw std::runtime_error("Error test: thread"); }).join();
+                if (error_test == L"crash") *static_cast<volatile int*>(nullptr) = 1;
+                if (error_test == L"stack") test_stack_overflow(1);
             }
             const auto now = std::chrono::steady_clock::now();
             const float delta = std::min(
@@ -21087,23 +21198,47 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         if (g_surface) {
             ShowWindow(g_surface, SW_HIDE);
         }
-        release_mouse();
-        g_menu_requested = false;
-        g_mouse_locked_out = false;
-        g_drag_look = false;
-        g_dragging = false;
-        g_click_pending = false;
-        g_follow_click_pending = false;
-        g_press_double_click = false;
-        g_deselect_pending = false;
-        g_hover_player = false;
-        g_esc_consumed = false;
-        g_console_key_pending = false;
-        g_text_input = false;
-        g_resize_pending = false;
+        reset_input();
         InvalidateRect(window, nullptr, TRUE);
+        } catch (...) {
+            session_error = std::current_exception();
         }
-    } catch (const std::exception& error) {
+        if (session_error) {
+            // The menu itself failing would only fail again. Screenshot runs report through the
+            // exit code; --menu-return-test goes through the recovery without a popup.
+            if (g_menu || (g_headless && menu_return_after <= 0.0f)) std::rethrow_exception(session_error);
+            // What these point to went with the session, and the popup lets the window's code run.
+            g_loading = nullptr;
+            g_audio = nullptr;
+            g_player_list = nullptr;
+            g_console = nullptr;
+            g_window_error = nullptr;
+            g_free_view = true;
+            reset_input();
+            const std::string message = gmod::app::describe_exception(session_error);
+            session_error = nullptr;
+            std::cerr << "SESSION_ERROR " << message << "\n";
+            const auto report = gmod::app::write_error_report(message);
+            // Everything kept for the next load may be part of what failed, a lost GPU device
+            // above all, so the next load starts from nothing.
+            g_prepared_device = {};
+            clear_gpu_cache();
+            if (!IsWindow(window)) return 1;  // it failed while closing
+            InvalidateRect(window, nullptr, TRUE);
+            gmod::app::show_error_popup(window, message, report, false);
+            if (!error_test.empty()) {
+                error_test.clear();
+                keep_options = true;
+            }
+        }
+        gmod::app::set_demo_time(-1.0f);
+        }
+    } catch (...) {
+        const std::string message = gmod::app::describe_exception(std::current_exception());
+        g_menu = nullptr;
+        g_loading = nullptr;
+        g_audio = nullptr;
+        release_mouse();
         wchar_t executable_path[MAX_PATH]{};
         const auto executable_length = GetModuleFileNameW(
             nullptr, executable_path, static_cast<DWORD>(std::size(executable_path)));
@@ -21112,9 +21247,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                 std::filesystem::path(executable_path).parent_path()
                 / L"build\\application_error.log";
             std::ofstream output(error_log, std::ios::trunc);
-            output << error.what() << "\n";
+            output << message << "\n";
         }
-        if(!g_headless) MessageBoxA(window, error.what(), "GMod Replay error", MB_OK | MB_ICONERROR);
+        const auto report = gmod::app::write_error_report(message);
+        gmod::app::show_error_popup(IsWindow(window) ? window : nullptr, message, report, true);
         return 1;
     }
 }
