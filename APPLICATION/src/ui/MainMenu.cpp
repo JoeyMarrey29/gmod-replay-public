@@ -1304,6 +1304,7 @@ bool MainMenu::key_down(HWND window, WPARAM key) {
     if (updates_open_) {
         if (key == VK_ESCAPE) {
             updates_open_ = false;
+            hold_panel_ = false;
             return true;
         }
         const int count = static_cast<int>(update_buttons_.size());
@@ -1591,6 +1592,18 @@ void MainMenu::start_updates() {
     if (!std::filesystem::exists(root_ / L"release.json") &&
         !std::filesystem::exists(root_ / L"tools" / L"Update-GModReplay.ps1")) return;
     updates_.start("automatic");
+    if (!updates_.checking_on_launch()) return;
+    // Cover the demo list until the check answers, so an update is offered before a demo can be opened.
+    check_deadline_ = GetTickCount64() + 15000;
+    show_check_panel();
+}
+
+void MainMenu::show_check_panel() {
+    hold_panel_ = true;
+    updates_open_ = true;
+    update_log_open_ = false;
+    selection_active_ = false;
+    update_button_ = 0;
 }
 
 bool MainMenu::poll_updates() {
@@ -1634,41 +1647,34 @@ bool MainMenu::poll_updates() {
         }
     }
     bool held_changed = false;
-    if (held_result_) {
-        if (install_when_ready_ || close_when_install_ready_) {
-            held_result_.reset();
-            hold_panel_ = false;
-            held_changed = true;
-        } else if (hold_panel_) {
-            // Still only waiting for the answer; an update would have turned this into a prompt.
-            if (!updates_.checking_on_launch() || GetTickCount64() >= held_deadline_) {
-                updates_open_ = false;
-                hold_panel_ = false;
-            }
-        }
-        if (held_result_ && !updates_open_) {
-            result_ = *held_result_;
-            held_result_.reset();
-            held_changed = true;
-        }
+    if (held_result_ && (install_when_ready_ || close_when_install_ready_)) {
+        held_result_.reset();
+        hold_panel_ = false;
+        held_changed = true;
+    }
+    // Still only waiting for the answer; an update would have turned this into a prompt.
+    if (hold_panel_ && (!updates_.checking_on_launch() || GetTickCount64() >= check_deadline_)) {
+        updates_open_ = false;
+        hold_panel_ = false;
+        held_changed = true;
+    }
+    if (held_result_ && !updates_open_ && !update_log_open_) {
+        result_ = *held_result_;
+        held_result_.reset();
+        held_changed = true;
     }
     return changed || deferred || held_changed;
 }
 
-// Opening a demo before the launch check answers would skip the update prompt, so wait a
-// few seconds for it. Offline or slow checks never block for longer than the deadline.
+// Opening a demo before the launch check answers would skip the update prompt, so wait for
+// it. Offline or slow checks never block for longer than the deadline.
 void MainMenu::finish_after_update_check(MenuResult result) {
-    if (!updates_.checking_on_launch()) {
+    if (!updates_.checking_on_launch() || GetTickCount64() >= check_deadline_) {
         result_ = std::move(result);
         return;
     }
     held_result_ = std::move(result);
-    held_deadline_ = GetTickCount64() + 4000;
-    hold_panel_ = true;
-    updates_open_ = true;
-    update_log_open_ = false;
-    selection_active_ = false;
-    update_button_ = 0;
+    show_check_panel();
 }
 
 void MainMenu::update_action(const std::string& action) {
@@ -1679,9 +1685,11 @@ void MainMenu::update_action(const std::string& action) {
         update_button_ = 0;
     } else if (action == "close") {
         updates_open_ = false;
+        hold_panel_ = false;
         if (updates_.value("status") == "ready") update_prompt_dismissed_ = true;
-    } else if (action == "open-held") {
+    } else if (action == "skip-check") {
         updates_open_ = false;
+        hold_panel_ = false;
     } else if (action == "install-when-ready") {
         install_when_ready_ = true;
     } else if (action == "install-now") {
@@ -1803,7 +1811,7 @@ void MainMenu::draw_updates(HDC dc, int width, int height) {
         button({x + 24, y + 250, x + 206, y + 287}, L"Check for updates", "check",
                !working && (gmod::edition::is_public || linked));
         if (hold_panel_) {
-            button({x + 220, y + 250, x + 400, y + 287}, L"Open now", "open-held", true);
+            button({x + 220, y + 250, x + 400, y + 287}, held_result_ ? L"Open now" : L"Skip", "skip-check", true);
         } else {
             text({x + 225, y + 250, right - 24, y + 287},
                  working ? L"Working in the background..." : L"Updates install only with your approval.",

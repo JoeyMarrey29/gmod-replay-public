@@ -55,6 +55,10 @@ public:
     void start_updates();
     bool poll_updates();
     bool updates_busy() const { return updates_.busy(); }
+    // Opens a demo chosen outside the menu (from File Explorer) once the update check allows it.
+    void open_demo(const std::filesystem::path& demo) {
+        finish_after_update_check({MenuResult::Action::OpenDemo, demo});
+    }
 
     bool finished() const { return result_.action != MenuResult::Action::None; }
     const MenuResult& result() const { return result_; }
@@ -101,6 +105,7 @@ private:
     void draw_updates(HDC dc, int width, int height);
     void update_action(const std::string& action);
     void finish_after_update_check(MenuResult result);
+    void show_check_panel();
     void draw_cache(HDC dc, int width, int height);
     void cache_action(int item);
     bool save_cache_limit(bool confirmed = false);
@@ -163,7 +168,8 @@ private:
     // A demo or free roam chosen before the launch check answered. It opens once the check
     // finds no update, the user dismisses the update prompt, or the deadline passes.
     std::optional<MenuResult> held_result_;
-    ULONGLONG held_deadline_ = 0;
+    ULONGLONG check_deadline_ = 0;
+    // The Updates panel is open only to wait for the launch check, and closes itself.
     bool hold_panel_ = false;
     bool update_prompt_dismissed_ = false;
     bool update_prompt_deferred_ = false;

@@ -20192,6 +20192,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         std::wstring error_test;
         std::optional<std::array<float, 5>> camera_override;
         std::optional<std::filesystem::path> demo_path;
+        bool check_updates_first = false;
         float start_time = 0.0f;
         int follow_index = -1;
         std::string follow_name;
@@ -20374,6 +20375,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
                 const auto extension = candidate.extension().wstring();
                 if (CompareStringOrdinal(extension.c_str(), -1, L".dem", -1, TRUE) == CSTR_EQUAL) {
                     demo_path = candidate;
+                    // Opened from File Explorer: offer an update first, like the menu does.
+                    check_updates_first = !g_headless;
                 }
             }
         }
@@ -20452,8 +20455,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         std::exception_ptr session_error;
         try {
         if (!gmod::ui::settings().cache_gpu_assets && gpu_asset_cache.size() != 0) clear_gpu_cache();
-        const bool skip_menu = (first_session || keep_options) && (!screenshot_path.empty() || demo_path || free_roam
-            || camera_override);
+        const bool demo_from_explorer = std::exchange(check_updates_first, false) && demo_path;
+        const bool skip_menu = !demo_from_explorer && (first_session || keep_options)
+            && (!screenshot_path.empty() || demo_path || free_roam || camera_override);
         if (!first_session && !keep_options) {
             demo_path.reset();
             camera_override.reset();
@@ -20469,7 +20473,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         first_session = false;
         keep_options = false;
         if (!skip_menu || !menu_screenshot.empty()) {
-            static bool updates_started = false;
+            static ULONGLONG updates_checked_at = 0;
             gmod::app::set_activity(L"In the main menu");
             gmod::ui::MainMenu menu(application_root, clear_gpu_cache);
             g_menu = &menu;
@@ -20485,10 +20489,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             }
             if (!g_headless) {
                 SetTimer(window, 74, 200, nullptr);
-                if (!updates_started) {
-                    updates_started = true;
+                // Check again on returning to the menu after a while, so a viewer left open all
+                // day still offers new releases before the next demo.
+                const auto now = GetTickCount64();
+                if (updates_checked_at == 0 || now - updates_checked_at >= 30 * 60 * 1000) {
+                    updates_checked_at = now;
                     menu.start_updates();
                 }
+                if (demo_from_explorer) menu.open_demo(*demo_path);
             }
             SetWindowTextW(window, L"GMod Replay");
             InvalidateRect(window, nullptr, FALSE);

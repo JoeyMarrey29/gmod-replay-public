@@ -335,6 +335,92 @@ void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
 
+// Runs in its own process because the update service is bound to one application folder.
+void test_update_gate(const std::filesystem::path& root) {
+    using Action = gmod::ui::MenuResult::Action;
+    const HWND window = CreateWindowExW(0, L"STATIC", L"Update gate regression", WS_POPUP,
+        0, 0, 1264, 681, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    require(window != nullptr, "Could not create update gate window.");
+    const auto answer = [&](const char* status) {
+        std::ofstream(root / "answer.txt") << status;
+    };
+    const auto wait = [&](gmod::ui::MainMenu& menu) {
+        const auto deadline = GetTickCount64() + 30000;
+        while (menu.updates_busy() && !menu.finished() && GetTickCount64() < deadline) {
+            menu.poll_updates();
+            Sleep(20);
+        }
+        menu.poll_updates();
+        require(!menu.updates_busy(), "The fixture update check did not finish.");
+    };
+    const std::filesystem::path demo = L"C:\\demos\\chosen.dem";
+    {
+        answer("uptodate");
+        gmod::ui::MainMenu menu(root);
+        menu.start_updates();
+        // Down and Enter would start Free Roam if the menu were reachable during the check.
+        menu.mouse_down(window, 150, 300);
+        menu.key_down(window, VK_DOWN);
+        menu.key_down(window, VK_RETURN);
+        require(!menu.finished(), "The menu must not be usable before the launch check answers.");
+        wait(menu);
+        require(!menu.finished(), "An up-to-date check must return to the menu.");
+        menu.key_down(window, VK_DOWN);
+        menu.key_down(window, VK_RETURN);
+        require(menu.result().action == Action::FreeRoam, "The check panel must close when up to date.");
+    }
+    {
+        answer("uptodate");
+        gmod::ui::MainMenu menu(root);
+        menu.start_updates();
+        menu.open_demo(demo);
+        require(!menu.finished(), "A demo from File Explorer must wait for the update check.");
+        wait(menu);
+        require(menu.result().action == Action::OpenDemo && menu.result().demo == demo,
+                "A demo from File Explorer must open once the viewer is up to date.");
+    }
+    {
+        answer("ready");
+        gmod::ui::MainMenu menu(root);
+        menu.start_updates();
+        menu.open_demo(demo);
+        wait(menu);
+        require(!menu.finished(), "An available update must be offered before the demo opens.");
+        menu.key_down(window, VK_ESCAPE);
+        menu.poll_updates();
+        require(menu.result().action == Action::OpenDemo, "Declining the update must open the demo.");
+    }
+    DestroyWindow(window);
+}
+
+void run_update_gate_test() {
+    const auto root = std::filesystem::temp_directory_path()
+        / ("gmod-replay-update-gate-" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directories(root / "tools");
+    std::ofstream(root / "tools" / "Update-GModReplay.ps1") <<
+        "param([string]$Operation, [string]$StatusFile, [int]$ViewerPid)\n"
+        "$answer = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\\answer.txt') -Raw).Trim()\n"
+        "[IO.File]::WriteAllText($StatusFile, \"status=checking`nmessage=Checking`n\")\n"
+        "Start-Sleep -Milliseconds 700\n"
+        "[IO.File]::WriteAllText($StatusFile, \"status=$answer`nmessage=Done`n\")\n";
+    wchar_t self[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring command = L"\"" + std::wstring(self) + L"\" --update-gate \"" + root.wstring() + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    require(CreateProcessW(self, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process)
+        != FALSE, "Could not start the update gate test.");
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    require(code == 0, "Update gate regression failed.");
+}
+
 void test_unload_confirmation() {
     const HWND owner = CreateWindowExW(0, L"STATIC", L"Unload regression", WS_POPUP,
         0, 0, 1280, 900, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -368,8 +454,14 @@ void test_unload_confirmation() {
     std::cout << "PASS: unload requires confirmation, Cancel retains scene, closing options discards confirmation\n";
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--update-gate") {
+            test_update_gate(argv[2]);
+            std::cout << "PASS: launch check covers the menu, holds File Explorer demos and offers updates first\n";
+            return 0;
+        }
+        run_update_gate_test();
         test_unload_confirmation();
         using Kind = gmod::ui::ReleaseNoteBlock::Kind;
         const auto note = gmod::ui::parse_release_note(

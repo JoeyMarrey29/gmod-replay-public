@@ -155,7 +155,10 @@ public sealed class PlaybackDocument
                 case SpawnEvent spawn when spawn.IsPlayer && IsBody(spawn, entityToPlayer, tracks, out var spawnTrack):
                 {
                     var pose = spawnTrack.At(spawn.T);
+                    // A player can leave and come back (or the reverse) within one tick, as when
+                    // peeking a corner. The tick keeps only the later of the two.
                     pose.Spawned = true;
+                    pose.Gone = false;
                     pose.Origin = spawn.Origin ?? pose.Origin;
                     pose.ModelIndex = spawn.ModelIndex ?? pose.ModelIndex;
                     pose.Health = spawn.Health ?? pose.Health;
@@ -164,8 +167,12 @@ public sealed class PlaybackDocument
                 }
 
                 case RemoveEvent remove when IsBody(remove, entityToPlayer, tracks, out var removeTrack):
-                    removeTrack.At(remove.T).Gone = true;
+                {
+                    var pose = removeTrack.At(remove.T);
+                    pose.Gone = true;
+                    pose.Spawned = false;
                     break;
+                }
 
                 case SpawnEvent spawn:
                 {

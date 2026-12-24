@@ -163,6 +163,44 @@ public sealed class PlaybackTests
         Assert.Equal(12, vehicle.GetProperty("p").GetInt32());
     }
 
+    [Fact]
+    public void Player_leaving_and_returning_within_one_tick_keeps_the_later_event()
+    {
+        var players = new[]
+        {
+            new DemoPlayer(12, 26, 30, "peeker", "STEAM_0:0:10", "76561197960265748", false, false),
+        };
+        var events = new GameEvent[]
+        {
+            new SpawnEvent(0, 27, "player", true, P: 12, Origin: new Vec3(1, 2, 3)),
+            new RemoveEvent(10, 27, false, P: 12),
+            new SpawnEvent(10, 27, "player", true, P: 12, Origin: new Vec3(40, 2, 3)),
+            new MoveEvent(11, 27, new Vec3(50, 2, 3), P: 12),
+            new RemoveEvent(20, 27, false, P: 12),
+            new SpawnEvent(30, 27, "player", true, P: 12, Origin: new Vec3(60, 2, 3)),
+            new RemoveEvent(30, 27, false, P: 12),
+        };
+
+        var playback = PlaybackDocument.Build(players, events, new PrecacheTables(), 1);
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            playback.Write(writer);
+            writer.WriteEndObject();
+        }
+
+        using var document = JsonDocument.Parse(stream.ToArray());
+        var ticks = document.RootElement.GetProperty("players")[0].GetProperty("ticks").EnumerateArray()
+            .ToDictionary(tick => tick.GetProperty("t").GetInt32());
+        Assert.True(ticks[10].TryGetProperty("spawn", out _));
+        Assert.False(ticks[10].TryGetProperty("gone", out _));
+        Assert.Equal(40, ticks[10].GetProperty("x").GetSingle());
+        Assert.True(ticks[20].TryGetProperty("gone", out _));
+        Assert.True(ticks[30].TryGetProperty("gone", out _));
+        Assert.False(ticks[30].TryGetProperty("spawn", out _));
+    }
+
     private static int[] Ticks(JsonElement player) =>
         player.GetProperty("ticks").EnumerateArray()
             .Where(tick => tick.TryGetProperty("x", out _))

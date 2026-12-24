@@ -111,7 +111,9 @@ GMod Replay repository is linked (re-checked by the updater, valid offline for
 public edition instead.
 The main menu's Updates option opens an in-app panel, not a Windows message box.
 It shows the linked GitHub account and a manual Check for updates button. The
-viewer checks for updates on launch when an account is linked. Link account
+viewer checks for updates on launch when an account is linked, before a demo can
+be opened, including demos opened from File Explorer. Skip or Open now stops
+waiting for the check. Link account
 displays the sign-in code in the panel; Open GitHub opens the browser to authorize
 it. Cancel sign-in stops linking.
 No shared token is included. The current GitHub App token is restricted to the
