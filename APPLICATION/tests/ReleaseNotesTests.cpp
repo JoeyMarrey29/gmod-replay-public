@@ -55,6 +55,19 @@ void test_menu() {
         tag.scoped = false;
         if (!painted(tag,lens)) throw std::runtime_error("Unscoped names outside the lens disappeared.");
         tag.x = 100;
+        if (gmod::ui::health_color(1.0f) != RGB(0,255,0) || gmod::ui::health_color(0.5f) != RGB(255,255,0)
+            || gmod::ui::health_color(0.0f) != RGB(255,0,0)) throw std::runtime_error("Health colours are wrong.");
+        const auto has_red = [&](int health) {
+            gmod::ui::NameTag hurt;
+            hurt.x = hurt.y = 100;
+            hurt.name = L"Player";
+            hurt.health = health;
+            painted(hurt,{});
+            const auto* pixels = static_cast<const std::uint32_t*>(bits);
+            return std::any_of(pixels,pixels+200*200,[](auto pixel) {
+                return ((pixel >> 16) & 255) > 150 && ((pixel >> 8) & 255) < 60 && (pixel & 255) < 60; });
+        };
+        if (!has_red(5) || has_red(-1)) throw std::runtime_error("The health line was not drawn as asked.");
         if (!painted(tag,{})) throw std::runtime_error("Unscoping did not restore normal name text.");
         SelectObject(dc,old);
         DeleteObject(bitmap);

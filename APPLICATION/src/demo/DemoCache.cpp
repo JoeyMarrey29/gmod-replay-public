@@ -231,7 +231,7 @@ template<class A> void fields(A& a, DemoProp& v) {
     a(v.entity, v.model, v.skin, v.body, v.vehicle, v.driver_attachment, v.brush,
       v.map_attached, v.map_rotation, v.map_created_id, v.seat, v.keys, v.hidden, v.owners, v.poses, v.colors, v.animations, v.back_gun, v.back_weapon,
       v.vehicle_id, v.registration, v.plate_skin, v.owner, v.flashbang,
-      v.light_bar, v.engine_attachment, v.siren_lights, v.siren, v.siren_loud,
+      v.light_bar, v.engine_attachment, v.siren_lights, v.siren, v.siren_loud, v.siren_hold,
       v.headlights, v.headlight_colors, v.foot_brake, v.hand_brake, v.hazard, v.indicating,
       v.indicator_side, v.engine_on, v.lamp_on, v.lamp_colors, v.render_colors, v.glass_grid, v.glass);
 }

@@ -230,17 +230,34 @@ int main(int argc, char** argv) {
                 require(info_rect.bottom <= 644, "Player information menu exceeds a 660px client area.");
             }
             click(window,200,156); // SteamIDs.
-            click(window,200,432); // NLR countdown.
-            click(window,200,501); // Aiming down sights.
+            click(window,200,455); // NLR countdown.
+            click(window,200,524); // Aiming down sights.
             require(settings.steam_ids && !settings.tag_nlr && settings.tag_aiming, "Player information toggles failed.");
             capture("player-information.bmp");
             restored.load();
             require(restored.steam_ids && !restored.tag_nlr && restored.tag_aiming, "Player information did not persist.");
             click(window,200,156);
-            click(window,200,432);
-            click(window,200,501);
+            click(window,200,455);
+            click(window,200,524);
             require(!settings.steam_ids && settings.tag_nlr && !settings.tag_aiming, "Player information toggles could not be restored.");
-            click(window,200,536); // Back to settings.
+            click(window,200,559); // Back to settings.
+            {
+                using gmod::ui::ViewMode;
+                const auto custom = settings;
+                click(window,200,310);
+                require(!settings.tag_health, "Health must default to off.");
+                click(window,200,202); // Health (HP).
+                require(settings.tag_health, "Health toggle failed.");
+                restored.load();
+                require(restored.tag_health, "Health did not persist.");
+                click(window,200,559);
+                settings.set_view_mode(ViewMode::Analytic);
+                require(settings.tag_health && settings.view_mode() == ViewMode::Analytic, "Analytic must show health.");
+                settings.set_view_mode(ViewMode::Perp);
+                require(!settings.tag_health, "PERP must not show health.");
+                settings = custom;
+                require(settings.save(), "Cannot restore settings.");
+            }
             click(window,200,310);
             click(window,200,106); // Names above players.
             require(!settings.names, "Names toggle moved to Player information failed.");

@@ -73,8 +73,22 @@ struct VehicleSirenDef {
     int bars = 0;
     float bar_colors[2][3]{{20.0f, 155.0f, 255.0f}, {247.0f, 68.0f, 79.0f}};  // left, right
     std::string noise, alt;         // the siren, and its tone while "siren_loud"
-    std::vector<std::string> hold;
+    std::vector<std::string> hold;  // its tones while "siren3", one picked at each press
 };
+
+// The siren sound a car loops at `time`; empty while its siren is off. The faster tone wins over
+// the hold tone, as in the game's script. The game picks a hold tone at random; here the press
+// itself picks, so that seeking back plays the same one.
+inline std::string siren_sound_at(const DemoProp& car, const VehicleSirenDef& def, float time) {
+    if (timed_int_at(car.siren, time, 0) == 0) return {};
+    if (!def.alt.empty() && timed_int_at(car.siren_loud, time, 0) != 0) return def.alt;
+    if (!def.hold.empty() && timed_int_at(car.siren_hold, time, 0) != 0) {
+        const auto presses = std::count_if(car.siren_hold.begin(), car.siren_hold.end(),
+            [&](const TimedInt& key) { return key.time <= time && key.value != 0; });
+        return def.hold[static_cast<std::size_t>(car.entity + presses) % def.hold.size()];
+    }
+    return def.noise;
+}
 
 // A vehicle's own lamps (VEHICLE.HeadlightPositions, TaillightPositions and Indicators).
 struct VehicleLightDef {

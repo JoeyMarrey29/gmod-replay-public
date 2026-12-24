@@ -121,6 +121,7 @@ const ViewOption ViewOptions[]{
     {&ViewerSettings::steam_names, true, false, false},
     {&ViewerSettings::steam_ids, true, false, false},
     {&ViewerSettings::tag_job, true, false, false},
+    {&ViewerSettings::tag_health, true, false, false},
     {&ViewerSettings::names_on_bodies, true, false, false},
     {&ViewerSettings::name_range_as_game, false, true, true},
     {&ViewerSettings::hide_secret_service, false, true, true},
@@ -179,6 +180,7 @@ void ViewerSettings::load() {
     std::ifstream input(path);
     std::string line;
     bool saw_speed_above = false;
+    bool saw_health = false;
     while (std::getline(input, line)) {
         const auto equals = line.find('=');
         if (equals == std::string::npos) continue;
@@ -193,6 +195,7 @@ void ViewerSettings::load() {
         else if (key == "steam_names") steam_names = flag;
         else if (key == "steam_ids") steam_ids = flag;
         else if (key == "tag_job") tag_job = flag;
+        else if (key == "tag_health") { tag_health = flag; saw_health = true; }
         else if (key == "names_on_bodies") names_on_bodies = flag;
         else if (key == "chat_box") chat_box = flag;
         else if (key == "notifications") notifications = flag;
@@ -276,6 +279,12 @@ void ViewerSettings::load() {
         const ViewMode mode = view_mode();
         car_speed_above = mode != ViewMode::Perp && mode != ViewMode::Cinematic;
     }
+    if (!saw_health) {
+        // Settings saved before health had its switch: on where the rest make up Analytic,
+        // so that mode stays Analytic, and off otherwise.
+        tag_health = true;
+        tag_health = view_mode() == ViewMode::Analytic;
+    }
 }
 
 bool ViewerSettings::save() const {
@@ -295,7 +304,8 @@ bool ViewerSettings::save() const {
            << "\noutline_all_players=" << outline_all_players
            << "\naim_lines=" << aim_lines << "\ncrosshair=" << crosshair
            << "\nsteam_names=" << steam_names << "\nsteam_ids=" << steam_ids
-           << "\ntag_job=" << tag_job << "\nnames_on_bodies=" << names_on_bodies
+           << "\ntag_job=" << tag_job << "\ntag_health=" << tag_health
+           << "\nnames_on_bodies=" << names_on_bodies
            << "\nchat_box=" << chat_box << "\nnotifications=" << notifications
            << "\nstorage_windows=" << storage_windows
            << "\nname_range_as_game=" << name_range_as_game

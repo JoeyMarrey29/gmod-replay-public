@@ -30,6 +30,27 @@ void near(float actual, float expected) {
 int main(int argc, char** argv) try {
     using namespace gmod::demo;
     {
+        DemoProp car;
+        car.entity = 100;
+        car.siren = {{10, 1}, {50, 0}};
+        car.siren_loud = {{20, 1}, {25, 0}, {32, 1}, {33, 0}};
+        car.siren_hold = {{5, 1}, {6, 0}, {30, 1}, {35, 0}, {40, 1}, {60, 0}};
+        VehicleSirenDef def;
+        def.noise = "wail"; def.alt = "fast"; def.hold = {"wobble", "buzz"};
+        require(siren_sound_at(car, def, 5).empty() && siren_sound_at(car, def, 55).empty(),
+            "A siren tone played with the siren off.");
+        require(siren_sound_at(car, def, 15) == "wail" && siren_sound_at(car, def, 36) == "wail",
+            "The siren did not return to its wail.");
+        require(siren_sound_at(car, def, 22) == "fast" && siren_sound_at(car, def, 32) == "fast",
+            "The faster siren tone did not win.");
+        const auto first = siren_sound_at(car, def, 30), second = siren_sound_at(car, def, 40);
+        require(first != second && (first == "wobble" || first == "buzz") && (second == "wobble" || second == "buzz"),
+            "Hold presses did not pick from the siren's hold tones.");
+        require(siren_sound_at(car, def, 34) == first, "The hold tone changed during one press.");
+        def.hold.clear();
+        require(siren_sound_at(car, def, 30) == "wail", "A siren without hold tones fell silent.");
+    }
+    {
         DemoPlayer player;
         player.flashed = {{10, 35}, {20, 50}, {25, 0}};
         near(flash_opacity(player, 9), 0);

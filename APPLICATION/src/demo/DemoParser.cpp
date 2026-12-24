@@ -809,10 +809,12 @@ private:
             data_.players[player].nlr_time.push_back({time, unset ? 0 : *end_time});
             return;
         }
-        if (key_name == "slights" || key_name == "siren" || key_name == "siren_loud") {
+        if (key_name == "slights" || key_name == "siren" || key_name == "siren_loud"
+            || key_name == "siren3") {
             if (auto* prop = track_at(entity, time); prop && prop->vehicle) {
                 auto& keys = key_name == "slights" ? prop->siren_lights
-                    : key_name == "siren" ? prop->siren : prop->siren_loud;
+                    : key_name == "siren" ? prop->siren
+                    : key_name == "siren_loud" ? prop->siren_loud : prop->siren_hold;
                 push_changed(keys, TimedInt{time, !unset && has_number && number != 0 ? 1 : 0});
             }
             return;

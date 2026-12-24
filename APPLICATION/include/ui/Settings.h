@@ -42,6 +42,7 @@ struct ViewerSettings {
     bool steam_names = true;          // Steam profile name above the character name
     bool steam_ids = false;           // SteamID above the Steam name
     bool tag_job = true;              // job title under the name
+    bool tag_health = false;          // health number under the name, green to red
     bool names_on_bodies = false;     // name tags on dead bodies (the game shows none)
     bool chat_box = true;             // the server's chat box, bottom left
     bool notifications = true;        // the server's notifications, bottom right

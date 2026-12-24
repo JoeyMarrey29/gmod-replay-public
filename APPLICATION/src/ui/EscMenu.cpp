@@ -290,6 +290,7 @@ std::vector<EscMenu::Item> EscMenu::layout(int width, int& height) const {
             add(ItemKind::Toggle, L"Steam names", &options.steam_names, InfoRow);
             add(ItemKind::Toggle, L"SteamIDs", &options.steam_ids, InfoRow);
             add(ItemKind::Toggle, L"Job titles", &options.tag_job, InfoRow);
+            add(ItemKind::Toggle, L"Health (HP)", &options.tag_health, InfoRow);
             add(ItemKind::Toggle, L"Names on dead bodies", &options.names_on_bodies, InfoRow);
             add(ItemKind::Heading, L"Status under the name", nullptr, HeadingHeight);
             add(ItemKind::Toggle, L"Handcuffed / zip-tied", &options.tag_restrained, InfoRow);

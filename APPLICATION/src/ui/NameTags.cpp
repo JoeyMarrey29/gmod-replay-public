@@ -7,6 +7,12 @@
 
 namespace gmod::ui {
 
+COLORREF health_color(float fraction) {
+    const float health = std::clamp(fraction, 0.0f, 1.0f);
+    return RGB(std::lround(255.0f * std::min(1.0f, 2.0f - 2.0f * health)),
+               std::lround(255.0f * std::min(1.0f, 2.0f * health)), 0);
+}
+
 // Drawn as the server's HUD draws player tags (guicore/cl_hud.lua, playercore/cl_player.lua):
 // PlayerNameFont, white, outlined one pixel in the team's colour, the name at half strength.
 void NameTags::paint(HDC dc, int width, int height, const std::vector<NameTag>& tags,
@@ -50,6 +56,11 @@ void NameTags::paint(HDC dc, int width, int height, const std::vector<NameTag>& 
             line(tiny_font, tiny_height, tag->status, {255, 255, 0, 255}, {50, 50, 50, 255});
         if (!tag->job.empty())
             line(tiny_font, tiny_height, tag->job, {255, 255, 255, 255}, team);
+        if (tag->health >= 0) {
+            const COLORREF color = health_color(tag->health / 100.0f);
+            line(tiny_font, tiny_height, std::to_wstring(tag->health) + L" HP",
+                 {GetRValue(color), GetGValue(color), GetBValue(color), 255}, {0, 0, 0, 255});
+        }
         if (tag->plain)
             line(name_font, name_height, tag->name, {255, 255, 255, 255}, {0, 0, 0, 255});
         else

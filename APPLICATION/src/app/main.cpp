@@ -12278,7 +12278,8 @@ private:
         for (; it != demo_.sounds.end() && it->time <= time_; ++it) apply_world_sound(renderer, *it, true);
 
         // Sirens are not sounds the server sends: the game's own script loops one on a car while
-        // its "siren" switch is on, the faster tone while "siren_loud" is on with it.
+        // its "siren" switch is on, the faster tone while "siren_loud" is on with it and the wobble
+        // or buzz while "siren3" is.
         if (outfit_) {
             for (const auto& car : demo_.props) {
                 if (!car.vehicle || car.siren.empty()) continue;
@@ -12287,10 +12288,8 @@ private:
                 gmod::demo::PropPose pose;
                 if (gmod::demo::timed_int_at(car.siren, time_, 0) != 0 && gmod::demo::sample_prop(car, time_, pose)) {
                     const auto def = outfit_->registry.vehicle_sirens.find(gmod::demo::timed_text_at(car.vehicle_id, time_));
-                    if (def != outfit_->registry.vehicle_sirens.end()) {
-                        const bool loud = gmod::demo::timed_int_at(car.siren_loud, time_, 0) != 0;
-                        file = world_sound_file(loud && !def->second.alt.empty() ? def->second.alt : def->second.noise);
-                    }
+                    if (def != outfit_->registry.vehicle_sirens.end())
+                        file = world_sound_file(gmod::demo::siren_sound_at(car, def->second, time_));
                 }
                 const auto found = active_loops_.find(key);
                 if (file.empty()) {
@@ -12621,6 +12620,9 @@ public:
                 tag.color = RGB(rgb[0], rgb[1], rgb[2]);
             }
             if (options.steam_ids && !player.steam_id.empty()) tag.steam_id = to_wide(player.steam_id);
+            if (options.tag_health) {
+                if (const auto* info = gmod::demo::player_info_at(player, time_)) tag.health = info->health;
+            }
             tag.status = player_status_text(player);
             tag.hovered = candidate.player == hovered_ || candidate.player == card_player_;
             tags.push_back(std::move(tag));
@@ -13796,6 +13798,7 @@ private:
             {L"steam_names", &gmod::ui::ViewerSettings::steam_names},
             {L"steam_ids", &gmod::ui::ViewerSettings::steam_ids},
             {L"tag_job", &gmod::ui::ViewerSettings::tag_job},
+            {L"tag_health", &gmod::ui::ViewerSettings::tag_health},
             {L"names_on_bodies", &gmod::ui::ViewerSettings::names_on_bodies},
             {L"chat_box", &gmod::ui::ViewerSettings::chat_box},
             {L"notifications", &gmod::ui::ViewerSettings::notifications},
@@ -15233,9 +15236,8 @@ private:
                 const bool known = info && info->health >= 0;
                 const float health = known ? std::clamp(info->health / 100.0f, 0.0f, 1.0f)
                     : (player < ragdolled_.size() && ragdolled_[player]) ? 0.0f : 1.0f;
-                const int red = static_cast<int>(std::lround(255.0f * std::min(1.0f, 2.0f - 2.0f * health)));
-                const int green = static_cast<int>(std::lround(255.0f * std::min(1.0f, 2.0f * health)));
-                packed = (red << 16) + (green << 8) + 1;
+                const COLORREF color = gmod::ui::health_color(health);
+                packed = (GetRValue(color) << 16) + (GetGValue(color) << 8) + 1;
             }
             outline_cache[player] = packed;
             return static_cast<float>(packed);

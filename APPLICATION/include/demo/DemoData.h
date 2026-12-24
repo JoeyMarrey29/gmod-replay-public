@@ -240,11 +240,12 @@ struct DemoProp {
     bool light_bar = false;
     // Vehicles: where that attachment is in the model's own space, when the model has one.
     std::optional<std::array<float,12>> engine_attachment;
-    // Vehicles: the "slights", "siren" and "siren_loud" switches (emergency lamps, the siren,
-    // and its faster tone).
+    // Vehicles: the "slights", "siren", "siren_loud" and "siren3" switches (emergency lamps, the
+    // siren, its faster tone, and its wobble or buzz).
     std::vector<TimedInt> siren_lights;
     std::vector<TimedInt> siren;
     std::vector<TimedInt> siren_loud;
+    std::vector<TimedInt> siren_hold;
     // Vehicles: the headlight switch ("hl"), the colour set for the lamps ("HLColor", 0-255;
     // under zero while unset), and the switches in the car's Lua data table.
     std::vector<TimedInt> headlights;

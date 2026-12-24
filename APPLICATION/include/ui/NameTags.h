@@ -8,6 +8,9 @@
 
 namespace gmod::ui {
 
+// Green at full health through yellow to red at none (`fraction` 0..1).
+COLORREF health_color(float fraction);
+
 // One player's tag, already projected into client pixels.
 struct NameTag {
     float x = 0.0f;  // horizontal centre
@@ -17,6 +20,7 @@ struct NameTag {
     std::wstring steam;  // Steam profile name, drawn small above the character name
     std::wstring steam_id;  // SteamID, drawn small above the Steam name
     std::wstring job;  // empty for citizens
+    int health = -1;  // shown as "100 HP" under the name; negative for none
     std::wstring status;  // comma-separated statuses (restrained, NLR, BOLO, SCOPED IN, ...); empty for none
     bool hovered = false;  // under the cursor (clickable) or open in the player card
     COLORREF color = RGB(0, 255, 0);
