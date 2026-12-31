@@ -1,41 +1,44 @@
 # GMod Replay (public edition)
 
-GMod Replay is a Windows viewer for Garry's Mod PERP demo recordings (`.dem`).
-This is the public edition. It needs no GitHub account and has no sign-in.
+GMod Replay plays back Garry's Mod recordings (`.dem` files) made on the PERPHeads
+server, so you can watch what happened from any angle.
+This is the public edition. It needs no account and has no sign-in.
 
 ## Install
 
 Download the latest `GModReplay-Public-Setup-<version>-win-x64.exe` from
 [Releases](https://github.com/JoeyMarrey29/gmod-replay-public/releases) and run it.
-The viewer checks this repository for updates when it starts.
+The viewer checks this page for a new version each time it starts, and asks before
+installing one.
 
-Requirements: Windows 10/11 x64, a DirectX 12 graphics card, and Garry's Mod with
-the PERP content installed through Steam.
+You need Windows 10 or 11 (64-bit), a graphics card that supports DirectX 12, and
+Garry's Mod installed through Steam with the PERPHeads content downloaded.
 
-## Recording hold
+The installer is not yet signed by a publisher, so Windows SmartScreen may warn about
+it. `SHA256SUMS-Public-<version>.txt` on the release lists the installer's SHA256.
 
-A recording can only be opened once it is at least 15 real-world minutes old,
-measured from the end of the recording. This stops live recordings from being used
-to cheat. Copying, moving or renaming a demo does not reset the hold. When a demo
-is too new, the viewer says how many minutes are left.
+## Watching a recording
 
-## Controls
+Start GMod Replay, pick a recording and press **Watch**. Inside a recording, **Tab**
+opens the playback bar, **Esc** the menu and settings, and **F1** the list of keys.
+The guide in the Start menu has the rest.
 
-Press F1 in a replay, or open Escape > Controls, for the full list.
+A recording can be opened once it is 15 minutes old, counted from when it finished
+recording. This stops a recording being used to cheat in a situation that is still
+going on. Copying, moving or renaming the file does not change it. Until then the
+list shows how many minutes are left.
 
-## Building from source
+## What is in this repository
 
-The source is published with each release. The `public` edition is the one built
-for this repository:
+- The installers, on the [Releases](https://github.com/JoeyMarrey29/gmod-replay-public/releases) page.
+- `releases-public/`: the notes for the current version.
+- `gmod-demo-parser-app/`: the source of `gmoddem`, the program inside the installer
+  that reads recordings. It is a modified version of
+  [gmod-demo-parser](https://github.com/mgsmeris/gmod-demo-parser) and is licensed
+  under GPL-3.0; see its `README.md` for what was changed and how to build it. The
+  same source is in every installer (`source\gmoddem-source.zip`) and on each
+  release as `gmoddem-source-<version>.zip`.
+- `THIRD-PARTY-NOTICES.txt`: the other software the viewer and the parser include,
+  and their licences. The installer puts the licence texts in its `licenses` folder.
 
-```powershell
-git submodule update --init
-.\APPLICATION\installer\Build-Release.ps1 -Edition public
-```
-
-Only the current release's notes are bundled, in `releases-public/`.
-
-## Licences
-
-The bundled parser (`gmod-demo-parser-app`) is GPL-3.0. Third-party licences are
-installed in the `licenses` folder next to the viewer.
+The viewer itself is not open source. It runs `gmoddem` as a separate program.

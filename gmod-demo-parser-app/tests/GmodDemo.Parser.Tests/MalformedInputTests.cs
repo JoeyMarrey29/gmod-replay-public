@@ -172,4 +172,23 @@ public sealed class MalformedInputTests
 
         Assert.Throws<InvalidOperationException>(() => reader.ReadCommands().ToList());
     }
+
+    [Theory]
+    [InlineData(float.NaN)]
+    [InlineData(float.PositiveInfinity)]
+    [InlineData(float.NegativeInfinity)]
+    public void A_header_whose_playback_time_is_not_a_number_still_exports(float playbackTime)
+    {
+        // JSON has no NaN or infinity; a damaged header used to end the export with an exception.
+        using var stream = SyntheticDemo.Stream(
+            SyntheticDemo.Header(playbackTime: playbackTime, playbackTicks: 100),
+            SyntheticDemo.Stop(0));
+        using var reader = new DemoReader(stream);
+        using var output = new MemoryStream();
+
+        new JsonExporter(indent: false).Write(output, reader, sidecars: false);
+
+        using var document = System.Text.Json.JsonDocument.Parse(output.ToArray());
+        Assert.Equal(0, document.RootElement.GetProperty("header").GetProperty("playbackTime").GetDouble());
+    }
 }

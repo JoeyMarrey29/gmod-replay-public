@@ -36,6 +36,10 @@ public sealed record DemoHeader(
     /// </summary>
     public double? TickRate => PlaybackTime > 0 ? PlaybackTicks / PlaybackTime : null;
 
+    // A damaged header can hold NaN or infinity here. It is treated like a header that was
+    // never patched (zero): the tick rate is then unknown rather than nonsense.
+    private static float FinitePlaybackTime(float seconds) => float.IsFinite(seconds) ? seconds : 0f;
+
     public static DemoHeader Parse(ReadOnlySpan<byte> buffer)
     {
         if (buffer.Length < DemoFormat.HeaderSize)
@@ -83,7 +87,7 @@ public sealed record DemoHeader(
             ReadFixedString(buffer, 276),
             ReadFixedString(buffer, 536),
             ReadFixedString(buffer, 796),
-            BinaryPrimitives.ReadSingleLittleEndian(buffer[1056..]),
+            FinitePlaybackTime(BinaryPrimitives.ReadSingleLittleEndian(buffer[1056..])),
             BinaryPrimitives.ReadInt32LittleEndian(buffer[1060..]),
             BinaryPrimitives.ReadInt32LittleEndian(buffer[1064..]),
             BinaryPrimitives.ReadInt32LittleEndian(buffer[1068..]));

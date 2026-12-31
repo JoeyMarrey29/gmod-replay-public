@@ -122,6 +122,7 @@ public sealed class PlaybackDocument
                     pose.ModelIndex = state.ModelIndex ?? pose.ModelIndex;
                     pose.Skin = state.Skin ?? pose.Skin;
                     pose.Body = state.Body ?? pose.Body;
+                    pose.ViewZ = state.ViewZ ?? pose.ViewZ;
                     break;
                 }
 
@@ -581,6 +582,12 @@ public sealed class PlaybackDocument
         WriteOptionalInt(writer, "health", pose.Health);
         WriteOptionalInt(writer, "lifeState", pose.LifeState);
         WriteOptionalInt(writer, "flags", pose.Flags);
+        // The eyes' height above the feet, where the recording has it (the recording player).
+        if (pose.ViewZ is { } viewZ)
+        {
+            writer.WriteNumber("viewZ", viewZ);
+        }
+
         WriteOptionalInt(writer, "team", pose.Team);
         WriteModel(writer, pose.ModelIndex);
         WriteOptionalInt(writer, "skin", pose.Skin);
@@ -1081,6 +1088,7 @@ public sealed class PlaybackDocument
         public int? Health;
         public int? LifeState;
         public int? Flags;
+        public float? ViewZ;
         public int? Team;
         public int? ModelIndex;
         public int? Skin;
@@ -1104,6 +1112,7 @@ public sealed class PlaybackDocument
             Health = Health,
             LifeState = LifeState,
             Flags = Flags,
+            ViewZ = ViewZ,
             Team = Team,
             ModelIndex = ModelIndex,
             Skin = Skin,

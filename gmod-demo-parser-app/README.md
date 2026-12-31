@@ -2,6 +2,15 @@
 
 Parses Garry's Mod `.dem` files. Player movement, world entities, engine chat, voice, Lua net traffic.
 
+> **This is a modified version.** The original is
+> [gmod-demo-parser](https://github.com/mgsmeris/gmod-demo-parser) by mgsmeris. This copy has been
+> changed for the GMod Replay viewer, from October 2026 onwards, and is distributed under the same
+> licence, [GPL-3.0](LICENSE). The main changes: decoding of the PERPHeads server's own messages,
+> sounds, clothing, vehicles and weapon attachments; running a recording's own Lua to export its
+> registries; a playback export that the viewer reads; reading recordings that end part-way through
+> a command; and faster parsing on several threads. A copy shipped with GMod Replay carries a
+> `MODIFIED.txt` naming the release and the date it was packaged.
+
 [![.NET](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/download)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Demo protocol](https://img.shields.io/badge/demo_protocol-3-111)](DOCUMENTATION.md)
@@ -167,4 +176,4 @@ explicitly rather than exporting a partial or empty registry.
 
 [GNU GPL v3](LICENSE). Distribute this, or reuse the source in something you ship, and that has to come with it under the same license. Running `gmoddem` locally doesn't mean you have to publish your demos.
 
-Concentus (Opus) is BSD 3-Clause. The LZMA decoder is public domain. [THIRD_PARTY.md](THIRD_PARTY.md).
+Concentus (Opus) and MoonSharp (Lua) are BSD 3-Clause. The LZMA decoder is public domain. [THIRD_PARTY.md](THIRD_PARTY.md).

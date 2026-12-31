@@ -1,4 +1,0 @@
-#include <windows.h>
-#include "resource.h"
-
-IDI_GMOD_REPLAY ICON "@REPLAY_ICON_PATH@"

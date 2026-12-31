@@ -150,6 +150,15 @@ public sealed class DataTableTests
     }
 
     [Fact]
+    public void Weapon_state_is_the_first_lua_int_and_no_other()
+    {
+        Assert.Equal(WeaponPropTag.State, PropKinds.WeaponTagOf("m_GMOD_int", "000"));
+        Assert.Equal(WeaponPropTag.GrenadeState, PropKinds.WeaponTagOf("m_GMOD_int", "001"));
+        Assert.Equal(WeaponPropTag.None, PropKinds.WeaponTagOf("m_GMOD_int", "002"));
+        Assert.Equal(WeaponPropTag.None, PropKinds.WeaponTagOf("m_GMOD_float", "000"));
+    }
+
+    [Fact]
     public void Dormant_weapon_deletions_and_reused_indexes_end_the_exact_handle()
     {
         var tables = new DataTableSet();
@@ -176,6 +185,8 @@ public sealed class DataTableTests
         world.ApplyPacket(2,Packet(1,(4,6),(1,1),(0,1),(0,1)),null);
         Assert.NotNull(world.Snapshot(1));
         Assert.DoesNotContain(world.WeaponLog,e => e.Kind == "gone");
+        // A weapon coming into view starts with its state unknown (0), like its other switches.
+        Assert.Contains(world.WeaponLog,e => e is { Tick: 1, Kind: "state", Entity: 1, Value: "0", Serial: 7 });
         var deleted = world.ApplyPacket(3,Packet(0,(1,1),(1,13),(0,1)),null);
         Assert.Contains(deleted,c => c is EntityRemoveChange { Entity: 1, Deleted: true });
         Assert.Null(world.Snapshot(1));

@@ -1,0 +1,68 @@
+GMod Replay - third-party software
+==================================
+
+GMod Replay is made of two programs. Each is listed here with the other people's
+software it includes. The licence texts are in the "licenses" folder beside this
+file.
+
+1. The viewer (GModReplay.exe)
+------------------------------
+The viewer is closed source. Copyright (c) the GMod Replay authors. All rights
+reserved.
+
+It includes:
+
+- LZMA SDK decoder (LzmaDec), by Igor Pavlov. Public domain.
+  https://www.7-zip.org/sdk.html
+  licenses\LZMA.txt
+
+It is installed with:
+
+- Microsoft Visual C++ runtime (msvcp140*.dll, vcruntime140*.dll, concrt140.dll,
+  vccorlib140.dll). Copyright (c) Microsoft Corporation. Redistributed unchanged
+  under the Microsoft Visual Studio licence terms for redistributable code.
+
+It uses parts of Windows that are already on your PC and are not included in the
+installer: Direct3D 12, Direct2D, DirectWrite, the Windows Imaging Component,
+XAudio2, Media Foundation, WinHTTP and the Segoe UI fonts.
+
+It reads Garry's Mod's and the PERPHeads server's files from your own Garry's Mod
+installation. None of those files are included.
+
+2. The recording reader (tools\gmoddem.exe)
+-------------------------------------------
+gmoddem is a separate program that the viewer starts to read a recording. It is
+free software under the GNU General Public License, version 3.
+
+It is a modified version of gmod-demo-parser by mgsmeris:
+  https://github.com/mgsmeris/gmod-demo-parser
+The changes were made for GMod Replay from October 2026 onwards; they are listed in
+the README.md inside the source archive.
+
+  Licence:  licenses\gmoddem-GPL-3.0.txt
+  Source:   source\gmoddem-source.zip (the exact source of this gmoddem.exe, with
+            build instructions)
+
+There is no warranty for gmoddem, to the extent permitted by law; see sections 15
+and 16 of the licence.
+
+It includes:
+
+- Concentus 2.2.2 (Opus audio decoder), by Logan Stromberg and the Opus authors.
+  BSD 3-Clause.
+  https://github.com/lostromb/concentus
+  licenses\Concentus.txt
+
+- MoonSharp 2.0.0 (Lua interpreter), by Marco Mastropaolo. BSD 3-Clause.
+  https://www.moonsharp.org
+  licenses\MoonSharp.txt
+
+- LZMA SDK (C# decoder), by Igor Pavlov. Public domain.
+  https://www.7-zip.org/sdk.html
+  licenses\LZMA.txt
+
+- .NET runtime, built into gmoddem.exe. Copyright (c) .NET Foundation and
+  contributors. MIT.
+  https://github.com/dotnet/runtime
+  licenses\dotnet-LICENSE.txt, and licenses\dotnet-NOTICES.txt for the software the
+  runtime itself includes.

@@ -13,6 +13,12 @@
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
     <PublishReadyToRun>true</PublishReadyToRun>
+    <!-- The published program carries the .NET runtime. Leaving out the parts of the runtime's own
+         libraries that nothing here refers to takes it from 90 MB to 32 MB; this program's code and
+         the packages it uses (MoonSharp reflects on itself) are kept whole. Checked by exporting
+         real demos with and without it: the JSON, voice clips and PERP data must stay the same bytes. -->
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>partial</TrimMode>
     <TieredPGO>true</TieredPGO>
     <!-- The export allocates gigabytes of short-lived values beside a large retained event list;
          collecting on every core instead of one roughly halves the time spent stopped. -->

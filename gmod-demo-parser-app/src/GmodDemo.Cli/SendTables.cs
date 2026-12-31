@@ -91,7 +91,7 @@ public sealed record FlattenedProp(int Index, string Table, string Name, SendPro
 /// <summary>Weapon properties that are logged, matched by table and name in this order.</summary>
 public enum WeaponPropTag : byte
 {
-    None, HoldType, MuzzleFlashParity, Owner, Attachments, GrenadeState, Aim, Passive, Reload,
+    None, HoldType, MuzzleFlashParity, Owner, Attachments, GrenadeState, Aim, Passive, Reload, State,
 }
 
 public enum ViewModelPropTag : byte
@@ -137,6 +137,7 @@ public static class PropKinds
             ("m_GMOD_float", "004") => WeaponPropTag.Aim,
             ("m_GMOD_bool", "000") => WeaponPropTag.Passive,
             ("m_GMOD_bool", "001") => WeaponPropTag.Reload,
+            ("m_GMOD_int", "000") => WeaponPropTag.State,
             _ => WeaponPropTag.None,
         };
     }

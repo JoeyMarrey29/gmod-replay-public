@@ -1,7 +1,0 @@
-[package]
-name = "bsp_pak_extract"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-zip = "8.6.0"

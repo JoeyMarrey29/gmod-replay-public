@@ -415,6 +415,14 @@ internal static partial class PerpData
                 entry["fov"] = fovValue;
             }
 
+            // How much the engine bobs this weapon in first person as its owner moves (1 when
+            // the weapon does not say).
+            var bob = Find(SwepNumber, "BobScale", text);
+            if (bob.Success && TryNumber(bob.Groups[1].Value, out var bobValue))
+            {
+                entry["bob"] = bobValue;
+            }
+
             if (Regex.IsMatch(text, @"SWEP\.ViewModelFlip\s*=\s*true"))
             {
                 entry["flip"] = true;
@@ -485,7 +493,7 @@ internal static partial class PerpData
             return new JsonObject();
         }
 
-        var script = new Script(CoreModules.Preset_Complete);
+        var script = RecordingLua();
         script.Globals["SERVER"] = true;
         script.Globals["CLIENT"] = false;
         script.DoString("""
@@ -567,6 +575,33 @@ internal static partial class PerpData
         """;
 
     /// <summary>Rewrites the GLua-only operators so stock Lua can load the file.</summary>
+    /// <summary>
+    /// A Lua state for code taken from a recording or a server pack. It has the language and
+    /// its string, table and maths libraries, and can compile more Lua from text. It has no
+    /// files and no operating system: the Lua comes from whoever made the recording.
+    /// </summary>
+    private static Script RecordingLua()
+    {
+        var script = new Script(CoreModules.Preset_SoftSandbox | CoreModules.LoadMethods);
+        // load and loadstring only compile text, which the server's Lua does; the rest of that
+        // module reads files from disk.
+        foreach (var name in new[] { "dofile", "loadfile", "loadfilesafe", "require" })
+        {
+            script.Globals[name] = DynValue.Nil;
+        }
+
+        script.Options.ScriptLoader = new NoFiles();
+        return script;
+    }
+
+    private sealed class NoFiles : MoonSharp.Interpreter.Loaders.ScriptLoaderBase
+    {
+        public override bool ScriptFileExists(string name) => false;
+
+        public override object LoadFile(string file, Table globalContext) =>
+            throw new InvalidOperationException("Lua from a recording may not load files.");
+    }
+
     private static string Glua(string text)
     {
         text = text.Replace("!=", "~=", StringComparison.Ordinal);
@@ -592,7 +627,7 @@ internal static partial class PerpData
             return result;
         }
 
-        var script = new Script(CoreModules.Preset_Complete);
+        var script = RecordingLua();
         script.Globals["CLIENT"] = false;
         script.Globals["SERVER"] = true;
         script.DoString(Glua(source.Text), codeFriendlyName: source.Path);
@@ -622,7 +657,7 @@ internal static partial class PerpData
         foreach (var file in files)
         {
             if (!file.Text.Contains("sound.Add", StringComparison.Ordinal) || Gluapack.IsStub(file.Text)) continue;
-            var script = new Script(CoreModules.Preset_Complete);
+            var script = RecordingLua();
             script.Globals["CLIENT"] = true;
             script.Globals["SERVER"] = false;
             script.DoString("""
@@ -674,7 +709,7 @@ internal static partial class PerpData
                     // Leading sound characters (")weapons/...", "^...") only steer the mixer.
                     var path = item?.GetValue<string>().TrimStart('*', '#', '@', '>', '<', '^', ')', '}', '$', '!', '?', '&', '~', '`', '+', '%')
                         .Replace('\\', '/').ToLowerInvariant();
-                    if (!string.IsNullOrEmpty(path)) cleaned.Add(path);
+                    if (!string.IsNullOrEmpty(path)) cleaned.Add((JsonNode)JsonValue.Create(path));
                 }
                 if (cleaned.Count == 0) continue;
                 scripts[name.ToLowerInvariant()] = new JsonObject
@@ -788,7 +823,7 @@ internal static partial class PerpData
             return Glua(text);
         }
 
-        var script = new Script(CoreModules.Preset_Complete);
+        var script = RecordingLua();
         script.Globals["__perp_read"] = (Func<string, string>)Read;
         script.DoString(ClothingPrelude, codeFriendlyName: "prelude");
         var clothingText = Read("sh_clothing.lua");
@@ -979,7 +1014,7 @@ internal static partial class Program
 internal static partial class PerpData
 {
     // Bumped whenever the exported data changes shape, so cached packs are rebuilt.
-    public const int FormatVersion = 20;
+    public const int FormatVersion = 21;
 
     private static readonly string[] DataFiles =
         ["perpheads_jobs.json", "swep_models.json", "swep_sounds.json", "swep_info.json", "clothing_types.json",

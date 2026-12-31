@@ -1,3 +1,0 @@
-[submodule "APPLICATION/third_party/directxtk12"]
-	path = APPLICATION/third_party/directxtk12
-	url = https://github.com/microsoft/DirectXTK12.git
